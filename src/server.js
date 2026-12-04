@@ -46,8 +46,18 @@ function healthCheck(port, token) {
   });
 }
 
-export function startHub({ port, open, runDir, config }) {
-  const token = newToken();
+// A pre-shared key from QMUX_TOKEN keeps the same token across hub restarts,
+// so clients that reconnect (a Mac waking from sleep) need no new URL.
+export function resolveToken(value) {
+  if (value === undefined || value === '') return newToken();
+  if (!/^[A-Za-z0-9_-]{32,}$/.test(value)) {
+    throw new Error('QMUX_TOKEN must be at least 32 characters of A-Z a-z 0-9 _ -');
+  }
+  return value;
+}
+
+export function startHub({ port, open, runDir, config, token: presetToken }) {
+  const token = resolveToken(presetToken);
   const guard = new Guard({ port, token });
   const clients = new Set();
   const url = `http://${BIND}:${port}/?t=${token}`;
@@ -123,6 +133,7 @@ export function startHub({ port, open, runDir, config }) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  args.token = process.env.QMUX_TOKEN;
   try {
     const { info } = await startHub(args);
     console.log(`qmux ${info.version} listening on http://${info.host}:${info.port}`);

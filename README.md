@@ -1,12 +1,14 @@
 # qmux
 
-A tmux-style shared terminal for a Windows PC and a Mac, built for bug bounty work.
+A tmux-style shared terminal for a Windows PC and a Mac: a general-purpose multiplexer with a
+first-class bug bounty layer (target and scope bar, quiet Burp feed, signals, evidence snapshots).
+See [docs/DESIGN.md](docs/DESIGN.md).
 
 The hub runs on the PC. Both machines attach to the same live session from a browser:
 the PC locally, the Mac through an SSH reverse tunnel. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 1 of 6** - secure hub and WebSocket link. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Status: **stage 1 of 8** - secure hub and WebSocket link. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Design goals
 
@@ -29,6 +31,9 @@ browser. The token is exchanged for an `HttpOnly`, `SameSite=Strict` cookie on f
 from the address bar. Running the launcher again while a hub is up reopens the existing session.
 
 Options: `--port N`, `--no-open`, `--run-dir DIR`.
+
+To keep the same token across restarts (handy when the Mac reconnects), set a pre-shared key of at
+least 32 URL-safe characters before starting: `set QMUX_TOKEN=...`.
 
 ## Tests
 

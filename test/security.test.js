@@ -6,7 +6,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { startHub } from '../src/server.js';
+import { startHub, resolveToken } from '../src/server.js';
 import { wsConnect } from './wsclient.js';
 
 let hub, port, token, runDir;
@@ -43,6 +43,15 @@ test('binds to loopback only', () => {
 test('token is long and random', () => {
   assert.ok(token.length >= 43);
   assert.match(token, /^[A-Za-z0-9_-]+$/);
+});
+
+test('QMUX_TOKEN: accepts a strong pre-shared key, refuses weak ones', () => {
+  const psk = 'a'.repeat(20) + 'B-_9'.repeat(4);
+  assert.equal(resolveToken(psk), psk);
+  for (const weak of ['short', 'x'.repeat(31), 'has space'.repeat(5), 'quote"'.repeat(8)]) {
+    assert.throws(() => resolveToken(weak), /QMUX_TOKEN/);
+  }
+  assert.notEqual(resolveToken(undefined), resolveToken(undefined));
 });
 
 test('rejects requests without a token', async () => {
