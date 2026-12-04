@@ -6,8 +6,8 @@ The full feature list is in [DESIGN.md](DESIGN.md).
 | Stage | Scope | State |
 | --- | --- | --- |
 | 1 | Repository, secure hub (token, Host/Origin checks, `QMUX_TOKEN`), hand-written WebSocket, security tests, launcher | done |
-| 2 | ConPTY bridge (Python ctypes, stdlib only): real PowerShell / cmd / Git Bash processes owned by the hub, resize, clean shutdown | next |
-| 3 | Shared VT emulator (hub and browser run the same module); snapshot + 5,000-line ring buffer on reconnect; DSR/DA answered once by the hub | |
+| 2 | ConPTY bridge (Python ctypes, stdlib only): real PowerShell / cmd / Git Bash processes owned by the hub; pane model (`host`, `workspace`, `title`, `state`); WebSocket pane protocol with mandatory `resize`; clean shutdown | in progress |
+| 3 | xterm.js in the browser (vendored), @xterm/headless + serialize in the hub; snapshot + 5,000-line scrollback on reconnect; terminal queries answered once by the hub | waits for vendor/xterm |
 | 4 | Core UI: windows, panes, splits, `[PC]`/`[MAC]` labels, zoom, prefix keys, `/` search, copy mode, detach/reattach, look and feel | |
 | 5 | Mac: shell pane over `ssh -tt`; transport modes `loopback` + SSH tunnel and `tailscale`; auto-reconnect; "after Mac reset" notes | |
 | 6 | Target and scope bar: `targets/<target>/` working directories, `scope.js` lock, status of Mac / Burp / local AI; redaction module | |
@@ -20,8 +20,9 @@ The full feature list is in [DESIGN.md](DESIGN.md).
   module gives that for free. Rust would need crates from crates.io (the project allows no downloads) and a
   second emulator or a WebAssembly build. Terminal throughput is bounded by the network and browser rendering,
   not by the hub language.
-- **Own emulator, not xterm.js.** xterm.js would have to be downloaded; an in-house emulator also lets the hub
-  keep the authoritative screen for reconnects.
+- **xterm.js, vendored by the owner.** Full-screen TUI agents (Claude Code, OpenCode) need a complete,
+  battle-tested emulator. The owner adds the files; agents never download them. The hub runs the headless
+  build of the same emulator so reconnect snapshots match what the browser would have drawn.
 - **ConPTY through a Python bridge.** Node has no ConPTY binding without native npm packages; Python's
   `ctypes` reaches `CreatePseudoConsole` with the standard library only.
 - **Loopback by default, Tailscale optional.** Loopback plus an SSH tunnel needs nothing new on the Mac;

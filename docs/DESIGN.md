@@ -28,6 +28,16 @@ top of a plain, fast, tmux-like core.
   5,000 lines of scrollback) and then the live stream.
 - **Machine labels.** Every pane header shows `[PC]` or `[MAC]` in a distinct colour, so a command is
   never typed on the wrong machine.
+- **Full-screen TUIs.** Agents such as Claude Code and OpenCode run inside panes, so the terminal must
+  be a complete xterm implementation: the browser uses **xterm.js** (+ fit addon), the hub keeps the
+  authoritative screen with **@xterm/headless** + **@xterm/addon-serialize** for reconnect snapshots.
+- **Pane model.** Every pane carries, from the first version on:
+  `id`, `host` (`pc` | `mac`), `workspace`, `title`, `state` (`running` | `idle` | `needs_input` | `exited`),
+  `cols`, `rows`, `profile`. State rules: output in the last 2 s = `running`; silence = `idle`;
+  a bell or a desktop-notification escape (OSC 9 / OSC 777) = `needs_input` until the next keystroke;
+  process gone = `exited` (with exit code).
+- **Size sync.** `resize(cols, rows)` is a mandatory protocol message; the hub forwards it to
+  ConPTY / the remote PTY before any client renders at the new size. See [PROTOCOL.md](PROTOCOL.md).
 - **Keyboard first.** Prefix `Ctrl+B`; split `%` / `"`; move with arrows; zoom `z`; kill `x`;
   windows `c` `n` `p`; detach `d`; copy mode `[`; search inside a pane `/`; copy a selection in one move.
 
@@ -53,9 +63,17 @@ top of a plain, fast, tmux-like core.
 ## 4. Look and feel
 
 Inspired by modern agent workspaces, not copied from any of them: warm dark background with an
-amber accent, a left sidebar for sessions and windows, panes as rounded cards with a header
-(machine label, title, zoom / split / close), and an optional right dock for the Burp feed and
-signals. The tmux status line stays as a slim footer. Chrome is calm; no dashboards or decorative charts.
+amber accent, a left sidebar for workspaces, sessions and windows, panes as rounded cards with a header
+(machine label, title, state dot, zoom / split / close). The tmux status line stays as a slim footer.
+Chrome is calm; no dashboards or decorative charts.
+
+**Dual-mode right drawer.** qmux is one terminal for everyday software work and for bug bounty.
+Every workspace has a `type`, and the right drawer shows the tabs of that type:
+
+| Workspace type | Drawer tabs |
+| --- | --- |
+| `general` | `Preview` (a local dev server page), `Git Diff` (working tree of the workspace) |
+| `bugbounty` | `Burp` (quiet feed), `Signals`, `Scope` |
 
 ## 5. Out of scope (on purpose)
 
@@ -63,5 +81,22 @@ signals. The tmux status line stays as a slim footer. Chrome is calm; no dashboa
 - No users, roles or memberships: one pre-shared key.
 - No HTTP proxy of our own: Burp already does that.
 - No statistics screens.
-- No third-party packages: the project downloads nothing, so the VT emulator, WebSocket server and
-  ConPTY bridge are written in-house (Node, browser JavaScript, Python standard library).
+- No package manager at run time: nothing is downloaded by qmux or by an agent. The only third-party
+  code is xterm.js (MIT), vendored into `vendor/xterm/` by the owner. The WebSocket server and the
+  ConPTY bridge are written in-house (Node, Python standard library).
+
+## 6. Vendored xterm.js layout
+
+Files expected under `vendor/xterm/` (each package's `LICENSE` kept next to it):
+
+| Package | Files |
+| --- | --- |
+| `@xterm/xterm` | `lib/xterm.js`, `css/xterm.css` |
+| `@xterm/addon-fit` | `lib/addon-fit.js` |
+| `@xterm/addon-search` | `lib/addon-search.js` (pane search `/`) |
+| `@xterm/addon-unicode11` | `lib/addon-unicode11.js` (wide characters and emoji in TUIs) |
+| `@xterm/headless` | `lib-headless/xterm-headless.js` (hub-side screen) |
+| `@xterm/addon-serialize` | `lib/addon-serialize.js` (snapshots for reconnect) |
+
+Keep the same directory names as in the npm packages, e.g. `vendor/xterm/xterm/lib/xterm.js`,
+`vendor/xterm/addon-fit/lib/addon-fit.js`, and use one matching release line for all of them.
