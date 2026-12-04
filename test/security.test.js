@@ -19,8 +19,7 @@ before(async () => {
 });
 
 after(() => {
-  hub.server.closeAllConnections();
-  hub.server.close();
+  hub.close();
   fs.rmSync(runDir, { recursive: true, force: true });
 });
 

@@ -1,4 +1,15 @@
 {
   "port": 7777,
-  "prefix": "C-b"
+  "prefix": "C-b",
+  "defaultProfile": "pwsh",
+  "defaultWorkspace": "home",
+  "profiles": {
+    "pwsh": { "host": "pc", "label": "PowerShell", "command": "powershell.exe -NoLogo" },
+    "cmd": { "host": "pc", "label": "cmd", "command": "cmd.exe /d" },
+    "bash": { "host": "pc", "label": "Git Bash", "command": "\"C:\\Program Files\\Git\\bin\\bash.exe\" --login -i" }
+  },
+  "workspaces": {
+    "home": { "type": "general", "cwd": "~" },
+    "bugbounty": { "type": "bugbounty", "cwd": "E:\\bugbounty" }
+  }
 }

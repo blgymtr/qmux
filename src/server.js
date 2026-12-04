@@ -7,6 +7,10 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Guard, newToken } from './security.js';
 import { acceptUpgrade, rejectUpgrade } from './ws.js';
+import { PaneManager } from './panes.js';
+
+const OUTPUT_FRAME = 0x01;
+const SLOW_CLIENT_BYTES = 8 << 20; // stop streaming to a client that falls this far behind
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
@@ -61,10 +65,54 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
   const guard = new Guard({ port, token });
   const clients = new Set();
   const url = `http://${BIND}:${port}/?t=${token}`;
+  const panes = new PaneManager({ profiles: config.profiles || {}, workspaces: config.workspaces || {} });
 
-  function broadcastClients() {
-    const msg = JSON.stringify({ t: 'clients', n: clients.size });
+  function broadcast(obj) {
+    const msg = JSON.stringify(obj);
     for (const c of clients) c.send(msg);
+  }
+
+  function broadcastClients() { broadcast({ t: 'clients', n: clients.size }); }
+
+  panes.on('update', (info) => broadcast({ t: 'pane', pane: info }));
+  panes.on('closed', (id) => broadcast({ t: 'closed', pane: id }));
+  panes.on('output', (id, data) => {
+    // Binary frame: type (1) | pane id (u32 BE) | raw bytes.
+    const frame = Buffer.alloc(5 + data.length);
+    frame[0] = OUTPUT_FRAME;
+    frame.writeUInt32BE(id, 1);
+    data.copy(frame, 5);
+    for (const c of clients) {
+      if (c.bufferedAmount < SLOW_CLIENT_BYTES) c.send(frame);
+      else c.lagging = true; // stage 3 resyncs lagging clients from a snapshot
+    }
+  });
+
+  function handleMessage(ws, msg) {
+    const reply = (obj) => ws.sendJSON({ ...obj, req: msg.req });
+    switch (msg.t) {
+      case 'ping': ws.sendJSON({ t: 'pong', id: msg.id }); return;
+      case 'list': reply({ t: 'panes', panes: panes.list() }); return;
+      case 'spawn':
+        try {
+          const info = panes.spawn({
+            profile: msg.profile ?? config.defaultProfile,
+            workspace: msg.workspace ?? config.defaultWorkspace,
+            cols: msg.cols, rows: msg.rows,
+          });
+          reply({ t: 'spawned', pane: info });
+        } catch (err) {
+          reply({ t: 'error', message: err.message });
+        }
+        return;
+      case 'input': panes.input(msg.pane, msg.data); return;
+      case 'resize':
+        try { panes.resize(msg.pane, msg.cols, msg.rows); } catch (err) { reply({ t: 'error', message: err.message }); }
+        return;
+      case 'kill': panes.kill(msg.pane); return;
+      case 'close': panes.close(msg.pane); return;
+      default: reply({ t: 'error', message: `unknown message type: ${msg.t}` });
+    }
   }
 
   const server = http.createServer((req, res) => {
@@ -109,12 +157,16 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
     const ws = acceptUpgrade(req, socket, head);
     if (!ws) return;
     clients.add(ws);
-    ws.sendJSON({ t: 'hello', name: 'qmux', version: VERSION, prefix: config.prefix });
+    ws.sendJSON({
+      t: 'hello', name: 'qmux', version: VERSION, prefix: config.prefix,
+      defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
+      ...panes.catalog(), panes: panes.list(),
+    });
     broadcastClients();
     ws.on('text', (text) => {
       let msg;
       try { msg = JSON.parse(text); } catch { return; }
-      if (msg && msg.t === 'ping') ws.sendJSON({ t: 'pong', id: msg.id });
+      if (msg && typeof msg === 'object' && typeof msg.t === 'string') handleMessage(ws, msg);
     });
     ws.on('close', () => { clients.delete(ws); broadcastClients(); });
   });
@@ -126,7 +178,13 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
       fs.mkdirSync(runDir, { recursive: true });
       const info = { name: 'qmux', version: VERSION, pid: process.pid, host: BIND, port, token, url };
       fs.writeFileSync(path.join(runDir, 'hub.json'), JSON.stringify(info, null, 2));
-      resolve({ server, info });
+      const close = () => {
+        panes.killAll();
+        for (const c of clients) c.close(1001, 'hub shutting down');
+        server.closeAllConnections();
+        server.close();
+      };
+      resolve({ server, info, panes, close });
     });
   });
 }
@@ -135,7 +193,10 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   args.token = process.env.QMUX_TOKEN;
   try {
-    const { info } = await startHub(args);
+    const { info, close } = await startHub(args);
+    const shutdown = () => { close(); setTimeout(() => process.exit(0), 500).unref(); };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
     console.log(`qmux ${info.version} listening on http://${info.host}:${info.port}`);
     console.log(`open: ${info.url}`);
     console.log(`QMUX_READY ${JSON.stringify({ host: info.host, port: info.port, token: info.token })}`);

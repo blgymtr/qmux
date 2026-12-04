@@ -8,7 +8,8 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 1 of 8** - secure hub and WebSocket link. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Status: **stage 2 of 8** - secure hub, ConPTY panes and the WebSocket pane protocol
+> ([docs/PROTOCOL.md](docs/PROTOCOL.md)). The browser UI arrives in stages 3-4. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Design goals
 
@@ -52,6 +53,10 @@ loopback only.
 | `src/server.js` | Hub entry point: HTTP, static files, WebSocket upgrade |
 | `src/security.js` | Token, `Host`/`Origin` checks, security headers |
 | `src/ws.js` | Minimal RFC 6455 WebSocket server |
+| `src/panes.js` | Pane registry: metadata, state rules, title and notification scanning |
+| `src/pty.js` | Node side of the ConPTY bridge |
+| `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
+| `config.json` | Port, prefix, profiles (`pwsh`, `cmd`, `bash`) and workspaces (`general`, `bugbounty`) |
 | `public/` | Browser client |
 | `test/` | Node test runner suites |
 | `docs/` | Roadmap and setup notes |

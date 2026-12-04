@@ -1,0 +1,194 @@
+// Pane model (with a fake PTY) and the WebSocket pane protocol end to end (real PowerShell).
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PaneManager, SignalScanner } from '../src/panes.js';
+import { startHub } from '../src/server.js';
+import { wsConnect, waitOutput } from './wsclient.js';
+
+const win = process.platform === 'win32';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+class FakePty extends EventEmitter {
+  constructor(opts) { super(); this.opts = opts; this.written = []; this.sizes = []; this.killed = false; }
+  write(d) { this.written.push(d); }
+  resize(c, r) { this.sizes.push([c, r]); }
+  kill() { this.killed = true; setImmediate(() => this.emit('exit', 1)); }
+}
+
+function fakeManager(idleMs = 60) {
+  const ptys = [];
+  const mgr = new PaneManager({
+    profiles: { sh: { host: 'pc', label: 'Shell', command: 'x' }, m: { host: 'mac', command: 'ssh -tt mac' } },
+    workspaces: { home: { type: 'general', cwd: '~' }, bb: { type: 'bugbounty', cwd: 'Z:\\does-not-exist' } },
+    spawnPty: (opts) => { const p = new FakePty(opts); ptys.push(p); return p; },
+    idleMs,
+  });
+  return { mgr, ptys };
+}
+
+test('scanner: bell and notifications, but not OSC terminators or progress', () => {
+  const s = new SignalScanner();
+  assert.deepEqual(s.scan(Buffer.from('\x1b]0;my title\x07')), { bell: false, notify: false, title: 'my title' });
+  assert.equal(s.scan(Buffer.from('\x1b]9;4;3;50\x07')).notify, false);
+  assert.equal(s.scan(Buffer.from('\x1b]9;Build done\x1b\\')).notify, true);
+  assert.equal(s.scan(Buffer.from('\x1b]777;notify;Claude;waiting\x07')).notify, true);
+  assert.equal(s.scan(Buffer.from('plain \x07 bell')).bell, true);
+  // An OSC split across chunks keeps its state.
+  assert.equal(s.scan(Buffer.from('\x1b]2;spl')).title, undefined);
+  assert.equal(s.scan(Buffer.from('it\x07')).title, 'split');
+});
+
+test('pane model: metadata, workspace type, host and cwd fallback', () => {
+  const { mgr, ptys } = fakeManager();
+  const a = mgr.spawn({ profile: 'sh', workspace: 'home', cols: 90, rows: 30 });
+  assert.equal(a.host, 'pc');
+  assert.equal(a.workspaceType, 'general');
+  assert.equal(a.title, 'Shell');
+  assert.equal(a.state, 'running');
+  assert.deepEqual([a.cols, a.rows], [90, 30]);
+  assert.equal(ptys[0].opts.cwd, os.homedir());
+  const b = mgr.spawn({ profile: 'm', workspace: 'bb', cols: 80, rows: 24 });
+  assert.equal(b.host, 'mac');
+  assert.equal(b.workspaceType, 'bugbounty');
+  assert.equal(ptys[1].opts.cwd, os.homedir()); // missing folder falls back to home
+  mgr.killAll();
+});
+
+test('pane model: spawn requires a known profile, workspace and a size', () => {
+  const { mgr } = fakeManager();
+  assert.throws(() => mgr.spawn({ profile: 'nope', workspace: 'home', cols: 80, rows: 24 }), /unknown profile/);
+  assert.throws(() => mgr.spawn({ profile: 'sh', workspace: 'nope', cols: 80, rows: 24 }), /unknown workspace/);
+  assert.throws(() => mgr.spawn({ profile: 'sh', workspace: 'home' }), /cols and rows are required/);
+  assert.throws(() => mgr.spawn({ profile: '__proto__', workspace: 'home', cols: 80, rows: 24 }), /unknown profile/);
+});
+
+test('pane model: running -> idle -> running -> needs_input -> running -> exited', async () => {
+  const { mgr, ptys } = fakeManager(60);
+  const states = [];
+  mgr.on('update', (i) => { if (states.at(-1) !== i.state) states.push(i.state); });
+  const p = mgr.spawn({ profile: 'sh', workspace: 'home', cols: 80, rows: 24 });
+  await sleep(120);
+  assert.equal(mgr.get(p.id).info.state, 'idle');
+  ptys[0].emit('data', Buffer.from('more output'));
+  assert.equal(mgr.get(p.id).info.state, 'running');
+  ptys[0].emit('data', Buffer.from('Proceed? \x07'));
+  assert.equal(mgr.get(p.id).info.state, 'needs_input');
+  await sleep(120); // needs_input does not decay to idle on its own
+  assert.equal(mgr.get(p.id).info.state, 'needs_input');
+  mgr.input(p.id, 'y\r');
+  assert.equal(mgr.get(p.id).info.state, 'running');
+  assert.deepEqual(ptys[0].written, ['y\r']);
+  ptys[0].emit('exit', 0);
+  assert.equal(mgr.get(p.id).info.state, 'exited');
+  assert.equal(mgr.get(p.id).info.exitCode, 0);
+  assert.equal(mgr.input(p.id, 'x'), false);
+  assert.deepEqual(states, ['running', 'idle', 'running', 'needs_input', 'running', 'exited']);
+});
+
+test('pane model: resize is forwarded once per change; close removes the pane', () => {
+  const { mgr, ptys } = fakeManager();
+  const p = mgr.spawn({ profile: 'sh', workspace: 'home', cols: 80, rows: 24 });
+  mgr.resize(p.id, 120, 40);
+  mgr.resize(p.id, 120, 40);
+  mgr.resize(p.id, 5000, 1);
+  assert.deepEqual(ptys[0].sizes, [[120, 40], [1000, 2]]);
+  let closed = null;
+  mgr.on('closed', (id) => { closed = id; });
+  assert.equal(mgr.close(p.id), true);
+  assert.equal(closed, p.id);
+  assert.equal(ptys[0].killed, true);
+  assert.equal(mgr.list().length, 0);
+});
+
+// ---- end to end over WebSocket with a real PowerShell ----
+
+let hub, port, runDir;
+
+before(async () => {
+  if (!win) return;
+  runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qmux-panes-'));
+  port = 20000 + Math.floor(Math.random() * 20000);
+  const config = JSON.parse(fs.readFileSync(new URL('../config.json', import.meta.url), 'utf8'));
+  hub = await startHub({ port, open: false, runDir, config });
+});
+
+after(() => {
+  if (!hub) return;
+  hub.close();
+  fs.rmSync(runDir, { recursive: true, force: true });
+});
+
+function connect() {
+  return wsConnect({ port, headers: { Origin: `http://127.0.0.1:${port}`, Cookie: `qmux_${port}=${hub.info.token}` } });
+}
+
+test('protocol: hello carries the catalog and the pane list', { skip: !win }, async () => {
+  const c = await connect();
+  const hello = await c.waitFor((m) => m.t === 'hello');
+  assert.ok(hello.profiles.some((p) => p.id === 'pwsh' && p.host === 'pc'));
+  assert.ok(hello.workspaces.some((w) => w.id === 'bugbounty' && w.type === 'bugbounty'));
+  assert.ok(Array.isArray(hello.panes));
+  c.send({ t: 'spawn', profile: 'pwsh', req: 1 });
+  const err = await c.waitFor((m) => m.req === 1);
+  assert.equal(err.t, 'error');
+  assert.match(err.message, /cols and rows are required/);
+  c.send({ t: 'spawn', profile: 'evil', cols: 80, rows: 24, req: 2 });
+  assert.match((await c.waitFor((m) => m.req === 2)).message, /unknown profile/);
+  c.socket.destroy();
+});
+
+test('protocol: spawn, input, output, resize, kill, close (real PowerShell)', { skip: !win }, async () => {
+  const a = await connect();
+  const b = await connect(); // a second client (think: the Mac) sees the same pane live
+  await a.waitFor((m) => m.t === 'hello');
+  await b.waitFor((m) => m.t === 'hello');
+
+  a.send({ t: 'spawn', profile: 'pwsh', workspace: 'home', cols: 80, rows: 24, req: 10 });
+  const spawned = await a.waitFor((m) => m.req === 10);
+  assert.equal(spawned.t, 'spawned');
+  const id = spawned.pane.id;
+  assert.equal(spawned.pane.host, 'pc');
+
+  b.send({ t: 'input', pane: id, data: "Write-Output ('qm'+'ux'+(6*7))\r" });
+  await waitOutput(a, id, /qmux42/);
+  await waitOutput(b, id, /qmux42/);
+
+  a.send({ t: 'resize', pane: id, cols: 120, rows: 40 });
+  const resized = await b.waitFor((m) => m.t === 'pane' && m.pane.id === id && m.pane.cols === 120);
+  assert.equal(resized.pane.rows, 40);
+  a.send({ t: 'input', pane: id, data: "Write-Output ('w='+$Host.UI.RawUI.WindowSize.Width+'x'+$Host.UI.RawUI.WindowSize.Height)\r" });
+  await waitOutput(a, id, /w=120x40/);
+
+  a.send({ t: 'kill', pane: id });
+  await b.waitFor((m) => m.t === 'pane' && m.pane.id === id && m.pane.state === 'exited', 8000);
+  a.send({ t: 'close', pane: id });
+  await b.waitFor((m) => m.t === 'closed' && m.pane === id);
+  a.send({ t: 'list', req: 11 });
+  const list = await a.waitFor((m) => m.req === 11);
+  assert.equal(list.panes.some((p) => p.id === id), false);
+  a.socket.destroy();
+  b.socket.destroy();
+});
+
+test('protocol: panes survive a client disconnect', { skip: !win }, async () => {
+  const a = await connect();
+  await a.waitFor((m) => m.t === 'hello');
+  a.send({ t: 'spawn', profile: 'cmd', cols: 80, rows: 24, req: 20 });
+  const { pane } = await a.waitFor((m) => m.req === 20);
+  a.socket.destroy(); // client leaves (laptop lid closed)
+  await sleep(300);
+  const b = await connect();
+  const hello = await b.waitFor((m) => m.t === 'hello');
+  const again = hello.panes.find((p) => p.id === pane.id);
+  assert.ok(again, 'pane still listed after reconnect');
+  assert.notEqual(again.state, 'exited');
+  b.send({ t: 'input', pane: pane.id, data: 'echo back-%COMPUTERNAME:~0,0%again\r' });
+  await waitOutput(b, pane.id, /back-again/);
+  b.send({ t: 'close', pane: pane.id });
+  await b.waitFor((m) => m.t === 'closed' && m.pane === pane.id);
+  b.socket.destroy();
+});
