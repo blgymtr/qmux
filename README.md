@@ -1,0 +1,58 @@
+# qmux
+
+A tmux-style shared terminal for a Windows PC and a Mac, built for bug bounty work.
+
+The hub runs on the PC. Both machines attach to the same live session from a browser:
+the PC locally, the Mac through an SSH reverse tunnel. Shells, Burp output and recon
+output sit side by side in panes, and either machine can type into them.
+
+> Status: **stage 1 of 6** - secure hub and WebSocket link. See [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Design goals
+
+- **Nothing to install.** Plain Node.js on the PC, no npm packages. The Mac only needs Safari and Remote Login.
+- **Loopback only.** The hub binds to `127.0.0.1`. The Mac reaches it through `ssh -R`, never over the LAN.
+- **Every request is authenticated.** A random token per hub start, checked on every HTTP and WebSocket
+  request, plus strict `Host` and `Origin` checks against DNS rebinding and cross-site WebSocket hijacking.
+- **tmux muscle memory.** Sessions, windows and panes; prefix `Ctrl+B`; `%`, `"`, `c`, `n`, `p`, `z`, `x`, `d`, `[`.
+
+## Quick start (PC)
+
+Requirements: Windows 10/11 and Node.js 20 or newer.
+
+```
+qmux.cmd
+```
+
+The launcher starts the hub on `127.0.0.1:7777`, prints a token URL and opens it in the default
+browser. The token is exchanged for an `HttpOnly`, `SameSite=Strict` cookie on first load and removed
+from the address bar. Running the launcher again while a hub is up reopens the existing session.
+
+Options: `--port N`, `--no-open`, `--run-dir DIR`.
+
+## Tests
+
+```
+npm test
+```
+
+The security suite checks that requests without a token, with a wrong token, from a foreign `Host`
+or from a foreign `Origin` are rejected, over both HTTP and WebSocket, and that the hub listens on
+loopback only.
+
+## Layout
+
+| Path | Purpose |
+| --- | --- |
+| `src/server.js` | Hub entry point: HTTP, static files, WebSocket upgrade |
+| `src/security.js` | Token, `Host`/`Origin` checks, security headers |
+| `src/ws.js` | Minimal RFC 6455 WebSocket server |
+| `public/` | Browser client |
+| `test/` | Node test runner suites |
+| `docs/` | Roadmap and setup notes |
+
+## Security notes
+
+- The token lives in `run/hub.json` (git-ignored) and changes on every hub start.
+- Content Security Policy forbids inline scripts, framing and foreign connections.
+- Do not expose the port with `GatewayPorts` or a `0.0.0.0` bind; the tunnel must stay loopback-to-loopback.

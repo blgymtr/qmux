@@ -1,0 +1,12 @@
+{
+  "name": "qmux",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A tmux-style shared terminal for a Windows PC and a Mac, built for bug bounty work.",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test \"test/**/*.test.js\""
+  }
+}

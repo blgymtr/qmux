@@ -1,0 +1,24 @@
+/* qmux theme. Owned by the theme agent (see OWNERS.md). */
+:root {
+  --bg: #0d1117;
+  --fg: #c9d1d9;
+  --dim: #6e7681;
+  --accent: #3fb950;
+  --bad: #f85149;
+  --status-bg: #3fb950;
+  --status-fg: #0d1117;
+  --font: "Cascadia Mono", Consolas, Menlo, "SF Mono", monospace;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.4 var(--font); }
+body { display: flex; flex-direction: column; }
+#stage { flex: 1; position: relative; overflow: hidden; }
+#empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; }
+#empty h1 { margin: 0 0 8px; font-size: 28px; letter-spacing: 2px; color: var(--accent); }
+#empty .hint { color: var(--dim); }
+#state.ok { color: var(--accent); }
+#state.bad { color: var(--bad); }
+#status { display: flex; height: 22px; line-height: 22px; background: var(--status-bg); color: var(--status-fg); white-space: nowrap; }
+#status .seg { padding: 0 8px; }
+#status .name { font-weight: bold; }
+#status .spacer { flex: 1; }

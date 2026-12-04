@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>qmux</title>
+<link rel="stylesheet" href="/theme.css">
+</head>
+<body>
+<main id="stage">
+  <div id="empty">
+    <h1>qmux</h1>
+    <p id="state">connecting...</p>
+    <p class="hint">Stage 1: secure hub and WebSocket link. Terminal panes arrive in stage 2.</p>
+  </div>
+</main>
+<footer id="status">
+  <span class="seg name">[qmux]</span>
+  <span class="seg" id="windows">0:main*</span>
+  <span class="spacer"></span>
+  <span class="seg" id="clients">-</span>
+  <span class="seg" id="clock">--:--</span>
+</footer>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

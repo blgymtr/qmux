@@ -1,0 +1,152 @@
+// qmux hub entry point. Binds to 127.0.0.1 only.
+// Usage: node src/server.js [--port N] [--no-open] [--run-dir DIR]
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { Guard, newToken } from './security.js';
+import { acceptUpgrade, rejectUpgrade } from './ws.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
+const BIND = '127.0.0.1'; // never configurable: qmux is reached from the Mac via an SSH tunnel only
+
+function parseArgs(argv) {
+  const config = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
+  const args = { port: config.port, open: true, runDir: path.join(ROOT, 'run'), config };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--port') args.port = Number(argv[++i]);
+    else if (a === '--no-open') args.open = false;
+    else if (a === '--run-dir') args.runDir = path.resolve(argv[++i]);
+    else throw new Error(`unknown argument: ${a}`);
+  }
+  if (!Number.isInteger(args.port) || args.port < 1 || args.port > 65535) throw new Error('invalid port');
+  return args;
+}
+
+// Only these files are ever served. No path from the request touches the file system.
+const STATIC = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/theme.css': ['theme.css', 'text/css; charset=utf-8'],
+};
+
+function openBrowser(url) {
+  spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore' }).unref();
+}
+
+function healthCheck(port, token) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: BIND, port, path: '/health', headers: { 'x-qmux-token': token }, timeout: 1500 },
+      (res) => { res.resume(); resolve(res.statusCode === 200); });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { req.destroy(); resolve(false); });
+  });
+}
+
+export function startHub({ port, open, runDir, config }) {
+  const token = newToken();
+  const guard = new Guard({ port, token });
+  const clients = new Set();
+  const url = `http://${BIND}:${port}/?t=${token}`;
+
+  function broadcastClients() {
+    const msg = JSON.stringify({ t: 'clients', n: clients.size });
+    for (const c of clients) c.send(msg);
+  }
+
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://placeholder');
+    const verdict = guard.check(req, u);
+    const headers = guard.securityHeaders();
+    if (!verdict.ok) {
+      res.writeHead(verdict.status, { ...headers, 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(`${verdict.status} ${verdict.reason}\n`);
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405, headers); res.end(); return;
+    }
+    // A token in the URL is traded for an HttpOnly cookie and removed from the address bar.
+    if (verdict.via === 'query') {
+      u.searchParams.delete('t');
+      res.writeHead(302, { ...headers, 'Set-Cookie': guard.sessionCookie(), Location: u.pathname + u.search });
+      res.end();
+      return;
+    }
+    if (u.pathname === '/health') {
+      res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, name: 'qmux', version: VERSION, clients: clients.size }));
+      return;
+    }
+    const entry = STATIC[u.pathname];
+    if (!entry) { res.writeHead(404, headers); res.end(); return; }
+    fs.readFile(path.join(ROOT, 'public', entry[0]), (err, body) => {
+      if (err) { res.writeHead(500, headers); res.end(); return; }
+      res.writeHead(200, { ...headers, 'Content-Type': entry[1] });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    });
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => {});
+    const u = new URL(req.url, 'http://placeholder');
+    const verdict = guard.check(req, u);
+    if (!verdict.ok) { rejectUpgrade(socket, verdict.status); return; }
+    if (u.pathname !== '/ws') { rejectUpgrade(socket, 404); return; }
+    const ws = acceptUpgrade(req, socket, head);
+    if (!ws) return;
+    clients.add(ws);
+    ws.sendJSON({ t: 'hello', name: 'qmux', version: VERSION, prefix: config.prefix });
+    broadcastClients();
+    ws.on('text', (text) => {
+      let msg;
+      try { msg = JSON.parse(text); } catch { return; }
+      if (msg && msg.t === 'ping') ws.sendJSON({ t: 'pong', id: msg.id });
+    });
+    ws.on('close', () => { clients.delete(ws); broadcastClients(); });
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(port, BIND, () => {
+      server.off('error', reject);
+      fs.mkdirSync(runDir, { recursive: true });
+      const info = { name: 'qmux', version: VERSION, pid: process.pid, host: BIND, port, token, url };
+      fs.writeFileSync(path.join(runDir, 'hub.json'), JSON.stringify(info, null, 2));
+      resolve({ server, info });
+    });
+  });
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  try {
+    const { info } = await startHub(args);
+    console.log(`qmux ${info.version} listening on http://${info.host}:${info.port}`);
+    console.log(`open: ${info.url}`);
+    console.log(`QMUX_READY ${JSON.stringify({ host: info.host, port: info.port, token: info.token })}`);
+    if (args.open) openBrowser(info.url);
+  } catch (err) {
+    if (err.code === 'EADDRINUSE') {
+      // A hub may already be running: reuse it instead of failing.
+      let prev = null;
+      try { prev = JSON.parse(fs.readFileSync(path.join(args.runDir, 'hub.json'), 'utf8')); } catch {}
+      if (prev && prev.port === args.port && await healthCheck(args.port, prev.token)) {
+        console.log(`qmux is already running: ${prev.url}`);
+        if (args.open) openBrowser(prev.url);
+        return;
+      }
+      console.error(`port ${args.port} is in use by another program`);
+      process.exitCode = 1;
+      return;
+    }
+    throw err;
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((err) => { console.error(err.message); process.exitCode = 1; });
+}
