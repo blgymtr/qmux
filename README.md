@@ -8,8 +8,12 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 2 of 8** - secure hub, ConPTY panes and the WebSocket pane protocol
-> ([docs/PROTOCOL.md](docs/PROTOCOL.md)). The browser UI arrives in stages 3-4. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Status: **stage 3 of 8** - real shells in the browser through xterm.js, panes that outlive the browser,
+> screen and scrollback restored on reconnect ([docs/PROTOCOL.md](docs/PROTOCOL.md)). Splits and tmux keys
+> arrive in stage 4. See [docs/ROADMAP.md](docs/ROADMAP.md).
+
+Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in
+`vendor/xterm/` with their licenses; versions in `vendor/xterm/VERSIONS.txt`.
 
 ## Design goals
 
@@ -55,6 +59,7 @@ loopback only.
 | `src/ws.js` | Minimal RFC 6455 WebSocket server |
 | `src/panes.js` | Pane registry: metadata, state rules, title and notification scanning |
 | `src/pty.js` | Node side of the ConPTY bridge |
+| `src/screen.js` | Hub-side screen per pane (headless xterm.js): snapshots and query answers |
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
 | `config.json` | Port, prefix, profiles (`pwsh`, `cmd`, `bash`) and workspaces (`general`, `bugbounty`) |
 | `public/` | Browser client |

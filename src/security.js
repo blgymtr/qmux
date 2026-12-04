@@ -72,7 +72,8 @@ export class Guard {
       'Content-Security-Policy': [
         "default-src 'none'",
         "script-src 'self'",
-        "style-src 'self'",
+        // xterm.js writes its theme into <style> elements at run time; scripts stay 'self' only.
+        "style-src 'self' 'unsafe-inline'",
         "img-src 'self' data:",
         "font-src 'self'",
         `connect-src 'self' ${ws}`,

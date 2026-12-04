@@ -4,23 +4,37 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>qmux</title>
+<link rel="stylesheet" href="/vendor/xterm.css">
 <link rel="stylesheet" href="/theme.css">
 </head>
 <body>
+<header id="bar">
+  <span class="brand">qmux</span>
+  <nav id="tabs"></nav>
+  <span class="spacer"></span>
+  <select id="profile" title="Profile"></select>
+  <select id="workspace" title="Workspace"></select>
+  <button id="new" title="New pane">+ New</button>
+</header>
 <main id="stage">
-  <div id="empty">
+  <div id="panes"></div>
+  <div id="empty" hidden>
     <h1>qmux</h1>
-    <p id="state">connecting...</p>
-    <p class="hint">Stage 1: secure hub and WebSocket link. Terminal panes arrive in stage 2.</p>
+    <p>No panes yet.</p>
+    <button id="new-empty">Open a pane</button>
   </div>
 </main>
 <footer id="status">
   <span class="seg name">[qmux]</span>
-  <span class="seg" id="windows">0:main*</span>
+  <span class="seg" id="current">-</span>
+  <span class="seg" id="link">connecting</span>
   <span class="spacer"></span>
   <span class="seg" id="clients">-</span>
   <span class="seg" id="clock">--:--</span>
 </footer>
+<script src="/vendor/xterm.js"></script>
+<script src="/vendor/addon-fit.js"></script>
+<script src="/vendor/addon-unicode11.js"></script>
 <script type="module" src="/app.js"></script>
 </body>
 </html>

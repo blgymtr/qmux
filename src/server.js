@@ -31,10 +31,17 @@ function parseArgs(argv) {
 }
 
 // Only these files are ever served. No path from the request touches the file system.
+const JS = 'text/javascript; charset=utf-8';
+const CSS = 'text/css; charset=utf-8';
 const STATIC = {
-  '/': ['index.html', 'text/html; charset=utf-8'],
-  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  '/theme.css': ['theme.css', 'text/css; charset=utf-8'],
+  '/': ['public/index.html', 'text/html; charset=utf-8'],
+  '/app.js': ['public/app.js', JS],
+  '/theme.css': ['public/theme.css', CSS],
+  '/vendor/xterm.js': ['vendor/xterm/xterm/lib/xterm.js', JS],
+  '/vendor/xterm.css': ['vendor/xterm/xterm/css/xterm.css', CSS],
+  '/vendor/addon-fit.js': ['vendor/xterm/addon-fit/lib/addon-fit.js', JS],
+  '/vendor/addon-search.js': ['vendor/xterm/addon-search/lib/addon-search.js', JS],
+  '/vendor/addon-unicode11.js': ['vendor/xterm/addon-unicode11/lib/addon-unicode11.js', JS],
 };
 
 function openBrowser(url) {
@@ -83,10 +90,31 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
     frame.writeUInt32BE(id, 1);
     data.copy(frame, 5);
     for (const c of clients) {
+      const queue = c.pending && c.pending.get(id);
+      if (queue) { queue.push(frame); continue; }          // snapshot of this pane still on its way
+      if (c.lagging) {
+        if (c.bufferedAmount < (1 << 20)) syncClient(c); // caught up: resend screens, this chunk included
+        continue;
+      }
       if (c.bufferedAmount < SLOW_CLIENT_BYTES) c.send(frame);
-      else c.lagging = true; // stage 3 resyncs lagging clients from a snapshot
+      else c.lagging = true;
     }
   });
+
+  // Sends every pane's current screen (plus scrollback), then whatever arrived meanwhile.
+  function syncClient(ws) {
+    ws.lagging = false;
+    ws.pending = new Map();
+    for (const info of panes.list()) {
+      const id = info.id;
+      ws.pending.set(id, []);
+      panes.snapshot(id, ({ data, cols, rows }) => {
+        ws.sendJSON({ t: 'snapshot', pane: id, cols, rows, data });
+        for (const chunk of ws.pending.get(id) || []) ws.send(chunk);
+        ws.pending.delete(id);
+      });
+    }
+  }
 
   function handleMessage(ws, msg) {
     const reply = (obj) => ws.sendJSON({ ...obj, req: msg.req });
@@ -141,7 +169,7 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
     }
     const entry = STATIC[u.pathname];
     if (!entry) { res.writeHead(404, headers); res.end(); return; }
-    fs.readFile(path.join(ROOT, 'public', entry[0]), (err, body) => {
+    fs.readFile(path.join(ROOT, entry[0]), (err, body) => {
       if (err) { res.writeHead(500, headers); res.end(); return; }
       res.writeHead(200, { ...headers, 'Content-Type': entry[1] });
       res.end(req.method === 'HEAD' ? undefined : body);
@@ -162,6 +190,7 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
       defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
       ...panes.catalog(), panes: panes.list(),
     });
+    syncClient(ws);
     broadcastClients();
     ws.on('text', (text) => {
       let msg;

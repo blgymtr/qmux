@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import { Pty, clampSize } from './pty.js';
+import { Screen } from './screen.js';
 
 const MAX_OSC = 512;
 
@@ -95,7 +96,8 @@ export class PaneManager extends EventEmitter {
       profile, title: prof.label || profile, state: 'running', cols: c, rows: r, pid: null, exitCode: null,
     };
     const pty = this.spawnPty({ command: prof.command, cols: c, rows: r, cwd: resolveCwd(ws.cwd) });
-    const pane = { info, pty, scanner: new SignalScanner(), idleTimer: null };
+    const screen = new Screen(c, r, (reply) => { if (info.state !== 'exited') pty.write(reply); });
+    const pane = { info, pty, screen, scanner: new SignalScanner(), idleTimer: null };
     this.panes.set(id, pane);
 
     pty.on('ready', (pid) => { info.pid = pid; this._update(pane); });
@@ -126,6 +128,7 @@ export class PaneManager extends EventEmitter {
     if (c === pane.info.cols && r === pane.info.rows) return true;
     pane.info.cols = c;
     pane.info.rows = r;
+    pane.screen.resize(c, r);
     pane.pty.resize(c, r);
     this._update(pane);
     return true;
@@ -144,6 +147,7 @@ export class PaneManager extends EventEmitter {
     if (!pane) return false;
     if (pane.info.state !== 'exited') pane.pty.kill();
     clearTimeout(pane.idleTimer);
+    pane.screen.dispose();
     this.panes.delete(pane.info.id);
     this.emit('closed', pane.info.id);
     return true;
@@ -156,8 +160,17 @@ export class PaneManager extends EventEmitter {
     }
   }
 
+  // Calls fn({ data, cols, rows }) with the pane's screen as of now (see Screen.snapshot).
+  snapshot(id, fn) {
+    const pane = this.get(id);
+    if (!pane) return false;
+    pane.screen.snapshot(fn);
+    return true;
+  }
+
   _onOutput(pane, data) {
     const { info } = pane;
+    pane.screen.write(data);
     const found = pane.scanner.scan(data);
     let changed = false;
     if (found.title !== undefined && found.title !== info.title && found.title !== '') { info.title = found.title; changed = true; }

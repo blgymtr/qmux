@@ -24,6 +24,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | Message | Fields |
 | --- | --- |
 | `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]` |
+| `snapshot` | `pane`, `cols`, `rows`, `data` - the pane's screen plus up to 5,000 lines of scrollback, serialized by the hub's headless xterm.js. Sent for every pane right after `hello` and when a lagging client catches up; output frames for that pane that arrived meanwhile follow it in order |
 | `clients` | `n` (attached clients) |
 | `panes` | `panes [Pane]` |
 | `spawned` | `pane Pane` |
@@ -34,7 +35,11 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 
 **Output** is a binary frame: `0x01` | pane id (u32, big endian) | raw terminal bytes.
 All clients receive the output of all panes. A client that falls more than 8 MiB behind stops
-receiving output; stage 3 brings it back with a snapshot.
+receiving output; once its socket drains below 1 MiB it gets fresh snapshots instead of the backlog.
+
+**Terminal queries** (cursor position, device attributes, mode and colour queries) are answered by the
+hub's headless terminal only. Browser terminals swallow them, so a process gets one answer however
+many clients are attached.
 
 ## Pane
 
