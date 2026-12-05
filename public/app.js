@@ -4,7 +4,7 @@
 import * as L from './layout.js';
 import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_HELP, copyModeKey, isCaptureKey } from './keys.js';
 import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState, showTargetBar,
-  sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine } from './ui.js';
+  sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -62,7 +62,21 @@ const state = {
   signalsRead: 0,    // highest entry number seen in the Signals tab
   signalLib: null,   // 'cyber-base' | 'built-in'
   shortlist: null,   // last shortlist hand-off result, or { pending: true }
+  preview: loadPreview(), // Preview tab (stage 9): { host, port, path }
+  previewView: null,      // its DOM, kept so the iframe does not reload on every render
 };
+
+function loadPreview() {
+  // qmux's cookie belongs to the host name it is served on; the other loopback name never gets it.
+  const other = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem('qmux.preview') || '{}') || {}; } catch {}
+  return {
+    host: saved.host === '127.0.0.1' || saved.host === 'localhost' ? saved.host : other,
+    port: typeof saved.port === 'string' ? saved.port.slice(0, 5) : '',
+    path: typeof saved.path === 'string' ? saved.path.slice(0, 512) : '/',
+  };
+}
 
 const BURP_MAX = 500;
 const SIGNALS_MAX = 300;
@@ -474,9 +488,71 @@ function renderDrawer() {
     return;
   }
   if (sel.id === 'burp') { $('drawer-body').replaceChildren(burpView(), note); return; }
+  if (sel.id === 'preview') {
+    // The view is kept across renders: detaching an iframe reloads it.
+    const view = previewView();
+    const body = $('drawer-body');
+    if (view.parentNode !== body) body.replaceChildren(view, note);
+    else body.querySelector('.ws-note')?.replaceWith(note);
+    return;
+  }
   const ph = el('div', 'placeholder');
   ph.append(el('h3', '', sel.label), el('p', '', sel.note));
   $('drawer-body').replaceChildren(ph, note);
+}
+
+// Preview tab (general workspaces): a loopback dev server in an iframe. ui.js previewUrl is the
+// lock (127.0.0.1 / localhost, port 1024-65535, never qmux or Burp); the CSP frame-src backs it.
+// The default host is the loopback name qmux is NOT served on, so qmux's cookie (host-only,
+// any port) never rides along; the iframe is also credentialless where the browser supports it.
+function previewView() {
+  if (state.previewView) return state.previewView;
+  const p = state.preview;
+  const box = el('div', 'preview-view');
+  const form = el('form', 'preview-form');
+  const host = el('select');
+  for (const h of PREVIEW_HOSTS) { const o = el('option', '', h); o.value = h; host.append(o); }
+  host.value = p.host;
+  host.title = 'Loopback name of the dev server';
+  const port = el('input');
+  port.id = 'preview-port'; port.placeholder = 'port'; port.inputMode = 'numeric'; port.size = 6;
+  port.autocomplete = 'off'; port.spellcheck = false; port.value = p.port;
+  const path = el('input');
+  path.id = 'preview-path'; path.placeholder = '/'; path.autocomplete = 'off'; path.spellcheck = false; path.value = p.path;
+  const go = el('button', '', 'Reload'); go.type = 'submit'; go.title = 'Load (or reload) the page';
+  const open = el('button', '', 'Open'); open.type = 'button'; open.title = 'Open the page in a new browser tab';
+  form.append(host, port, path, go, open);
+  const msg = el('div', 'preview-msg muted', 'Enter the port of a local dev server (1024-65535).');
+  const frame = el('iframe', 'preview-frame');
+  frame.setAttribute('credentialless', '');
+  frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals');
+  frame.referrerPolicy = 'no-referrer';
+  frame.title = 'Preview';
+  frame.hidden = true;
+  const check = () => {
+    p.host = host.value; p.port = port.value.trim(); p.path = path.value.trim() || '/';
+    localStorage.setItem('qmux.preview', JSON.stringify({ host: p.host, port: p.port, path: p.path }));
+    return previewUrl({ host: p.host, port: p.port, path: p.path }, location.port || 80);
+  };
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const r = check();
+    if (!r.ok) { msg.className = 'preview-msg bad'; msg.textContent = r.why; frame.hidden = true; frame.removeAttribute('src'); return; }
+    msg.className = 'preview-msg muted';
+    msg.textContent = `${r.url} - a blank frame means the server forbids framing; use Open.`;
+    frame.hidden = false;
+    // Same URL twice: a fresh src reloads it.
+    frame.src = 'about:blank';
+    setTimeout(() => { frame.src = r.url; }, 0);
+  });
+  open.addEventListener('click', () => {
+    const r = check();
+    if (!r.ok) { msg.className = 'preview-msg bad'; msg.textContent = r.why; return; }
+    window.open(r.url, '_blank', 'noopener,noreferrer');
+  });
+  box.append(form, msg, frame);
+  state.previewView = box;
+  return box;
 }
 
 function setBurpWatch(on) {

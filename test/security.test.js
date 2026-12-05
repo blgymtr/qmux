@@ -101,6 +101,16 @@ test('trades a URL token for an HttpOnly SameSite=Strict cookie', async () => {
   assert.equal(page.headers['x-frame-options'], 'DENY');
 });
 
+test('CSP: frame-src opens only loopback dev servers (Preview tab); qmux itself is never framed', () => {
+  const csp = new Guard({ port: 7777, token: 'x'.repeat(43) }).securityHeaders()['Content-Security-Policy'];
+  const dirs = Object.fromEntries(csp.split(';').map((d) => d.trim().split(/\s+/)).map(([k, ...v]) => [k, v]));
+  assert.deepEqual(dirs['frame-src'], ['http://127.0.0.1:*', 'http://localhost:*']);
+  assert.deepEqual(dirs['frame-ancestors'], ["'none'"]);
+  assert.deepEqual(dirs['default-src'], ["'none'"]);
+  assert.equal(dirs['child-src'], undefined, 'no wider fallback for frames');
+  for (const src of dirs['frame-src']) assert.match(src, /^http:\/\/(127\.0\.0\.1|localhost):\*$/);
+});
+
 test('WebSocket: rejects upgrade without a token', async () => {
   const c = await wsConnect({ port, headers: { Origin: `http://127.0.0.1:${port}` } });
   assert.equal(c.status, 401);

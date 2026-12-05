@@ -252,3 +252,36 @@ body.dragging.col { cursor: row-resize; }
 .sheet td { padding: 3px 8px 3px 0; color: var(--dim); }
 .sheet td:first-child { font: 12px var(--mono); color: var(--fg); white-space: nowrap; }
 kbd { font: 11px var(--mono); padding: 1px 5px; border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 4px; color: var(--fg); background: var(--panel-2); }
+
+/* ---------- stage 9: Preview, Git Diff, + Workspace, send-to-pane ---------- */
+.preview-view, .diff-view { display: flex; flex-direction: column; gap: 8px; min-height: 0; height: 100%; font: 12px var(--mono); }
+.preview-form, .diff-head { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
+.preview-form input, .preview-form select, .ws-form input, .ws-form select, .send-sheet select, .send-sheet textarea {
+  font: 12px var(--mono); padding: 4px 6px; background: var(--bg); color: var(--fg); border: 1px solid var(--line-2); border-radius: 4px; min-width: 0; }
+#preview-port { width: 64px; }
+#preview-path { flex: 1; min-width: 60px; }
+.preview-form button, .diff-head button, .ws-form button { font: 11px var(--mono); padding: 4px 8px; background: var(--panel-2); color: var(--fg); border: 1px solid var(--line-2); border-radius: 4px; cursor: pointer; }
+.preview-form button:hover, .diff-head button:hover, .ws-form button:hover { border-color: var(--accent); }
+.preview-msg { font: 11px var(--mono); word-break: break-all; }
+.preview-msg.muted, .diff-view .muted { color: var(--faint); }
+.preview-msg.bad, .diff-view .bad, .ws-form .bad, .send-sheet .bad { color: var(--bad); }
+.preview-frame { flex: 1; min-height: 240px; width: 100%; border: 1px solid var(--line-2); border-radius: 6px; background: #fff; }
+.diff-head .branch { color: var(--accent); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.diff-files { display: flex; flex-direction: column; gap: 2px; max-height: 30vh; overflow: auto; }
+.diff-file { display: flex; gap: 6px; width: 100%; text-align: left; padding: 3px 6px; background: var(--panel-2); color: var(--fg); border: 1px solid transparent; border-radius: 4px; font: 11px var(--mono); cursor: pointer; }
+.diff-file:hover { border-color: var(--line-2); }
+.diff-file.on { border-color: var(--accent); }
+.diff-file .xy { min-width: 18px; color: var(--warn); white-space: pre; }
+.diff-file .f { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.diff-text { margin: 0; flex: 1; min-height: 0; overflow: auto; background: var(--bg); border-radius: 4px; padding: 6px; font: 11px var(--mono); white-space: pre; }
+.diff-text .add { color: var(--ok); } .diff-text .del { color: var(--bad); } .diff-text .hunk { color: var(--cyan, #5fc1b6); } .diff-text .meta { color: var(--faint); }
+.ws-form { display: flex; flex-direction: column; gap: 6px; padding: 8px; margin: 4px 0 8px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel-2); font: 11px var(--mono); }
+.ws-form .row { display: flex; gap: 4px; }
+.ws-form .row > * { flex: 1; }
+.ws-row .del { padding: 0 6px; font-size: 13px; color: var(--faint); }
+.ws-row .del:hover { color: var(--bad); }
+.side-add { margin: 4px 8px; font: 11px var(--mono); }
+.send-sheet { display: flex; flex-direction: column; gap: 8px; }
+.send-sheet textarea { width: 100%; min-height: 90px; resize: vertical; box-sizing: border-box; }
+.send-sheet label { display: flex; align-items: center; gap: 6px; color: var(--dim); font: 12px var(--mono); }
+.send-sheet .warn { color: var(--warn); font: 12px var(--mono); }

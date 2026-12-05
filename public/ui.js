@@ -4,8 +4,8 @@ import { leaves, computeRects, addWindow } from './layout.js';
 // Right drawer tabs by workspace type (see docs/DESIGN.md, section 4).
 const DRAWER_TABS = {
   general: [
-    { id: 'preview', label: 'Preview', note: 'A local dev server page. Arrives with the drawer stage.' },
-    { id: 'diff', label: 'Git Diff', note: 'Working tree changes of this workspace. Arrives with the drawer stage.' },
+    { id: 'preview', label: 'Preview', note: 'A local dev server page on 127.0.0.1 or localhost, live in the drawer.' },
+    { id: 'diff', label: 'Git Diff', note: 'Read-only working tree changes of this workspace\'s PC folder, masked by redact.js.' },
   ],
   bugbounty: [
     { id: 'burp', label: 'Burp', note: 'Quiet in-scope feed from Burp.' },
@@ -16,6 +16,33 @@ const DRAWER_TABS = {
 
 export function drawerTabs(type) {
   return DRAWER_TABS[type] || DRAWER_TABS.general;
+}
+
+// ---------------------------------------------------------------- preview (stage 9)
+
+// Ports the Preview tab never frames: Burp's proxy and Burp's MCP server. qmux's own port is
+// refused too (passed in as hubPort), so the drawer never frames the hub itself.
+export const PREVIEW_BLOCKED_PORTS = [8080, 9876];
+export const PREVIEW_HOSTS = ['127.0.0.1', 'localhost'];
+
+// The URL for the Preview iframe, or why not: { ok: true, url } | { ok: false, why }.
+// Only http://127.0.0.1:<port> and http://localhost:<port>, port 1024-65535, a plain path.
+export function previewUrl({ host = '127.0.0.1', port, path = '/' } = {}, hubPort) {
+  if (!PREVIEW_HOSTS.includes(host)) return { ok: false, why: 'host must be 127.0.0.1 or localhost' };
+  const p = typeof port === 'string' ? (/^\d{1,5}$/.test(port.trim()) ? Number(port.trim()) : NaN) : port;
+  if (!Number.isInteger(p) || p < 1024 || p > 65535) return { ok: false, why: 'port must be 1024-65535' };
+  if (p === Number(hubPort)) return { ok: false, why: `port ${p} is qmux itself` };
+  if (PREVIEW_BLOCKED_PORTS.includes(p)) return { ok: false, why: `port ${p} is reserved for Burp` };
+  let rel = typeof path === 'string' ? path.trim() : '';
+  if (rel === '') rel = '/';
+  if (!rel.startsWith('/') || rel.startsWith('//') || rel.length > 512 || /[\\\s\x00-\x1f\x7f]/.test(rel)) {
+    return { ok: false, why: 'path must start with a single / and hold no spaces or backslashes' };
+  }
+  const origin = `http://${host}:${p}`;
+  let u;
+  try { u = new URL(rel, origin); } catch { return { ok: false, why: 'not a valid path' }; }
+  if (u.origin !== origin || u.username || u.password) return { ok: false, why: 'path must stay on the same host and port' };
+  return { ok: true, url: u.href };
 }
 
 // The name shown for a window: its own name, else the title of its active pane.

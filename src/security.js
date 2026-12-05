@@ -87,6 +87,9 @@ export class Guard {
         "img-src 'self' data:",
         "font-src 'self'",
         `connect-src 'self' ${ws}`,
+        // Preview tab (stage 9): only a loopback dev server may be framed; the port is checked in
+        // the page (ui.js previewUrl). qmux itself still refuses to be framed (frame-ancestors).
+        'frame-src http://127.0.0.1:* http://localhost:*',
         "base-uri 'none'",
         "form-action 'none'",
         "frame-ancestors 'none'",
