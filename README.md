@@ -8,9 +8,9 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 3 of 8** - real shells in the browser through xterm.js, panes that outlive the browser,
-> screen and scrollback restored on reconnect ([docs/PROTOCOL.md](docs/PROTOCOL.md)). Splits and tmux keys
-> arrive in stage 4. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Status: **stage 4 of 8** - real shells in the browser through xterm.js, panes that outlive the browser,
+> windows and splits shared by every client, tmux keys (`Ctrl+B`), search, copy mode and detach
+> ([docs/PROTOCOL.md](docs/PROTOCOL.md)). Mac panes arrive in stage 5. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in
 `vendor/xterm/` with their licenses; versions in `vendor/xterm/VERSIONS.txt`.
@@ -40,6 +40,30 @@ Options: `--port N`, `--no-open`, `--run-dir DIR`.
 To keep the same token across restarts (handy when the Mac reconnects), set a pre-shared key of at
 least 32 URL-safe characters before starting: `set QMUX_TOKEN=...`.
 
+## Using it
+
+The page has three columns: workspaces, windows and panes on the left; the panes of the current window
+as cards in the middle; a drawer on the right whose tabs follow the workspace type (`general`: Preview,
+Git Diff; `bugbounty`: Burp, Signals, Scope). Drag the line between two cards to resize them.
+Windows and splits are shared: a split made on the PC shows up on the Mac.
+
+Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
+
+| Key | Action |
+| --- | --- |
+| `%` / `"` | Split left / right, top / bottom |
+| arrows, `o` | Move to the pane in that direction / the next pane |
+| `z` | Zoom the pane in and out |
+| `x` | Close the pane (answer `y`) |
+| `c`, `n`, `p`, `0`-`9` | New window, next, previous, go to window |
+| `/` | Search the pane: `Enter` next, `Shift+Enter` previous, `Esc` closes |
+| `[` | Copy mode: arrows or `j`/`k`, `PgUp`/`PgDn`, `g`/`G`, drag to select, `y` copies, `q` leaves |
+| `d` | Detach this page; panes keep running, `Enter` attaches again |
+| `?` | Key help |
+| `Ctrl+B` | Send `Ctrl+B` to the program |
+
+Selecting text with the mouse copies it at once. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste.
+
 ## Tests
 
 ```
@@ -62,7 +86,10 @@ loopback only.
 | `src/screen.js` | Hub-side screen per pane (headless xterm.js): snapshots and query answers |
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
 | `config.json` | Port, prefix, profiles (`pwsh`, `cmd`, `bash`) and workspaces (`general`, `bugbounty`) |
-| `public/` | Browser client |
+| `public/layout.js` | Window and split model shared by the hub and the browser |
+| `public/keys.js` | Prefix and copy-mode keys |
+| `public/ui.js`, `public/app.js` | Browser client: helpers and the page itself |
+| `public/theme.css` | Look and feel |
 | `test/` | Node test runner suites |
 | `docs/` | Roadmap and setup notes |
 

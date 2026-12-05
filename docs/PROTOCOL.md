@@ -17,19 +17,21 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `resize` | `pane`, `cols`, `rows` | **Mandatory** whenever the visible size changes; forwarded to ConPTY / the remote PTY. Clamped to 2..1000 |
 | `kill` | `pane` | Terminate the process; the pane stays listed as `exited` |
 | `close` | `pane` | Remove the pane (kills it first if still running) |
+| `layout` | `layout` (see below) | Propose a new window / split layout. The hub keeps only well-formed parts that point at live panes (first occurrence of each pane wins, at most 100 kB) and broadcasts the result as `layout` to every client, the sender included |
 | `ping` | `id` | Reply `pong` |
 
 ## Hub -> client
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]` |
+| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout` |
 | `snapshot` | `pane`, `cols`, `rows`, `data` - the pane's screen plus up to 5,000 lines of scrollback, serialized by the hub's headless xterm.js. Sent for every pane right after `hello` and when a lagging client catches up; output frames for that pane that arrived meanwhile follow it in order |
 | `clients` | `n` (attached clients) |
 | `panes` | `panes [Pane]` |
 | `spawned` | `pane Pane` |
 | `pane` | `pane Pane` - broadcast on every change (state, title, size, pid, exit) |
-| `closed` | `pane` (id) |
+| `closed` | `pane` (id) - followed by a `layout` without that pane |
+| `layout` | `layout` - the shared layout after any change |
 | `error` | `message` |
 | `pong` | `id` |
 
@@ -52,3 +54,26 @@ many clients are attached.
 State rules: output within the last 2 s -> `running`; silence -> `idle`; a bell or an OSC 9 / OSC 777
 notification -> `needs_input` until the next `input`; process gone -> `exited`. OSC 0 / OSC 2 set `title`.
 Panes belong to the hub: they keep running when every client disconnects.
+
+## Layout
+
+Windows and splits are shared by every client, like one tmux session. A client changes the layout
+locally (split, zoom, select, drag a divider, rename) and sends the whole result; the hub sanitizes it
+and broadcasts it back. Closing a pane prunes it on the hub, collapsing empty splits and windows.
+
+```
+{ windows: [Window], current: windowId | null, nextId }
+Window = { id, name, workspace, root: Node, active: paneId, zoom: bool }
+Node   = { pane: id } | { dir: "row" | "col", children: [Node], sizes: [fractions summing to 1] }
+```
+
+`row` places children side by side (tmux `%`), `col` stacks them (tmux `"`). A pane the layout does not
+show yet (for example one started before the layout existed) is given a window of its own by the first
+client that sees it in `hello`. The model lives in `public/layout.js`, used by both the hub and the browser.
+
+## Sizes with several clients
+
+A client asks for a pane size (`resize`) only after something on its own side changed the space the pane
+has: the layout, the browser window, the drawer, a divider drag, zoom, `hello`, or the tab coming back to
+the front. It never answers a `pane` size update with another `resize`, so two clients of different sizes
+cannot resize each other forever; the client that acted last wins, as in tmux.
