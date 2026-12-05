@@ -25,11 +25,23 @@ const COMMANDS = {
   ':': 'command-prompt',
   s: 'choose-tree-s',
   w: 'choose-tree-w',
-  Escape: 'cancel',
+  Escape: 'close-popup', // closes an open popup (stage 11); without one it only cancels the prefix
 };
 
 // Default keys that run a hub command (stage 10). bind-key / unbind-key can change any key.
-export const DEFAULT_LINES = { ' ': 'next-layout', '{': 'swap-pane -U', '}': 'swap-pane -D' };
+export const DEFAULT_LINES = { ' ': 'next-layout', '{': 'swap-pane -U', '}': 'swap-pane -D', P: 'display-popup' };
+
+// While a popup is open (stage 11) every key goes to the popup's pane, Esc included. Prefix keys:
+// Esc, x and P (display-popup again) close the popup; the prefix twice sends the prefix into it;
+// ?, : and d work as usual; any other prefix key is held back (it would act on the window behind).
+// r is what PrefixHandler.keydown returned. -> 'close' | 'pass' | 'blocked'
+const POPUP_PASS = new Set(['prefix', 'wait', 'send-prefix', 'help', 'command-prompt', 'detach', 'cancel']);
+export function popupCommand(r) {
+  if (!r) return 'pass';
+  if (r.cmd === 'close-popup' || r.cmd === 'kill-pane') return 'close';
+  if (r.cmd === 'run' && /^\s*(display-popup|popup)(\s|$)/.test(String(r.line))) return 'close';
+  return POPUP_PASS.has(r.cmd) ? 'pass' : 'blocked';
+}
 
 export const KEY_HELP = [
   ['%', 'split left / right'],
@@ -50,6 +62,7 @@ export const KEY_HELP = [
   ['[', 'copy mode (vi keys: h j k l w b e 0 $ g G / ? n N v V, y copies, q leaves)'],
   [']', 'paste the newest paste buffer into the pane'],
   ['#', 'choose a paste buffer (masked previews; Enter pastes, d deletes)'],
+  ['P', 'popup: a floating terminal (display-popup); in it prefix Esc, x or P closes it'],
   ['d', 'detach'],
   ['prefix twice', 'send the prefix key to the program'],
   ['?', 'this help'],

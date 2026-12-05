@@ -114,7 +114,8 @@ export class PaneManager extends EventEmitter {
   // target (bugbounty workspaces only, chosen by the hub): { name, maxRPS, pcDir, macDir }.
   // The pane then opens in the target's folder (PC) or its session-less recon folder (Mac),
   // with QMUX_TARGET and QMUX_MAX_RPS set. Nothing from the PC folder goes to the Mac.
-  spawn({ profile, workspace, cols, rows, target = null }) {
+  // popup (stage 11, display-popup): the pane carries popup: true and is never placed in a window.
+  spawn({ profile, workspace, cols, rows, target = null, popup = false }) {
     const prof = Object.hasOwn(this.profiles, profile) ? this.profiles[profile] : null;
     if (!prof) throw new Error(`unknown profile: ${profile}`);
     const ws = Object.hasOwn(this.workspaces, workspace) ? this.workspaces[workspace] : null;
@@ -130,6 +131,7 @@ export class PaneManager extends EventEmitter {
     const remote = info.host === 'mac';
     const session = remote && checkPersist(prof.persist) === 'tmux' ? tmuxSessionName(id) : undefined;
     if (session) info.session = session;
+    if (popup === true) info.popup = true;
     const vars = target ? { QMUX_TARGET: target.name, QMUX_MAX_RPS: String(target.maxRPS) } : null;
     if (target) info.target = target.name;
     const launch = remote
@@ -314,5 +316,7 @@ export class PaneManager extends EventEmitter {
     pane.idleTimer.unref?.();
   }
 
-  _update(pane) { this.emit('update', { ...pane.info }); }
+  // A closed pane is gone for good: the exit of its killed process must not announce it again
+  // (a late 'update' after 'closed' would make clients show a pane the hub no longer has).
+  _update(pane) { if (this.panes.get(pane.info.id) === pane) this.emit('update', { ...pane.info }); }
 }

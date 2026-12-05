@@ -59,6 +59,7 @@
     <span class="chip" id="chip-prefix" hidden>PREFIX</span>
     <span class="chip" id="chip-copy" hidden>COPY</span>
     <span class="chip" id="chip-search" hidden>SEARCH</span>
+    <span class="chip" id="chip-popup" hidden title="A popup is open: prefix Esc closes it">POPUP</span>
     <span class="seg msg" id="msg"></span>
     <span class="spacer"></span>
     <button class="seg link" id="drawer-toggle" title="Show or hide the drawer">drawer</button>
@@ -67,6 +68,10 @@
     <span class="seg" id="clients">-</span>
     <span class="seg" id="clock">--:--</span>
   </footer>
+</div>
+
+<div id="popup" hidden>
+  <div id="popup-box"></div>
 </div>
 
 <div id="overlay" hidden>

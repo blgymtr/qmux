@@ -246,6 +246,15 @@ body.dragging.col { cursor: row-resize; }
 #chip-sync { background: var(--ok); }
 #chip-sync.warn { background: var(--warn); box-shadow: 0 0 0 1px var(--bad); }
 
+/* ---------- display-popup (stage 11): a floating pane over the page, below the prompt and sheets ---------- */
+#popup { position: fixed; inset: 0; z-index: 30; background: #0a0807a6; }
+#popup[hidden] { display: none; }
+#popup-box { position: absolute; }
+#popup-box .slot { inset: 0; padding: 0; }
+#popup-box .card { border-color: var(--accent); box-shadow: 0 0 0 1px #f2a65a55, 0 20px 60px #000c; }
+.popup-tag { font: bold 10px var(--mono); letter-spacing: 1px; color: var(--accent); }
+#chip-popup { background: var(--accent); }
+
 /* ---------- overlay (detach, help) ---------- */
 #overlay { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; background: #0a0807d9; backdrop-filter: blur(3px); }
 .sheet { min-width: 340px; max-width: 520px; padding: 22px 26px; background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px; box-shadow: 0 20px 60px #000c; }

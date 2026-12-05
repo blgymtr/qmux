@@ -18,8 +18,11 @@ const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 // Git Diff (stage 9): gitstatus carries relative file names and a branch, gitdiff masked diff text.
 // Paste buffers (stage 11): `buffers` (and hello.buffers) list names, sizes and a masked first line;
 // `buffer-saved` and `sent` name a buffer only. Buffer text itself never leaves the hub unmasked.
+// display-popup (stage 11): `popup` (and hello.popup) is null or { pane, w, h, closeOnExit } only;
+// the popup's terminal output takes the normal output frames like every pane.
 export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist',
-  'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options', 'preview', 'buffers', 'buffer-saved']);
+  'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options', 'preview', 'buffers', 'buffer-saved', 'popup']);
+export const POPUP_KEYS = ['pane', 'w', 'h', 'closeOnExit'];
 export const SIGNAL_KEYS = ['n', 'pattern', 'label', 'rank', 'line', 'source', 'pane', 'host', 'target', 'ts'];
 export const BUFFER_KEYS = ['name', 'size', 'lines', 'preview'];
 export const BUFFER_SAVED_KEYS = ['t', 'req', 'ok', 'name', 'size', 'error'];
@@ -64,6 +67,17 @@ function checkBuffers(list, where) {
     if (typeof e.preview !== 'string' || unmasked(e.preview)) return `${where}[${i}].preview carries an unmasked secret`;
     if (!Number.isInteger(e.size) || !Number.isInteger(e.lines)) return `${where}[${i}] sizes are not whole numbers`;
   }
+  return null;
+}
+
+function checkPopup(p, where) {
+  if (p === null) return null;
+  if (!isObj(p)) return `${where} is not an object or null`;
+  const k = onlyKeys(p, POPUP_KEYS);
+  if (k) return `${where}.${k} is not allowed`;
+  if (!Number.isInteger(p.pane) || p.pane < 1) return `${where}.pane is not a pane id`;
+  for (const f of ['w', 'h']) if (!Number.isInteger(p[f]) || p[f] < 20 || p[f] > 95) return `${where}.${f} is not a size from 20 to 95`;
+  if (typeof p.closeOnExit !== 'boolean') return `${where}.closeOnExit is not true or false`;
   return null;
 }
 
@@ -147,6 +161,14 @@ export function interlockCheck(msg) {
     if (k) return { ok: false, why: `msg.${k} is not allowed` };
     if (msg.name !== undefined && !plainBufferName(msg.name)) return { ok: false, why: 'msg.name is not a plain buffer name' };
     if (msg.error !== undefined && (typeof msg.error !== 'string' || unmasked(msg.error))) return { ok: false, why: 'msg.error is not plain text' };
+  }
+  if (isObj(msg) && (msg.t === 'popup' || msg.popup !== undefined)) {
+    if (msg.t === 'popup') {
+      const k = onlyKeys(msg, ['t', 'popup']);
+      if (k) return { ok: false, why: `msg.${k} is not allowed` };
+    }
+    const p = checkPopup(msg.popup, 'msg.popup');
+    if (p) return { ok: false, why: p };
   }
   if (isObj(msg) && msg.t === 'sent' && msg.buffer !== undefined && !plainBufferName(msg.buffer)) {
     return { ok: false, why: 'msg.buffer is not a plain buffer name' };

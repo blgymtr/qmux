@@ -16,7 +16,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `input` | `pane`, `data` (string) | Keystrokes for a pane. Clears `needs_input`. In a synchronized window (`sync: true`) every live pane of the window gets them |
 | `resize` | `pane`, `cols`, `rows` | **Mandatory** whenever the visible size changes; forwarded to ConPTY / the remote PTY. Clamped to 2..1000 |
 | `kill` | `pane` | Terminate the process; the pane stays listed as `exited` |
-| `close` | `pane` | Remove the pane (kills it first if still running) |
+| `close` | `pane` | Remove the pane (kills it first if still running). For the popup pane this also closes the popup (broadcast `popup` with `popup: null`); the browser sends it on prefix Esc / x / P and the popup's close button |
 | `layout` | `layout` (see below) | Propose a new window / split layout. The hub keeps only well-formed parts that point at live panes (first occurrence of each pane wins, at most 100 kB) and broadcasts the result as `layout` to every client, the sender included |
 | `target` | `name` (`""` clears) | Make a folder under the targets folder the active target. Unknown names are refused with `error`. Broadcast `target` |
 | `scope-check` | `target`, `host` (host or URL, at most 300 characters), `req?` | Reply `scope-result` |
@@ -42,7 +42,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`), `signals [SignalEntry]` (most severe first), `signalLib` (`"cyber-base"` or `"built-in"`), `options` (Options), `bindings` (Bindings), `commands [string]` (command names and aliases, for `Tab` completion), `buffers [BufferInfo]` (paste buffers, newest first) |
+| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`), `signals [SignalEntry]` (most severe first), `signalLib` (`"cyber-base"` or `"built-in"`), `options` (Options), `bindings` (Bindings), `commands [string]` (command names and aliases, for `Tab` completion), `buffers [BufferInfo]` (paste buffers, newest first), `popup` (Popup or `null`) |
 | `snapshot` | `pane`, `cols`, `rows`, `data` - the pane's screen plus up to 5,000 lines of scrollback, serialized by the hub's headless xterm.js. Sent for every pane right after `hello` and when a lagging client catches up; output frames for that pane that arrived meanwhile follow it in order |
 | `clients` | `n` (attached clients) |
 | `panes` | `panes [Pane]` |
@@ -70,6 +70,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `cmd-result` | `req`, `ok`, `output` (text, may be several lines) or `error` - redacted, at most 512 kB; `action?`, `mode?` (see choose-tree below) |
 | `preview` | `req`, `pane`, `ok`, `cols`, `rows`, `text` (masked screen text, at most 8 kB); or `error` (`no such pane`), with `limited: true` when the request came too fast |
 | `options` | `options` (Options), `bindings` (Bindings) - broadcast after `set-option`, `bind-key`, `unbind-key` or `qmux.conf` |
+| `popup` | `popup` (Popup or `null`) - stage 11, broadcast when a popup opens (`display-popup`) and when it closes (see Popups) |
 | `error` | `message` |
 | `pong` | `id` |
 
@@ -78,7 +79,9 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 `cmd-result` and `preview` text must be fully masked and every `file` relative. A `BufferInfo`
 (in `buffers` and `hello.buffers`) may hold only `name`, `size`, `lines` and `preview`, its preview
 must be fully masked and its name a plain buffer name; `buffer-saved` may hold only `req`, `ok`,
-`name`, `size` and `error`; a `buffer` name in `sent` must be a plain buffer name.
+`name`, `size` and `error`; a `buffer` name in `sent` must be a plain buffer name. `popup` (and
+`hello.popup`) passes the interlock too: `null` or a Popup with exactly `pane`, `w`, `h` (whole numbers
+20-95) and `closeOnExit` (bool), and a `popup` message holds nothing else.
 
 **Output** is a binary frame: `0x01` | pane id (u32, big endian) | raw terminal bytes.
 All clients receive the output of all panes. A client that falls more than 8 MiB behind stops
@@ -93,8 +96,10 @@ many clients are attached.
 ```
 { id, host: "pc" | "mac", workspace, workspaceType: "general" | "bugbounty",
   profile, title, state: "running" | "idle" | "needs_input" | "reconnecting" | "exited",
-  cols, rows, pid, exitCode, reconnects?, session? }
+  cols, rows, pid, exitCode, reconnects?, session?, popup? }
 ```
+
+`popup: true` (stage 11) marks the pane of a `display-popup`; the field is left out otherwise.
 
 State rules: output within the last 2 s -> `running`; silence -> `idle`; a bell or an OSC 9 / OSC 777
 notification -> `needs_input` until the next `input`; process gone -> `exited`. OSC 0 / OSC 2 set `title`.
@@ -294,6 +299,38 @@ At start the hub runs `run/qmux.conf`, or the file in `QMUX_CONF`, if it exists:
 link), at most 64 kB and 1,000 lines. Bad lines are logged as `qmux.conf:<line>: <error>` and the rest
 still runs. `source-file` reads the startup file again, or a bare `*.conf` name in the run folder;
 nested at most 4 deep. Any other path is refused.
+
+## Popups (stage 11)
+
+`display-popup` / `popup [-E] [-w percent] [-h percent] [-p profile]` (a `cmd` message, the CLI,
+`qmux.conf`, or the default key `P`, which runs the line `display-popup`) starts a new pane from a
+`config.json` profile (default: the current pane's profile, else `defaultProfile`) in the current
+pane's workspace, with `popup: true`, and answers `popup: pane %<id> (<profile>) <w>% x <h>% on <n>
+pages; prefix Esc closes it`. It is refused, and nothing starts, when: a positional argument is given
+(there is no shell command), the profile is unknown, `-w` / `-h` is not a number (`80` or `80%`; other
+values are clamped to 20-95), a popup is already open, or no page is connected.
+
+```
+Popup = { pane: id, w: percent, h: percent, closeOnExit: bool }
+```
+
+The hub keeps at most one Popup and broadcasts it as `popup` (every page shows it; a page that
+connects later gets it in `hello.popup`). The popup pane is an ordinary pane for `input`, `resize`,
+`snapshot` and the binary output frames, so its output takes the same path as every pane. It is never
+in a window: the hub's layout sanitizer drops it from any `layout` proposal or command, clients never
+adopt it (`orphanPanes` skips `popup: true`), `list-panes` / `choose-tree` leave it out, `list-panes -a`
+lists it last as `popup: %<id> ... (popup)`, and `split-window`, `select-pane`, `swap-pane`,
+`resize-pane`, `break-pane` and `join-pane` refuse it (`pane %<id> is a popup; it is never placed in a
+window`). `send-keys`, `paste-buffer`, `send-to-pane` and `buffer-paste` reach it alone, under the
+`[MAC]` secret rule.
+
+The popup closes when its pane is closed (`close`, `kill-pane -t <id>`); with `closeOnExit` (`-E`) the
+hub closes the pane as soon as its process exits. Without it an exited popup stays open (the pane is
+`exited`) until it is closed. Either way the hub sends `closed` and then `popup` with `popup: null`,
+and the pane is gone from the registry; a closed pane sends no further `pane` updates. In the browser
+every key goes to the popup while it is open (Esc included); prefix Esc, x or P closes it (a `close`
+message), prefix-prefix sends the prefix into it, `?`, `:` and `d` work as usual, and other prefix keys
+are held back (`popupCommand` in `public/keys.js`). Focus returns to the window's active pane.
 
 ## choose-tree (stage 11)
 

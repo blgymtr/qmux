@@ -157,6 +157,7 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 | `[` | vi copy mode with a visible copy cursor (see below); `y` / `Enter` copy and leave, `q` / `Esc` leave |
 | `]` | Paste the newest paste buffer into the active pane (no Enter is pressed) |
 | `#` | Choose a paste buffer: newest first, masked first lines; `j`/`k` or arrows move, `Enter` pastes into the active pane, `d` deletes, `q`/`Esc` leaves; click selects, double click pastes |
+| `P` | Popup: a floating terminal in the middle of the page (`display-popup`, see below). Inside it, `Ctrl+B Esc`, `Ctrl+B x` or `Ctrl+B P` closes it |
 | `d` | Detach this page; panes keep running, `Enter` attaches again |
 | `?` | Key help |
 | `Ctrl+B` | Send `Ctrl+B` to the program |
@@ -219,6 +220,32 @@ written to any pane before that choice. **Send masked** / `--mask` masks the tex
 panes only; the `[PC]` panes get it as is, the same as a single `[PC]` pane always does. **Send as is**
 / `--raw` is logged on the hub with every `[MAC]` pane that got the unmasked text (never the text).
 
+#### Popups (`display-popup`)
+
+`Ctrl+B P` (or `Ctrl+B :` `display-popup`, alias `popup`) opens a temporary terminal floating in the
+middle of the page, 80% wide and 60% high by default: `-w` / `-h` take a percentage of the page
+(`70` or `70%`), clamped to 20-95. It starts a **new pane from a `config.json` profile**, by name:
+`-p <profile>`, by default the current pane's profile (else `defaultProfile`). There is no shell-command
+argument like tmux's: an extra word is refused, an unknown profile too. One popup at a time.
+
+- **Keys:** while the popup is open every key goes to the program inside, `Esc` included (vim, less).
+  The prefix still works for closing: `Ctrl+B Esc`, `Ctrl+B x` or `Ctrl+B P` closes the popup;
+  `Ctrl+B Ctrl+B` sends the prefix into it, and `?`, `:` and `d` work as usual. Other prefix keys
+  wait until the popup is closed (they would act on the window behind it). The **x** button in the
+  popup's title bar closes it too. Focus then goes back to the pane that had it.
+- **Exit:** with `-E` the popup closes when its program exits. Without `-E` it stays open showing
+  `exited (code)`, like tmux, until you close it. Either way the hub closes the pane: nothing is left
+  behind.
+- **Visibility:** the popup belongs to the hub, like the layout, so **every connected page shows it**
+  (a page that connects later too) and any of them can close it. It stays open when pages
+  disconnect. `qmux popup` from the CLI therefore opens it on every connected page; with no page
+  connected it is refused (`no browser page is connected`).
+- **Not a window pane:** the popup pane is never placed in a window (and never adopted into one).
+  `list-panes` and `choose-tree` do not show it; `list-panes -a` lists it last, marked `(popup)`.
+  Commands that move panes between windows (`split-window`, `select-pane`, `swap-pane`, `resize-pane`,
+  `break-pane`, `join-pane`) refuse it; `send-keys`, `paste-buffer`, `capture-pane` and
+  `kill-pane -t <id>` work on it like on any pane, with the same `[MAC]` secret rule.
+
 ### Commands: `Ctrl+B :`, the `qmux` CLI and `qmux.conf`
 
 One engine (`src/commands.js`) runs tmux-style commands from three places, with the same rules:
@@ -241,6 +268,7 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
   qmux paste-buffer -t 3
   qmux setw synchronize-panes on
   qmux show-window-options
+  qmux popup -E -w 70 -h 50 -p pwsh
   ```
 
   `qmux` without arguments (or with `--port` / `--no-open` / `--run-dir`) still starts the hub. The CLI
@@ -267,7 +295,8 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
 `list-buffers` (`lsb`), `show-buffer` (`showb`) `[-b name]`, `set-buffer` (`setb`) `[-a] [-b name] data`,
 `paste-buffer` (`pasteb`) `[-d] [-b name] [--mask|--raw] [-t pane]`, `delete-buffer` (`deleteb`)
 `[-b name]` and `choose-buffer`, and the window options `set-window-option` (`setw`)
-`[-u] [-t window] synchronize-panes [on|off]` and `show-window-options` (`showw`) `[-t window] [option]`.
+`[-u] [-t window] synchronize-panes [on|off]` and `show-window-options` (`showw`) `[-t window] [option]`,
+and `display-popup` (`popup`) `[-E] [-w percent] [-h percent] [-p profile]`.
 `list-windows` marks a synchronized window with `(synchronized)`. Panes are named by id (`3` or `%3`), windows by index (`1`, `:1`) or
 `@id`. `choose-tree [-s|-w]` opens the tree of `Ctrl+B s` / `w` from the prompt or a bound key; from
 the CLI (`qmux choose-tree`) it prints the tree as text. `choose-buffer` likewise opens the list of
@@ -277,7 +306,7 @@ buffer; `paste-buffer -d` deletes the buffer after pasting.
 Safety rules:
 
 - **No OS programs.** There is no `run-shell`, `if-shell` or `respawn-pane`; new panes start only
-  `config.json` profiles, picked by name.
+  `config.json` profiles, picked by name. `display-popup` takes a profile too (`-p`), never a command.
 - **Safe options only:** `prefix` (`C-<letter>`), `history-limit` (100-50000), `mouse` (`on` / `off`),
   `base-index` (0-9) and `escape-time` (0-5000). Anything else is refused.
 - **Bindings** use the prefix table only and must parse; a binding that holds a secret is refused.

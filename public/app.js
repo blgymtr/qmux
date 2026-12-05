@@ -2,11 +2,11 @@
 // The hub owns every pane and the shared window layout; this page renders them, sends keystrokes,
 // asks for sizes and proposes layout changes. Authentication rides on the HttpOnly cookie set by the hub.
 import * as L from './layout.js';
-import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_KEY_HELP, COPY_HELP, TREE_HELP, BUFFER_HELP, copyModeKey, treeKey, bufferKey, isCaptureKey } from './keys.js';
+import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_KEY_HELP, COPY_HELP, TREE_HELP, BUFFER_HELP, copyModeKey, treeKey, bufferKey, isCaptureKey, popupCommand } from './keys.js';
 import * as T from './tree.js';
 import * as CM from './copymode.js';
 import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState, showTargetBar,
-  sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel, syncBadge } from './ui.js';
+  sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel, syncBadge, popupRect } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -78,6 +78,7 @@ const state = {
   tree: null,             // choose-tree overlay (stage 11), see openTree
   buffers: [],            // paste buffers on the hub (stage 11): [{ name, size, lines, preview }], masked, newest first
   chooser: null,          // choose-buffer sheet (Ctrl+B #), see openBuffers
+  popup: null,            // display-popup (stage 11): { pane, w, h, closeOnExit } from the hub, shown on every page
 };
 
 const TREE_POLL_MS = 800;     // preview refresh while the selection stays
@@ -160,13 +161,23 @@ function ensurePane(info) {
   const title = el('span', 'title');
   const size = el('span', 'size');
   const tools = el('span', 'tools');
-  tools.append(
-    toolButton('send', 'Send the selection or some text to another pane (no Enter unless Execute)', () => openSendSheet(id)),
-    toolButton('zoom', 'Zoom in / out (prefix z)', () => { selectPane(id); command({ cmd: 'zoom' }); }),
-    toolButton('row', 'Split left / right (prefix %)', () => splitFrom(id, 'row')),
-    toolButton('col', 'Split top / bottom (prefix ")', () => splitFrom(id, 'col')),
-    toolButton('close', 'Close the pane (prefix x)', () => askClose(id), 'danger'),
-  );
+  if (info.popup) {
+    // A popup pane (stage 11) never goes into a window: no zoom or split, and the close button
+    // closes it at once (like prefix Esc).
+    tools.append(
+      toolButton('send', 'Send the selection or some text to another pane (no Enter unless Execute)', () => openSendSheet(id)),
+      toolButton('close', 'Close the popup (prefix Esc)', () => send({ t: 'close', pane: id }), 'danger'),
+    );
+    head.append(el('span', 'popup-tag', 'POPUP'));
+  } else {
+    tools.append(
+      toolButton('send', 'Send the selection or some text to another pane (no Enter unless Execute)', () => openSendSheet(id)),
+      toolButton('zoom', 'Zoom in / out (prefix z)', () => { selectPane(id); command({ cmd: 'zoom' }); }),
+      toolButton('row', 'Split left / right (prefix %)', () => splitFrom(id, 'row')),
+      toolButton('col', 'Split top / bottom (prefix ")', () => splitFrom(id, 'col')),
+      toolButton('close', 'Close the pane (prefix x)', () => askClose(id), 'danger'),
+    );
+  }
   head.append(host, dot, title, size, tools);
   const body = el('div', 'card-body');
   const termHost = el('div', 'term-host');
@@ -210,6 +221,7 @@ function ensurePane(info) {
   pane = { id, info, term, fit, search, slot, card, head: { host, dot, title, size }, body, bar: null, exitNote: null };
   state.panes.set(id, pane);
   updateHead(pane);
+  if (state.popup && state.popup.pane === id) mountPopup();
   return pane;
 }
 
@@ -227,7 +239,7 @@ function updateHead(pane) {
   head.size.textContent = `${info.cols}x${info.rows}`;
   pane.card.classList.toggle('alert', info.state === 'needs_input');
   if (info.state === 'exited' && !pane.exitNote) {
-    pane.exitNote = el('div', 'exit-note', `exited (${info.exitCode}) - prefix x closes`);
+    pane.exitNote = el('div', 'exit-note', `exited (${info.exitCode}) - ${info.popup ? 'prefix Esc closes the popup' : 'prefix x closes'}`);
     pane.body.append(pane.exitNote);
   }
 }
@@ -262,14 +274,15 @@ function scheduleFit() {
 
 function fitVisible() {
   const win = currentWin();
-  if (!win) return;
-  for (const r of stageRects(win).panes) {
-    const pane = state.panes.get(r.pane);
+  const ids = win ? stageRects(win).panes.map((r) => r.pane) : [];
+  if (state.popup) ids.push(state.popup.pane); // the popup box has a size of its own
+  for (const id of ids) {
+    const pane = state.panes.get(id);
     if (!pane) continue;
-    const want = resizeRequest(pane.fit.proposeDimensions(), pane.info, state.sizeReq.get(r.pane));
+    const want = resizeRequest(pane.fit.proposeDimensions(), pane.info, state.sizeReq.get(id));
     if (!want) continue;
-    state.sizeReq.set(r.pane, want);
-    send({ t: 'resize', pane: r.pane, ...want });
+    state.sizeReq.set(id, want);
+    send({ t: 'resize', pane: id, ...want });
   }
 }
 
@@ -412,6 +425,7 @@ function placeSlots(win) {
     s.left = pct(r.x); s.top = pct(r.y); s.width = pct(r.w); s.height = pct(r.h);
   }
   for (const [id, pane] of state.panes) {
+    if (pane.info.popup) continue; // the popup box places it (mountPopup)
     if (!shown.has(id)) { pane.slot.classList.add('off'); pane.slot.removeAttribute('style'); }
     pane.card.classList.toggle('active', !!win && win.active === id);
   }
@@ -513,6 +527,7 @@ function renderStatus() {
   $('chip-prefix').hidden = !state.prefix.armed;
   $('chip-copy').hidden = state.copy === null;
   $('chip-search').hidden = state.searching === null;
+  $('chip-popup').hidden = !state.popup;
   const msg = $('msg');
   if (state.ask) { msg.textContent = state.ask.text; msg.className = 'seg msg ask'; }
   else if (state.copy !== null && !state.msgTimer) {
@@ -921,7 +936,8 @@ function setDrawer(open) {
 }
 
 function focusActive(force) {
-  const pane = activePane();
+  // An open popup takes the keys; once it closes, the window's active pane gets them back.
+  const pane = (state.popup && state.panes.get(state.popup.pane)) || activePane();
   if (!pane || state.searching !== null || state.detached || !$('overlay').hidden) return;
   const tag = document.activeElement && document.activeElement.tagName;
   if (!force && (tag === 'INPUT' || tag === 'SELECT')) return;
@@ -1141,6 +1157,53 @@ function hideSheet() {
   state.chooser = null;
   $('overlay').hidden = true;
   focusActive(true);
+}
+
+// ---------------------------------------------------------------- display-popup (stage 11)
+// The hub holds at most one popup and sends it to every page (hello.popup, then 'popup'). Its pane
+// is an ordinary pane (same output frames, same snapshot) whose card sits in #popup-box instead of
+// the stage. Keys go to it while it is open; prefix Esc, x or P closes it (popupCommand in keys.js).
+
+function setPopup(p) {
+  const old = state.popup;
+  state.popup = p && Number.isInteger(p.pane) ? { pane: p.pane, w: p.w, h: p.h, closeOnExit: p.closeOnExit === true } : null;
+  if (old && (!state.popup || old.pane !== state.popup.pane)) {
+    const o = state.panes.get(old.pane);
+    if (o) { o.slot.classList.add('off'); $('cards').append(o.slot); } // normally closed already
+  }
+  if (!state.popup) {
+    $('popup').hidden = true;
+    $('popup-box').replaceChildren();
+    state.focused = null;
+    focusActive(true); // back to the pane that had the keys before
+    renderStatus();
+    return;
+  }
+  if (state.copy !== null) leaveCopy();
+  if (state.searching !== null) closeSearch();
+  mountPopup();
+}
+
+function mountPopup() {
+  const p = state.popup;
+  const pane = p && state.panes.get(p.pane);
+  if (!pane) return;
+  const r = popupRect(p.w, p.h);
+  const box = $('popup-box');
+  Object.assign(box.style, { left: `${r.left}%`, top: `${r.top}%`, width: `${r.width}%`, height: `${r.height}%` });
+  if (pane.slot.parentElement !== box) box.replaceChildren(pane.slot);
+  pane.slot.classList.remove('off');
+  pane.slot.removeAttribute('style');
+  pane.card.classList.add('active');
+  $('popup').hidden = false;
+  state.focused = null;
+  focusActive(true);
+  scheduleFit();
+  renderStatus();
+}
+
+function closePopup() {
+  if (state.popup) send({ t: 'close', pane: state.popup.pane });
 }
 
 // ---------------------------------------------------------------- paste buffers (stage 11)
@@ -1504,9 +1567,17 @@ function reattach() {
 function command(r) {
   if (r.cmd === 'prefix' || r.cmd === 'wait') { renderStatus(); return; }
   renderStatus();
+  if (state.popup) {
+    // Stage 11: a popup is open. Esc, x and P close it; most other prefix keys would act on the
+    // window behind it, so they wait until it is closed.
+    const how = popupCommand(r);
+    if (how === 'close') { closePopup(); return; }
+    if (how === 'blocked') { flash('a popup is open: prefix Esc closes it first'); return; }
+  }
   const win = currentWin();
-  const active = win ? win.active : null;
+  const active = state.popup ? state.popup.pane : win ? win.active : null; // send-prefix goes into the popup
   switch (r.cmd) {
+    case 'close-popup': break; // prefix Esc without a popup: nothing to close
     case 'send-prefix': if (active !== null) send({ t: 'input', pane: active, data: r.data }); break;
     case 'split-row': case 'split-col':
       if (active !== null) splitFrom(active, r.cmd === 'split-row' ? 'row' : 'col'); else newWindow();
@@ -1808,6 +1879,7 @@ function onMessage(msg) {
       state.signalLib = msg.signalLib || null;
       state.buffers = Array.isArray(msg.buffers) ? msg.buffers : [];
       drawBuffers();
+      setPopup(msg.popup || null); // a popup opened before this page connected shows here too
       // A restarted hub numbers its entries from 1 again: the old read mark would hide them.
       if (maxSignal(state.signals) < state.signalsRead) state.signalsRead = 0;
       fillTargets();
@@ -1853,7 +1925,16 @@ function onMessage(msg) {
       scheduleFit();
       drawTree();
       break;
-    case 'closed': dropPane(msg.pane); render(); drawTree(); break;
+    case 'closed':
+      dropPane(msg.pane);
+      if (state.popup && state.popup.pane === msg.pane) setPopup(null);
+      render();
+      drawTree();
+      break;
+    case 'popup':
+      setPopup(msg.popup || null);
+      if (state.popup) flash(`popup: pane ${state.popup.pane} - prefix Esc closes it${state.popup.closeOnExit ? ' (so does its exit)' : ''}`);
+      break;
     case 'preview': {
       // Only the newest answer for the pane on show; a rate-limited one is asked again shortly.
       const t = state.tree;

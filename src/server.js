@@ -303,12 +303,25 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   // Windows and splits, shared by every client like a tmux session. Clients send whole layouts;
   // the hub keeps only well-formed parts that point at live panes and broadcasts the result.
   let layout = emptyLayout();
+  // display-popup (stage 11): at most one popup, shown on every connected page. Its pane carries
+  // popup: true and is never placed in a window (the layout sanitizer leaves it out). It goes away
+  // when the pane is closed (prefix Esc, the close button, kill-pane) and, with -E, when its
+  // program exits. { pane, w, h, closeOnExit } | null
+  let popup = null;
+  const windowPanes = () => new Set(panes.list().filter((p) => p.popup !== true).map((p) => p.id));
 
   panes.on('update', (info) => broadcast({ t: 'pane', pane: info }));
+  panes.on('update', (info) => {
+    if (popup && popup.closeOnExit && info.id === popup.pane && info.state === 'exited') panes.close(info.id);
+  });
   panes.on('output', (id, data) => { const p = panes.get(id); if (p) signals.feed(p.info, data); });
   panes.on('closed', (id) => {
     signals.forget(id);
     broadcast({ t: 'closed', pane: id });
+    if (popup && popup.pane === id) {
+      popup = null;
+      broadcast({ t: 'popup', popup: null });
+    }
     layout = removePane(layout, id);
     broadcast({ t: 'layout', layout });
   });
@@ -397,7 +410,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   const cmdCtx = {
     layout: () => layout,
     setLayout: (next) => {
-      layout = sanitizeLayout(next, new Set(panes.list().map((p) => p.id)));
+      layout = sanitizeLayout(next, windowPanes());
       broadcast({ t: 'layout', layout });
     },
     panes: () => panes.list(),
@@ -420,6 +433,15 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     readConf,
     buffers,
     bracketedPaste: (id) => panes.bracketedPaste(id),
+    // display-popup (stage 11): the command checks the profile, the size and that no popup is open.
+    clients: () => clients.size,
+    popup: () => popup,
+    openPopup: ({ profile, workspace, cols, rows, w, h, closeOnExit }) => {
+      const info = panes.spawn({ profile, workspace, cols, rows, target: spawnTarget(workspace), popup: true });
+      popup = { pane: info.id, w, h, closeOnExit: closeOnExit === true };
+      broadcast({ t: 'popup', popup });
+      return info;
+    },
     log,
   };
 
@@ -486,7 +508,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         return;
       case 'layout': {
         if (JSON.stringify(msg.layout ?? null).length > MAX_LAYOUT_BYTES) { reply({ t: 'error', message: 'layout too large' }); return; }
-        layout = sanitizeLayout(msg.layout, new Set(panes.list().map((p) => p.id)));
+        layout = sanitizeLayout(msg.layout, windowPanes()); // a popup pane never goes into a window
         broadcast({ t: 'layout', layout });
         return;
       }
@@ -773,7 +795,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       windowsPty: windowsPtyInfo(), transport, tunnel: tunnel ? tunnel.status() : null,
       ...panes.catalog(), workspaces: wsCatalog(), panes: panes.list(), layout,
       ...targetState(), status: monitor ? monitor.status() : null, scopeLib: scope.source,
-      signals: signals.list(), signalLib: signalLib.source, buffers: buffers.publicList(),
+      signals: signals.list(), signalLib: signalLib.source, buffers: buffers.publicList(), popup,
     }));
     syncClient(ws);
     broadcastClients();

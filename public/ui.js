@@ -77,10 +77,40 @@ export function splitSize(cols, rows, dir) {
   return dir === 'row' ? { cols: Math.max(2, Math.floor((c - 1) / 2)), rows: r } : { cols: c, rows: Math.max(2, Math.floor((r - 1) / 2)) };
 }
 
-// Panes the hub knows about that no window shows yet.
+// Panes the hub knows about that no window shows yet. A popup pane (stage 11) is never one: it
+// floats over the page and never goes into a window.
 export function orphanPanes(layout, infos) {
   const shown = new Set(layout.windows.flatMap((w) => leaves(w.root)));
-  return infos.filter((p) => !shown.has(p.id)).map((p) => p.id);
+  return infos.filter((p) => !shown.has(p.id) && p.popup !== true).map((p) => p.id);
+}
+
+// ---------------------------------------------------------------- display-popup (stage 11)
+
+export const POPUP_MIN = 20;
+export const POPUP_MAX = 95;
+export const POPUP_DEFAULT = { w: 80, h: 60 };
+
+// A popup width or height in percent of the page: 80, '80' or '80%', clamped to 20-95 and rounded.
+// undefined gives def. -> a whole number, or null when the value is not a number at all.
+export function popupPercent(v, def) {
+  if (v === undefined) return popupPercent(def, 50);
+  const s = typeof v === 'number' ? String(v) : typeof v === 'string' ? v.trim().replace(/%$/, '') : '';
+  if (!/^\d{1,6}(\.\d+)?$/.test(s)) return null;
+  return Math.min(POPUP_MAX, Math.max(POPUP_MIN, Math.round(Number(s))));
+}
+
+// Where the popup box goes, centred, in percent of the page: { left, top, width, height }.
+export function popupRect(w, h) {
+  const width = popupPercent(w, POPUP_DEFAULT.w) ?? POPUP_DEFAULT.w;
+  const height = popupPercent(h, POPUP_DEFAULT.h) ?? POPUP_DEFAULT.h;
+  return { left: (100 - width) / 2, top: (100 - height) / 2, width, height };
+}
+
+// The size a popup pane starts at, from the cells of the window behind it (the page fits it later).
+export function popupCells(stage, w, h) {
+  const cols = Number(stage && stage.cols) > 0 ? Number(stage.cols) : 120;
+  const rows = Number(stage && stage.rows) > 0 ? Number(stage.rows) : 32;
+  return { cols: Math.max(20, Math.round((cols * w) / 100)), rows: Math.max(5, Math.round((rows * h) / 100)) };
 }
 
 // Gives every orphan pane a window of its own. Keeps the current window when there was one.

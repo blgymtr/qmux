@@ -12,11 +12,13 @@
 //   profiles (ids), workspaces ([{ id, type }]), defaults { profile, workspace }
 //   readConf(arg) -> { label, text }  (throws when the path is not an allowed qmux.conf)
 //   buffers (a BufferRing, memory only), bracketedPaste(id) -> bool
+//   clients() -> attached pages, popup() -> { pane, w, h, closeOnExit } | null,
+//   openPopup({ profile, workspace, cols, rows, w, h, closeOnExit }) -> info   (display-popup)
 //   log(line)
 // Every reply is passed through redact.js (and the private-key mask) before it leaves.
 import * as L from '../public/layout.js';
 import { KEY_HELP, DEFAULT_LINES, parsePrefix } from '../public/keys.js';
-import { splitSize } from '../public/ui.js';
+import { splitSize, popupPercent, popupCells, POPUP_DEFAULT } from '../public/ui.js';
 import { buildTree, treeText } from '../public/tree.js';
 import { redactText } from './redact.js';
 import { unmasked } from './interlock.js';
@@ -140,6 +142,14 @@ function paneTarget(ctx, spec) {
   return id;
 }
 
+// A pane target for a command that moves panes around windows. A popup pane (stage 11) is refused:
+// it floats over the page and is never placed in a window.
+function windowPane(ctx, spec) {
+  const id = paneTarget(ctx, spec);
+  if (ctx.pane(id).popup === true) fail(`pane %${id} is a popup; it is never placed in a window (prefix Esc closes it)`);
+  return id;
+}
+
 // Window targets: index as listed (base-index applies), :index or @id. Default: the current window.
 function windowTarget(ctx, spec) {
   const lay = ctx.layout();
@@ -230,7 +240,7 @@ const keyName = (k) => (k === ' ' ? 'Space' : k);
 // ---------------------------------------------------------------- commands
 
 const REFUSED = ['run-shell', 'run', 'if-shell', 'if', 'pipe-pane', 'pipep', 'respawn-pane', 'respawnp', 'respawn-window', 'respawnw',
-  'display-popup', 'popup', 'new-session', 'new', 'kill-server', 'command-prompt', 'confirm-before', 'confirm'];
+  'new-session', 'new', 'kill-server', 'command-prompt', 'confirm-before', 'confirm'];
 // tmux's buffer <-> file commands: qmux paste buffers live in the hub's memory only.
 const REFUSED_DISK = ['save-buffer', 'saveb', 'load-buffer', 'loadb'];
 const refusedWhy = (name) => (REFUSED_DISK.includes(name)
@@ -280,6 +290,12 @@ def('list-panes', 'lsp', '[-a] [-t window]', { bool: 'a', value: 't' }, (ctx, { 
       lines.push(`${where}: %${id} ${hostTag(p.host)} ${p.title} ${p.cols}x${p.rows} ${p.state} [${p.workspace}]${id === w.active ? ' (active)' : ''}`);
     });
   }
+  // A popup pane (stage 11) is in no window: only -a shows it, marked (popup).
+  if (flags.a) {
+    for (const p of ctx.panes()) {
+      if (p.popup === true) lines.push(`popup: %${p.id} ${hostTag(p.host)} ${p.title} ${p.cols}x${p.rows} ${p.state} [${p.workspace}] (popup)`);
+    }
+  }
   return lines.join('\n');
 });
 
@@ -319,7 +335,7 @@ def('new-window', 'neww', '[-d] [-n name] [-t workspace] [profile]', { bool: 'd'
 });
 
 def('split-window', 'splitw', '[-h|-v] [-d] [-p percent] [-t pane] [profile]', { bool: 'hvd', value: 'pt', args: [0, 1] }, (ctx, { flags, args }) => {
-  const target = paneTarget(ctx, flags.t);
+  const target = windowPane(ctx, flags.t);
   const t = ctx.pane(target);
   const dir = flags.h ? 'row' : 'col';
   const pct = flags.p === undefined ? 50 : int(flags.p, 'percent', 10, 90);
@@ -345,6 +361,33 @@ def('kill-pane', 'killp', '[-t pane]', { value: 't' }, (ctx, { flags }) => {
   return `closed pane %${id}`;
 });
 
+// display-popup (stage 11): a floating temporary terminal centred on every connected page. It starts
+// a NEW pane from a config.json profile only (-p; default: the current pane's profile, else the
+// default profile); tmux's shell-command argument does not exist here. -w / -h: percent of the page,
+// clamped to 20-95 (default 80 x 60). -E: close the popup when its program exits; without -E it
+// stays open showing the exit until prefix Esc (or the close button) closes it. One popup at a time.
+def('display-popup', 'popup', '[-E] [-w percent] [-h percent] [-p profile]', { bool: 'E', value: 'whp', args: [0, Infinity] }, (ctx, { flags, args }) => {
+  if (args.length) {
+    fail(`display-popup: no shell command: qmux never runs OS programs; a popup starts a config.json profile (-p ${ctx.profiles.join(' | ')})`);
+  }
+  const w = popupPercent(flags.w, POPUP_DEFAULT.w);
+  const h = popupPercent(flags.h, POPUP_DEFAULT.h);
+  if (w === null) fail('display-popup: -w must be a percentage of the page, like 80 or 80%');
+  if (h === null) fail('display-popup: -h must be a percentage of the page, like 60 or 60%');
+  const cur = L.currentWindow(ctx.layout());
+  const here = cur ? ctx.pane(cur.active) : null;
+  const fallback = here && ctx.profiles.includes(here.profile) ? here.profile : ctx.defaults.profile;
+  const profile = profileArg(ctx, flags.p, fallback);
+  const open = ctx.popup();
+  if (open) fail(`a popup is already open (pane %${open.pane}); close it first (prefix Esc)`);
+  const pages = ctx.clients();
+  if (pages < 1) fail('display-popup: no browser page is connected; a popup shows in the page (open qmux in the browser first)');
+  const workspace = here ? here.workspace : cur ? cur.workspace : ctx.defaults.workspace;
+  const size = popupCells(cur ? windowCells(ctx, cur) : null, w, h);
+  const info = ctx.openPopup({ profile, workspace, ...size, w, h, closeOnExit: Boolean(flags.E) });
+  return `popup: pane %${info.id} (${profile}) ${w}% x ${h}% on ${pages} page${pages === 1 ? '' : 's'}; prefix Esc closes it${flags.E ? ', and so does its exit' : ''}`;
+});
+
 def('kill-window', 'killw', '[-t window]', { value: 't' }, (ctx, { flags }) => {
   const w = windowTarget(ctx, flags.t);
   const ids = L.leaves(w.root);
@@ -358,7 +401,7 @@ def('select-window', 'selectw', '-t window', { value: 't' }, (ctx, { flags }) =>
 });
 
 def('select-pane', 'selectp', '[-L|-R|-U|-D] [-t pane]', { bool: 'LRUD', value: 't' }, (ctx, { flags }) => {
-  let id = paneTarget(ctx, flags.t);
+  let id = windowPane(ctx, flags.t);
   const dir = flags.L ? 'left' : flags.R ? 'right' : flags.U ? 'up' : flags.D ? 'down' : null;
   if (dir) {
     const w = L.windowOfPane(ctx.layout(), id);
@@ -395,10 +438,10 @@ def('swap-pane', 'swapp', '[-U|-D] [-s pane] [-t pane]', { bool: 'UD', value: 's
   let a;
   let b;
   if (flags.t !== undefined && !flags.U && !flags.D) {
-    a = paneTarget(ctx, flags.s);
-    b = paneTarget(ctx, flags.t);
+    a = windowPane(ctx, flags.s);
+    b = windowPane(ctx, flags.t);
   } else {
-    a = paneTarget(ctx, flags.s ?? flags.t);
+    a = windowPane(ctx, flags.s ?? flags.t);
     if (!L.windowOfPane(ctx.layout(), a)) fail(`pane ${a} is not in any window`);
     b = L.siblingPane(ctx.layout(), a, flags.U ? -1 : 1);
   }
@@ -414,7 +457,7 @@ def('rotate-window', 'rotatew', '[-D|-U] [-t window]', { bool: 'DU', value: 't' 
 });
 
 def('resize-pane', 'resizep', '[-L|-R|-U|-D] [-Z] [-t pane] [cells]', { bool: 'LRUDZ', value: 't', args: [0, 1] }, (ctx, { flags, args }) => {
-  const id = paneTarget(ctx, flags.t);
+  const id = windowPane(ctx, flags.t);
   const w = L.windowOfPane(ctx.layout(), id) || fail(`pane ${id} is not in any window`);
   if (flags.Z) { ctx.setLayout(L.toggleZoom(ctx.layout(), w.id)); return ''; }
   const d = ['L', 'R', 'U', 'D'].find((k) => flags[k]) || fail('resize-pane: give a direction (-L, -R, -U or -D) or -Z');
@@ -426,7 +469,7 @@ def('resize-pane', 'resizep', '[-L|-R|-U|-D] [-Z] [-t pane] [cells]', { bool: 'L
 });
 
 def('break-pane', 'breakp', '[-d] [-n name] [-s pane]', { bool: 'd', value: 'nst' }, (ctx, { flags }) => {
-  const id = paneTarget(ctx, flags.s ?? flags.t);
+  const id = windowPane(ctx, flags.s ?? flags.t);
   const cur = L.currentWindow(ctx.layout());
   let next = L.breakPane(ctx.layout(), id, { name: flags.n ? String(flags.n).slice(0, 60) : '' });
   if (flags.d && cur && L.findWindow(next, cur.id)) next = L.selectWindow(next, cur.id);
@@ -436,8 +479,8 @@ def('break-pane', 'breakp', '[-d] [-n name] [-s pane]', { bool: 'd', value: 'nst
 
 def('join-pane', 'joinp', '[-h|-v] [-d] [-p percent] -s pane -t pane', { bool: 'hvd', value: 'stp' }, (ctx, { flags }) => {
   if (flags.s === undefined && flags.t === undefined) fail('usage: join-pane [-h|-v] [-p percent] -s pane -t pane');
-  const src = paneTarget(ctx, flags.s);
-  const dst = paneTarget(ctx, flags.t);
+  const src = windowPane(ctx, flags.s);
+  const dst = windowPane(ctx, flags.t);
   const pct = flags.p === undefined ? 50 : int(flags.p, 'percent', 10, 90);
   let next = L.joinPane(ctx.layout(), src, dst, flags.h ? 'row' : 'col', pct / 100);
   if (flags.d) next = L.selectPane(next, dst);
