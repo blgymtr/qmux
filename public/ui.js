@@ -53,13 +53,28 @@ export function windowLabel(win, titleOf) {
   return t || `window ${win.id}`;
 }
 
-// tmux-like window list for the status line: "0:pwsh* 1:bash". base: set-option base-index.
-export function statusWindows(layout, titleOf, max = 24, base = 0) {
+// tmux-like window list for the status line: "0:pwsh* 1:bash#". base: set-option base-index.
+// alertOf(windowId) -> { activity, silence } | null (stage 11 monitor flags; never on the current one).
+export function statusWindows(layout, titleOf, max = 24, base = 0, alertOf = () => null) {
   return layout.windows.map((w, i) => {
     let label = windowLabel(w, titleOf);
     if (label.length > max) label = label.slice(0, max - 1) + '~';
-    return `${i + base}:${label}${w.id === layout.current ? '*' : ''}${w.zoom ? 'Z' : ''}`;
+    const cur = w.id === layout.current;
+    return `${i + base}:${label}${cur ? '*' : ''}${w.zoom ? 'Z' : ''}${cur ? '' : alertMarks(alertOf(w.id))}`;
   }).join(' ');
+}
+
+// tmux's window alert flags (stage 11): # activity (monitor-activity), ~ silence (monitor-silence).
+export function alertMarks(a) {
+  return a && typeof a === 'object' ? `${a.activity === true ? '#' : ''}${a.silence === true ? '~' : ''}` : '';
+}
+
+// The tooltip for a window's alert marks.
+export function alertTitle(a) {
+  const parts = [];
+  if (a && a.activity === true) parts.push('# activity: a pane of this window wrote output (monitor-activity)');
+  if (a && a.silence === true) parts.push('~ silence: no output for the monitor-silence time');
+  return parts.length ? `${parts.join('; ')}. Selecting the window clears it.` : '';
 }
 
 // Where every pane of a window goes on the stage, honouring zoom.

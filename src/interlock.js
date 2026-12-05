@@ -20,8 +20,16 @@ const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 // `buffer-saved` and `sent` name a buffer only. Buffer text itself never leaves the hub unmasked.
 // display-popup (stage 11): `popup` (and hello.popup) is null or { pane, w, h, closeOnExit } only;
 // the popup's terminal output takes the normal output frames like every pane.
+// pipe-pane (stage 11): `pipes` (and hello.pipes) is a list of { pane, name } only: a pane id and a
+// bare *.log file name, never a folder or the piped text. Window alerts (monitor-activity /
+// monitor-silence): `alerts` (and hello.alerts) is a list of { window, activity, silence } only.
 export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist',
-  'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options', 'preview', 'buffers', 'buffer-saved', 'popup']);
+  'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options', 'preview', 'buffers', 'buffer-saved', 'popup',
+  'pipes', 'alerts']);
+export const PIPE_KEYS = ['pane', 'name'];
+export const ALERT_KEYS = ['window', 'activity', 'silence'];
+// A pipe-pane file name: a bare name ending in .log (src/pipes.js checks it before any file is opened).
+export const PIPE_NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}\.log$/;
 export const POPUP_KEYS = ['pane', 'w', 'h', 'closeOnExit'];
 export const SIGNAL_KEYS = ['n', 'pattern', 'label', 'rank', 'line', 'source', 'pane', 'host', 'target', 'ts'];
 export const BUFFER_KEYS = ['name', 'size', 'lines', 'preview'];
@@ -78,6 +86,34 @@ function checkPopup(p, where) {
   if (!Number.isInteger(p.pane) || p.pane < 1) return `${where}.pane is not a pane id`;
   for (const f of ['w', 'h']) if (!Number.isInteger(p[f]) || p[f] < 20 || p[f] > 95) return `${where}.${f} is not a size from 20 to 95`;
   if (typeof p.closeOnExit !== 'boolean') return `${where}.closeOnExit is not true or false`;
+  return null;
+}
+
+export const plainPipeName = (s) => typeof s === 'string' && PIPE_NAME.test(s) && !s.includes('..') && !unmasked(s);
+
+function checkPipes(list, where) {
+  if (!Array.isArray(list)) return `${where} is not a list`;
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (!isObj(e)) return `${where}[${i}] is not an object`;
+    const k = onlyKeys(e, PIPE_KEYS);
+    if (k) return `${where}[${i}].${k} is not allowed`;
+    if (!Number.isInteger(e.pane) || e.pane < 1) return `${where}[${i}].pane is not a pane id`;
+    if (!plainPipeName(e.name)) return `${where}[${i}].name is not a bare pipe file name`;
+  }
+  return null;
+}
+
+function checkAlerts(list, where) {
+  if (!Array.isArray(list)) return `${where} is not a list`;
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (!isObj(e)) return `${where}[${i}] is not an object`;
+    const k = onlyKeys(e, ALERT_KEYS);
+    if (k) return `${where}[${i}].${k} is not allowed`;
+    if (!Number.isInteger(e.window) || e.window < 1) return `${where}[${i}].window is not a window id`;
+    if (typeof e.activity !== 'boolean' || typeof e.silence !== 'boolean') return `${where}[${i}] flags are not true or false`;
+  }
   return null;
 }
 
@@ -169,6 +205,15 @@ export function interlockCheck(msg) {
     }
     const p = checkPopup(msg.popup, 'msg.popup');
     if (p) return { ok: false, why: p };
+  }
+  for (const [kind, check] of [['pipes', checkPipes], ['alerts', checkAlerts]]) {
+    if (!isObj(msg) || (msg.t !== kind && msg[kind] === undefined)) continue;
+    if (msg.t === kind) {
+      const k = onlyKeys(msg, ['t', kind]);
+      if (k) return { ok: false, why: `msg.${k} is not allowed` };
+    }
+    const why = check(msg[kind], `msg.${kind}`);
+    if (why) return { ok: false, why };
   }
   if (isObj(msg) && msg.t === 'sent' && msg.buffer !== undefined && !plainBufferName(msg.buffer)) {
     return { ok: false, why: 'msg.buffer is not a plain buffer name' };

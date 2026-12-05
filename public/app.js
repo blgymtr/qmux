@@ -6,7 +6,8 @@ import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_KEY_HELP, COPY_HELP, TREE_HE
 import * as T from './tree.js';
 import * as CM from './copymode.js';
 import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState, showTargetBar,
-  sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel, syncBadge, popupRect } from './ui.js';
+  sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel, syncBadge, popupRect,
+  alertMarks, alertTitle } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -79,6 +80,8 @@ const state = {
   buffers: [],            // paste buffers on the hub (stage 11): [{ name, size, lines, preview }], masked, newest first
   chooser: null,          // choose-buffer sheet (Ctrl+B #), see openBuffers
   popup: null,            // display-popup (stage 11): { pane, w, h, closeOnExit } from the hub, shown on every page
+  pipes: new Map(),       // pipe-pane (stage 11): pane id -> file name in the hub's pipes folder
+  alerts: new Map(),      // window alerts from the hub (stage 11): window id -> { activity, silence }
 };
 
 const TREE_POLL_MS = 800;     // preview refresh while the selection stays
@@ -89,6 +92,7 @@ const HIST_MAX = 100;
 const COMPLETE_ARGS = {
   'select-layout': L.LAYOUTS, selectl: L.LAYOUTS,
   'set-option': ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time'], set: ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time'],
+  'set-window-option': ['synchronize-panes', 'monitor-activity', 'monitor-silence'], setw: ['synchronize-panes', 'monitor-activity', 'monitor-silence'],
 };
 const baseIndex = () => Number(state.options['base-index']) || 0;
 
@@ -160,6 +164,8 @@ function ensurePane(info) {
   const dot = el('span', 'dot');
   const title = el('span', 'title');
   const size = el('span', 'size');
+  const pipe = el('span', 'pipe-tag', 'PIPE'); // pipe-pane (stage 11): shown while the hub pipes this pane
+  pipe.hidden = true;
   const tools = el('span', 'tools');
   if (info.popup) {
     // A popup pane (stage 11) never goes into a window: no zoom or split, and the close button
@@ -178,7 +184,7 @@ function ensurePane(info) {
       toolButton('close', 'Close the pane (prefix x)', () => askClose(id), 'danger'),
     );
   }
-  head.append(host, dot, title, size, tools);
+  head.append(host, dot, title, pipe, size, tools);
   const body = el('div', 'card-body');
   const termHost = el('div', 'term-host');
   body.append(termHost);
@@ -218,7 +224,7 @@ function ensurePane(info) {
     }
   }, 0));
 
-  pane = { id, info, term, fit, search, slot, card, head: { host, dot, title, size }, body, bar: null, exitNote: null };
+  pane = { id, info, term, fit, search, slot, card, head: { host, dot, title, size, pipe }, body, bar: null, exitNote: null };
   state.panes.set(id, pane);
   updateHead(pane);
   if (state.popup && state.popup.pane === id) mountPopup();
@@ -237,6 +243,9 @@ function updateHead(pane) {
   head.title.title = `${info.title} - ${info.profile} in ${info.workspace} (${info.workspaceType})`
     + (info.session ? ` - tmux session ${info.session} on the Mac` : '');
   head.size.textContent = `${info.cols}x${info.rows}`;
+  const piped = state.pipes.get(info.id);
+  head.pipe.hidden = !piped;
+  head.pipe.title = piped ? `pipe-pane: this pane's output is appended to pipes/${piped} in the hub's run folder (ANSI-stripped, masked). pipe-pane -t ${info.id} stops it` : '';
   pane.card.classList.toggle('alert', info.state === 'needs_input');
   if (info.state === 'exited' && !pane.exitNote) {
     pane.exitNote = el('div', 'exit-note', `exited (${info.exitCode}) - ${info.popup ? 'prefix Esc closes the popup' : 'prefix x closes'}`);
@@ -385,6 +394,9 @@ function renderTree() {
       if (ids.some((id) => { const p = state.panes.get(id); return p && p.info.state === 'needs_input'; })) wr.classList.add('alert');
       wr.append(el('span', 'idx', String(index + baseIndex())), el('span', 'label', windowLabel(win, titleOf)));
       if (win.zoom) wr.append(el('span', 'zoomed', 'Z'));
+      // monitor-activity / monitor-silence (stage 11): # and ~ from the hub, never on the current window.
+      const marks = win.id === layout.current ? '' : alertMarks(state.alerts.get(win.id));
+      if (marks) { const a = el('span', 'alerted', marks); a.title = alertTitle(state.alerts.get(win.id)); wr.append(a); }
       const sync = syncBadge(win, hostOfPane);
       if (sync) { const s = el('span', `synced ${sync.cls}`, sync.short); s.title = sync.title; wr.append(s); }
       wr.title = 'Click to show, double-click to rename';
@@ -518,7 +530,7 @@ function toggleWorkspaceForm(open = !$('ws-form-host').hasChildNodes()) {
 }
 
 function renderStatus() {
-  $('windows').textContent = state.layout.windows.length ? statusWindows(state.layout, titleOf, 24, baseIndex()) : '-';
+  $('windows').textContent = state.layout.windows.length ? statusWindows(state.layout, titleOf, 24, baseIndex(), (id) => state.alerts.get(id)) : '-';
   // synchronize-panes (stage 11): the current window's badge; a [PC]+[MAC] window warns.
   const sync = syncBadge(currentWin(), hostOfPane);
   const chip = $('chip-sync');
@@ -1852,6 +1864,14 @@ function showTunnel(t) {
   seg.title = t.lastError ? `last ssh error: ${t.lastError}` : 'reverse tunnel to the Mac';
 }
 
+function setPipes(list) {
+  state.pipes = new Map((Array.isArray(list) ? list : []).filter((p) => p && Number.isInteger(p.pane) && typeof p.name === 'string').map((p) => [p.pane, p.name]));
+}
+
+function setAlerts(list) {
+  state.alerts = new Map((Array.isArray(list) ? list : []).filter((a) => a && Number.isInteger(a.window)).map((a) => [a.window, { activity: a.activity === true, silence: a.silence === true }]));
+}
+
 function onMessage(msg) {
   switch (msg.t) {
     case 'hello': {
@@ -1861,6 +1881,8 @@ function onMessage(msg) {
       state.catalog = { profiles: msg.profiles, workspaces: msg.workspaces, defaults: msg.defaults };
       state.options = { ...state.options, ...(msg.options || {}) };
       state.commands = Array.isArray(msg.commands) ? msg.commands : [];
+      setPipes(msg.pipes);
+      setAlerts(msg.alerts);
       try { state.prefix = new PrefixHandler(msg.prefix || 'C-b', msg.bindings || {}); } catch { state.prefix = new PrefixHandler('C-b', msg.bindings || {}); }
       fillProfiles(msg.profiles, msg.defaults.profile);
       for (const info of msg.panes) ensurePane(info);
@@ -1930,6 +1952,17 @@ function onMessage(msg) {
       if (state.popup && state.popup.pane === msg.pane) setPopup(null);
       render();
       drawTree();
+      break;
+    case 'pipes':
+      // pipe-pane (stage 11): pane ids and file names only; the PIPE mark in each title bar.
+      setPipes(msg.pipes);
+      for (const pane of state.panes.values()) updateHead(pane);
+      break;
+    case 'alerts':
+      // Window alerts (stage 11): # activity, ~ silence, in the sidebar and the status line.
+      setAlerts(msg.alerts);
+      renderTree();
+      renderStatus();
       break;
     case 'popup':
       setPopup(msg.popup || null);

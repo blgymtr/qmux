@@ -2,8 +2,10 @@
 // every operation returns a new state and never touches the one it was given.
 //
 // state  = { windows: [Window], current: windowId | null, nextId }
-// Window = { id, name, workspace, root: Node, active: paneId, zoom: bool, layout?, sync? }
+// Window = { id, name, workspace, root: Node, active: paneId, zoom: bool, layout?, sync?,
+//            monitorActivity?, monitorSilence? }
 //          sync: true while synchronize-panes is on (input to one pane reaches every pane).
+//          monitorActivity: true / monitorSilence: seconds (1-86400) are the monitor options.
 // Node   = { pane: id } | { dir: 'row' | 'col', children: [Node], sizes: [fractions summing to 1] }
 // 'row' puts children side by side (tmux "%"), 'col' stacks them (tmux '"').
 
@@ -385,6 +387,34 @@ export function setSync(state, windowId, on) {
   return s;
 }
 
+// Window options monitor-activity (on = true) and monitor-silence (whole seconds, 0 = off). Both are
+// left out of the window when off; the hub flags the window (src/monitor.js), the layout never does.
+export const MONITOR_SILENCE_MAX = 86400;
+
+export function setMonitorActivity(state, windowId, on) {
+  const s = clone(state);
+  const win = findWindow(s, windowId);
+  if (!win) throw new Error('no such window');
+  if (on) win.monitorActivity = true; else delete win.monitorActivity;
+  return s;
+}
+
+export function setMonitorSilence(state, windowId, seconds) {
+  const n = Number(seconds);
+  if (!Number.isInteger(n) || n < 0 || n > MONITOR_SILENCE_MAX) throw new Error(`monitor-silence must be a whole number of seconds from 0 to ${MONITOR_SILENCE_MAX}`);
+  const s = clone(state);
+  const win = findWindow(s, windowId);
+  if (!win) throw new Error('no such window');
+  if (n > 0) win.monitorSilence = n; else delete win.monitorSilence;
+  return s;
+}
+
+// A window's monitor-silence in seconds; 0 when off or not a valid value.
+export function silenceOf(win) {
+  const n = win ? win.monitorSilence : undefined;
+  return Number.isInteger(n) && n > 0 && n <= MONITOR_SILENCE_MAX ? n : 0;
+}
+
 // The panes an input aimed at `pane` reaches: every pane of its window while the window is
 // synchronized (the aimed pane first, each pane once), else the pane alone.
 export function syncTargets(state, pane) {
@@ -439,6 +469,8 @@ export function sanitizeLayout(raw, alive) {
       zoom: w.zoom === true && ps.length > 1,
       ...(LAYOUTS.includes(w.layout) ? { layout: w.layout } : {}),
       ...(w.sync === true ? { sync: true } : {}),
+      ...(w.monitorActivity === true ? { monitorActivity: true } : {}),
+      ...(silenceOf(w) ? { monitorSilence: silenceOf(w) } : {}),
     });
     maxId = Math.max(maxId, w.id);
   }

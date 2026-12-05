@@ -113,7 +113,7 @@ test('setw / showw: toggle, on / off, -t, -u; unknown options and values refused
   assert.equal(findCommand('setw')?.name, 'set-window-option');
   assert.equal(findCommand('showw')?.name, 'show-window-options');
   const ctx = ctxWith();
-  assert.equal((await runLine(ctx, 'showw')).output, 'synchronize-panes off');
+  assert.equal((await runLine(ctx, 'showw')).output, 'synchronize-panes off\nmonitor-activity off\nmonitor-silence 0');
   let r = await runLine(ctx, 'setw synchronize-panes');
   assert.equal(r.ok, true, r.error);
   assert.equal(r.output, 'synchronize-panes on for window 0 (3 panes)');
@@ -124,7 +124,7 @@ test('setw / showw: toggle, on / off, -t, -u; unknown options and values refused
   await runLine(ctx, 'set-window-option -t 1 synchronize-panes on');
   assert.equal(ctx.layout().windows[1].sync, true);
   assert.equal('sync' in ctx.layout().windows[0], false, '-t names the window');
-  assert.equal((await runLine(ctx, 'showw -t :1')).output, 'synchronize-panes on');
+  assert.equal((await runLine(ctx, 'showw -t :1 synchronize-panes')).output, 'synchronize-panes on');
   await runLine(ctx, 'setw -t 1 synchronize-panes on');
   assert.equal(ctx.layout().windows[1].sync, true, 'on twice stays on');
   await runLine(ctx, 'setw -u -t 1 synchronize-panes');

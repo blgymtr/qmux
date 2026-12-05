@@ -148,7 +148,7 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 | arrows, `o` | Move to the pane in that direction / the next pane |
 | `z` | Zoom the pane in and out |
 | `x` | Close the pane (answer `y`) |
-| `c`, `n`, `p`, `0`-`9` | New window, next, previous, go to window (`base-index` applies) |
+| `c`, `n`, `p`, `0`-`9` | New window, next, previous, go to window (`base-index` applies). A window marked `#` had output, `~` went silent (`monitor-activity` / `monitor-silence`, see below); going to it clears the mark |
 | `s` / `w` | Choose tree: every workspace, window and pane with a live, masked preview of the selected pane (`s` opens the current workspace, `w` the current window). `j`/`k` or arrows move, `h`/`l` close / open, `Enter` goes there, `x` closes the pane or window (answer `y`), `q`/`Esc` leaves; click selects, double click goes |
 | `Space` | Next layout (`even-horizontal`, `even-vertical`, `main-horizontal`, `main-vertical`, `tiled`) |
 | `{` / `}` | Swap the pane with the previous / next one |
@@ -220,6 +220,54 @@ written to any pane before that choice. **Send masked** / `--mask` masks the tex
 panes only; the `[PC]` panes get it as is, the same as a single `[PC]` pane always does. **Send as is**
 / `--raw` is logged on the hub with every `[MAC]` pane that got the unmasked text (never the text).
 
+#### Activity and silence (`monitor-activity`, `monitor-silence`)
+
+Two more window options, like tmux's, mark a window that is **not** the current one:
+
+- `setw monitor-activity on` (no value toggles, `off` / `-u` turns it off): the window gets a `#` as
+  soon as one of its panes writes output while another window is shown.
+- `setw monitor-silence 30` (whole seconds, 1-86400; `0` or `-u` turns it off): the window gets a `~`
+  when none of its panes wrote anything for 30 seconds (counted from its last output, from when you
+  left it, or from when the option was set, whichever is latest). Handy for "tell me when the build
+  stops scrolling".
+
+`-t` names another window, as for `synchronize-panes`. The marks show after the window's name in the
+status line (`1:build#`, `2:scan~`, tmux style), in the sidebar next to the window, and in
+`list-windows`. The hub decides them (from the pane output times it already keeps), so every page
+shows the same marks. A mark stays until the window becomes the current one (`select-window`, a click
+in the sidebar, `Ctrl+B n` / `p` / `0`-`9`, any page) or the option is turned off. The current window
+never gets a mark. `showw` prints all three window options.
+
+#### Piping a pane to a file (`pipe-pane`)
+
+`Ctrl+B :` `pipe-pane build` (alias `pipep`; or `qmux pipe-pane -t 3 build`) appends everything the
+current pane (or `-t pane`) prints from now on to **`<run folder>/pipes/build.log`** (`run/pipes/`
+unless the hub runs with `--run-dir`). Without a name the file is `pane-<id>-<time>.log`. The same
+command again stops it (a toggle, like tmux); `-o` only starts a pipe and never stops one. The pipe
+also stops when the pane exits or is closed. The pane's title bar shows a small **PIPE** mark while it
+is piped (its tooltip names the file), and `list-panes` adds `(piped)`.
+
+What reaches the disk, and what does not:
+
+- **Masked, line by line, before writing.** The output is decoded, stripped of ANSI escape sequences
+  (colours, cursor moves, titles) and cut into lines; every line goes through `redact.js` (Bearer and
+  other `Authorization` values, cookies, API key headers, JWTs, AWS / GitHub / Stripe / Google /
+  OpenAI-style keys) and private key blocks are replaced from their `BEGIN` to their `END` line. A
+  partial line waits for its line break (and is written, masked, when the pipe stops), so a token that
+  arrives in two pieces is still masked whole. Runs of blank lines become one.
+- **One file, a bare name.** The name is a plain file name: `A-Z a-z 0-9 _ . -`, no folder, no `..`,
+  not starting with `.` or `-`, at most 100 characters, not a Windows device name (`nul`, `com1`, ...);
+  `.log` is added when missing. Anything else is refused, and nothing but that one file in the
+  `pipes` folder is ever opened. A name in use by another pipe is refused; an existing file is
+  appended to.
+- **No command.** tmux pipes the output into a shell command; qmux never runs one. An extra word, or a
+  "name" like `'cat >> ~/out'`, is refused (so are tmux's `-I` / `-O`).
+- **50 MB per file.** When a file reaches 50 MB the pipe writes one last line
+  (`[qmux] pipe-pane stopped: pipes/<name> reached the 50 MB cap`), stops itself and logs it on the
+  hub. A file that is already at the cap is not reopened; pick another name.
+- **The page learns the pane id and the file name only**, never the folder or the text. Command
+  replies name `pipes/<name>` relative to the run folder.
+
 #### Popups (`display-popup`)
 
 `Ctrl+B P` (or `Ctrl+B :` `display-popup`, alias `popup`) opens a temporary terminal floating in the
@@ -267,7 +315,10 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
   qmux list-buffers
   qmux paste-buffer -t 3
   qmux setw synchronize-panes on
+  qmux setw -t 2 monitor-activity on
+  qmux setw -t 2 monitor-silence 30
   qmux show-window-options
+  qmux pipe-pane -t 3 build
   qmux popup -E -w 70 -h 50 -p pwsh
   ```
 
@@ -295,9 +346,11 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
 `list-buffers` (`lsb`), `show-buffer` (`showb`) `[-b name]`, `set-buffer` (`setb`) `[-a] [-b name] data`,
 `paste-buffer` (`pasteb`) `[-d] [-b name] [--mask|--raw] [-t pane]`, `delete-buffer` (`deleteb`)
 `[-b name]` and `choose-buffer`, and the window options `set-window-option` (`setw`)
-`[-u] [-t window] synchronize-panes [on|off]` and `show-window-options` (`showw`) `[-t window] [option]`,
+`[-u] [-t window] synchronize-panes [on|off]`, `monitor-activity [on|off]`, `monitor-silence <seconds>`
+and `show-window-options` (`showw`) `[-t window] [option]`, `pipe-pane` (`pipep`) `[-o] [-t pane] [name]`,
 and `display-popup` (`popup`) `[-E] [-w percent] [-h percent] [-p profile]`.
-`list-windows` marks a synchronized window with `(synchronized)`. Panes are named by id (`3` or `%3`), windows by index (`1`, `:1`) or
+`list-windows` marks a synchronized window with `(synchronized)` and a flagged one with `#` / `~` after
+its name; `list-panes` marks a piped pane `(piped)`. Panes are named by id (`3` or `%3`), windows by index (`1`, `:1`) or
 `@id`. `choose-tree [-s|-w]` opens the tree of `Ctrl+B s` / `w` from the prompt or a bound key; from
 the CLI (`qmux choose-tree`) it prints the tree as text. `choose-buffer` likewise opens the list of
 `Ctrl+B #` in the page and prints the list in the CLI. Without `-b` a buffer command takes the newest
@@ -318,7 +371,11 @@ Safety rules:
   buffer `redact.js` would mask unless `--mask` or `--raw` (logged, without the text) is given.
   `set-buffer` lines are never saved in the prompt's history (`localStorage`), however the command
   word is quoted.
-- **Window options:** `synchronize-panes` is the only one; anything else is refused. In a synchronized
+- **`pipe-pane`** writes one file only, `pipes/<bare name>.log` in the run folder, with every line
+  ANSI-stripped and masked (`redact.js` plus private key blocks) before it is written, at most 50 MB;
+  it never runs a command. Bad names and extra words are refused.
+- **Window options:** `synchronize-panes`, `monitor-activity` (`on` / `off`) and `monitor-silence`
+  (0-86400 whole seconds) only; anything else is refused. In a synchronized
   window `send-keys`, `paste-buffer` and send-to-pane apply the `[MAC]` rule above to every `[MAC]` pane
   they reach: one secret for any of them refuses the whole send unless `--mask` (masked for `[MAC]`
   panes, as is for `[PC]` panes) or `--raw` (logged with every `[MAC]` pane it reached) is given.
@@ -386,3 +443,6 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 - ssh to the Mac uses keys only and known hosts only, and forwards nothing to the Mac.
 - Target secrets (`headers.json`, `tokens.json`, `.env`) are never read by qmux and never sent to the
   browser or the Mac; the browser sees target names, scope counts and `automatedAllowed`, `maxRPS`, `notes`.
+- `pipe-pane` files (`run/pipes/*.log`, git-ignored) hold pane output masked line by line by
+  `redact.js` (plus private key blocks), never raw; masking is pattern-based, so treat them as you
+  would a terminal log and delete them when done.

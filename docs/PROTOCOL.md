@@ -42,7 +42,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`), `signals [SignalEntry]` (most severe first), `signalLib` (`"cyber-base"` or `"built-in"`), `options` (Options), `bindings` (Bindings), `commands [string]` (command names and aliases, for `Tab` completion), `buffers [BufferInfo]` (paste buffers, newest first), `popup` (Popup or `null`) |
+| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`), `signals [SignalEntry]` (most severe first), `signalLib` (`"cyber-base"` or `"built-in"`), `options` (Options), `bindings` (Bindings), `commands [string]` (command names and aliases, for `Tab` completion), `buffers [BufferInfo]` (paste buffers, newest first), `popup` (Popup or `null`), `pipes [PipeInfo]` (piped panes), `alerts [Alert]` (flagged windows) |
 | `snapshot` | `pane`, `cols`, `rows`, `data` - the pane's screen plus up to 5,000 lines of scrollback, serialized by the hub's headless xterm.js. Sent for every pane right after `hello` and when a lagging client catches up; output frames for that pane that arrived meanwhile follow it in order |
 | `clients` | `n` (attached clients) |
 | `panes` | `panes [Pane]` |
@@ -71,6 +71,8 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `preview` | `req`, `pane`, `ok`, `cols`, `rows`, `text` (masked screen text, at most 8 kB); or `error` (`no such pane`), with `limited: true` when the request came too fast |
 | `options` | `options` (Options), `bindings` (Bindings) - broadcast after `set-option`, `bind-key`, `unbind-key` or `qmux.conf` |
 | `popup` | `popup` (Popup or `null`) - stage 11, broadcast when a popup opens (`display-popup`) and when it closes (see Popups) |
+| `pipes` | `pipes [PipeInfo]` - stage 11, broadcast when a `pipe-pane` pipe starts or stops (see pipe-pane) |
+| `alerts` | `alerts [Alert]` - stage 11, broadcast when the set of flagged windows changes (see Window alerts) |
 | `error` | `message` |
 | `pong` | `id` |
 
@@ -81,7 +83,11 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 must be fully masked and its name a plain buffer name; `buffer-saved` may hold only `req`, `ok`,
 `name`, `size` and `error`; a `buffer` name in `sent` must be a plain buffer name. `popup` (and
 `hello.popup`) passes the interlock too: `null` or a Popup with exactly `pane`, `w`, `h` (whole numbers
-20-95) and `closeOnExit` (bool), and a `popup` message holds nothing else.
+20-95) and `closeOnExit` (bool), and a `popup` message holds nothing else. `pipes` (and
+`hello.pipes`) holds PipeInfo entries `{ pane, name }` only: a pane id and a bare `*.log` file name
+(`[A-Za-z0-9_.-]`, no `..`, nothing `redact.js` would mask), never a folder and never piped text.
+`alerts` (and `hello.alerts`) holds Alert entries `{ window, activity, silence }` only: a window id
+and two booleans. A `pipes` / `alerts` message holds nothing but its list.
 
 **Output** is a binary frame: `0x01` | pane id (u32, big endian) | raw terminal bytes.
 All clients receive the output of all panes. A client that falls more than 8 MiB behind stops
@@ -130,14 +136,19 @@ and broadcasts it back. Closing a pane prunes it on the hub, collapsing empty sp
 
 ```
 { windows: [Window], current: windowId | null, nextId }
-Window = { id, name, workspace, root: Node, active: paneId, zoom: bool, layout?: string, sync?: true }
+Window = { id, name, workspace, root: Node, active: paneId, zoom: bool, layout?: string, sync?: true,
+           monitorActivity?: true, monitorSilence?: seconds }
 Node   = { pane: id } | { dir: "row" | "col", children: [Node], sizes: [fractions summing to 1] }
 ```
 
 `sync: true` (stage 11) means the window option `synchronize-panes` is on; the field is left out when
 it is off, and the hub's sanitizer keeps it only when it is exactly `true`. It travels with the layout
 like every other window field (`hello`, the `layout` broadcast, a client's `layout` proposal), so every
-client sees it. A window made by `break-pane` starts without it.
+client sees it. A window made by `break-pane` starts without it. `monitorActivity: true` and
+`monitorSilence` (a whole number of seconds, 1-86400) are the window options `monitor-activity` and
+`monitor-silence` (stage 11); they follow the same rules: left out when off, kept by the sanitizer only
+when exactly `true` / a whole number in range, carried with the layout. The alert flags themselves are
+never part of the layout (see Window alerts).
 
 `row` places children side by side (tmux `%`), `col` stacks them (tmux `"`). A pane the layout does not
 show yet (for example one started before the layout existed) is given a window of its own by the first
@@ -264,7 +275,8 @@ target is active and a client is attached.
 `\"` and `\`, a backslash escapes the next character, `#` at the start of a word ends the line.
 Flags come before the first plain word (`-hd`, `-t 3`, `-t3`, `--` ends them). Commands never start an
 OS program: `run-shell`, `if-shell`, `respawn-*`, `new-session`, `kill-server` and the like are refused,
-and new panes start only `config.json` profiles named in the command.
+and new panes start only `config.json` profiles named in the command. `pipe-pane` (stage 11) exists but
+only appends to a file, never into a command (see pipe-pane).
 
 ```
 Options  = { prefix: "C-b", "history-limit": 5000, mouse: "on" | "off", "base-index": 0, "escape-time": 500 }
@@ -395,8 +407,9 @@ The browser never keeps a `set-buffer` / `setb` line in the `Ctrl+B :` history (
 `set-window-option` / `setw [-u] [-t window] synchronize-panes [on|off]` sets the window's `sync`
 flag in the shared layout (no value toggles it, `-u` turns it off) and answers
 `synchronize-panes on|off for window <index> (<n> panes)`. `show-window-options` / `showw [-t window]
-[option]` prints `synchronize-panes on|off`. Any other window option is refused. `list-windows`
-appends `(synchronized)` to such a window.
+[option]` prints `synchronize-panes on|off` (and the monitor options, see Window alerts). Any window
+option other than `synchronize-panes`, `monitor-activity` and `monitor-silence` is refused.
+`list-windows` appends `(synchronized)` to such a window.
 
 Fan-out happens on the hub, so every client agrees:
 
@@ -424,3 +437,69 @@ The browser shows a `SYNC` chip in the status line for the current window and an
 window in the sidebar; a window that holds both `[PC]` and `[MAC]` panes shows `SYNC [PC+MAC]` (and
 `S!`) in the warning colour (`syncBadge` in `public/ui.js`). There is no default key; `bind S setw
 synchronize-panes` makes one.
+
+## pipe-pane (stage 11)
+
+`pipe-pane` / `pipep [-o] [-t pane] [name]` (a `cmd` message, the CLI, `qmux.conf` or a bound key)
+appends the pane's output from now on to `<run dir>/pipes/<name>` (`src/pipes.js`). Without a name the
+file is `pane-<id>-<ISO time with - for : and .>.log`.
+
+- **Name rule** (`pipeName`): a bare file name of `A-Z a-z 0-9 _ . -`, 1-100 characters, not starting
+  with `.` or `-`, no `..`, no `/` or `\`, no drive (`C:`) or `~`, not a Windows device name (`con`,
+  `prn`, `aux`, `nul`, `com0-9`, `lpt0-9`), nothing `redact.js` would mask; `.log` is appended unless the
+  name ends in `.log`. Anything else fails with `pipe-pane: refused: ...` (`... is empty`, `... is a
+  path`, `... holds ..`, `... has characters other than ...`). The resolved file must sit directly in the
+  `pipes` folder and, if it exists, be a plain file (no folder or link); it is opened for appending. The
+  name is checked before anything else, so a bad name is refused whatever the pane's state.
+- **No command:** more than one positional argument fails with `pipe-pane: no shell command: qmux never
+  pipes into a program ...`; tmux's `-I` / `-O` are unknown flags. Nothing but that one file is ever
+  written.
+- **Toggle:** on a piped pane, `pipe-pane` (without `-o`) stops the pipe and answers `pane %<id>: pipe to
+  pipes/<name> stopped (<bytes> bytes in the file)`; `-o` answers `pane %<id> is already piped to
+  pipes/<name>` and changes nothing. On a pane without a pipe it starts one and answers `piping pane
+  %<id> to pipes/<name> in the run folder (ANSI-stripped, masked, at most 50 MB); ...`. A pane that has
+  exited cannot be piped; a name in use by another pane's pipe is refused.
+- **Masking:** raw output is decoded (UTF-8, split characters kept), cursor-row moves become line
+  breaks, then ANSI sequences (CSI, OSC, other ESC sequences, control characters) are stripped and the
+  text is cut into lines. Each line is masked before it is written: a private key block from its
+  `BEGIN ... PRIVATE KEY` line to its `END` line becomes `**** (private key)` / `****` (the state carries
+  across chunks), every other line goes through `redactText`. A line without its line break yet waits
+  (a line over 64 kB is written up to its last blank, so a token is not cut); the rest is written when
+  the pipe stops. Trailing blanks are trimmed and runs of blank lines become one.
+- **Cap:** 50 MB per file. A write that would pass the cap writes the whole lines that fit, then
+  `[qmux] pipe-pane stopped: pipes/<name> reached the 50 MB cap`, closes the file, stops the pipe and
+  logs `pipe-pane: pane <id> stopped at the 50 MB cap (pipes/<name>)` on the hub. A file already at the
+  cap is not reopened. A write error also stops the pipe (logged).
+- **End:** the pipe stops (partial line written) when the pane exits, when it is closed, and when the
+  hub shuts down.
+- **Status:** `list-panes` adds `(piped)`. The hub broadcasts `pipes` (PipeInfo `{ pane, name }`, ordered
+  by pane) whenever a pipe starts or stops, and sends it in `hello.pipes`. The browser shows a `PIPE` tag
+  in the pane's title bar (its tooltip names `pipes/<name>`). The run folder's path is never sent to a
+  client; command replies name `pipes/<name>` only.
+
+## Window alerts: monitor-activity / monitor-silence (stage 11)
+
+`setw [-u] [-t window] monitor-activity [on|off]` (no value toggles) and `setw [-u] [-t window]
+monitor-silence <seconds>` (a whole number 0-86400; `0` or `-u` turns it off; a value is required) set
+`monitorActivity` / `monitorSilence` on the window (see Layout). `showw [-t window] [option]` prints
+`synchronize-panes`, `monitor-activity` and `monitor-silence` (`0` when off).
+
+The hub decides the flags (`stepMonitor` in `src/monitor.js`, pure, over times): it keeps the time of
+each pane's last output and evaluates every second, 100 ms after output, and after every layout change
+(`cmd` commands, a client's `layout`, a closed pane). The current window is the shared layout's
+`current`, the same for every client.
+
+- **activity** (`#`): `monitorActivity` is on, the window is not current, and a pane of it wrote output
+  later than both the moment the window was last current (or first seen) and the moment the option was
+  turned on.
+- **silence** (`~`): `monitorSilence` is N, the window is not current, and N seconds passed since the
+  latest of: a pane of it wrote output, the window was last current (or first seen), the option was
+  set to its current value.
+- A flag stays until the window becomes current (or the option is turned off); the current window is
+  never flagged. A window that disappears takes its flags along.
+
+The hub broadcasts `alerts` (Alert `{ window, activity, silence }`, flagged windows only, by window id)
+whenever the set changes, and sends it in `hello.alerts`. `list-windows` appends `#` / `~` after the
+window's flags. The browser shows the marks after the window name in the status line (`1:build#`) and
+next to the window in the sidebar (`alertMarks` / `statusWindows` in `public/ui.js`), never on the
+current window, so a select clears them at once on the selecting page.

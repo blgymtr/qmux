@@ -93,10 +93,16 @@ test('every tmux short name resolves to its command', () => {
 
 test('no command runs an OS program', async () => {
   const ctx = fakeCtx();
-  for (const line of ['run-shell "calc.exe"', 'run calc', 'if-shell true "kill-server"', 'pipe-pane "cat > x"', 'respawn-pane cmd', 'new-session', 'kill-server']) {
+  for (const line of ['run-shell "calc.exe"', 'run calc', 'if-shell true "kill-server"', 'respawn-pane cmd', 'new-session', 'kill-server']) {
     const r = await run(ctx, line);
     assert.equal(r.ok, false, line);
     assert.match(r.error, /not available in qmux/);
+  }
+  // pipe-pane exists since stage 11, but never with a command: one bare file name only.
+  for (const line of ['pipe-pane "cat > x"', 'pipep -o cat x.log', 'pipe-pane "tee /tmp/x"']) {
+    const r = await run(ctx, line);
+    assert.equal(r.ok, false, line);
+    assert.match(r.error, /never pipes into a (command|program)/, line);
   }
   const r = await run(ctx, 'new-window "powershell -c calc"');
   assert.equal(r.ok, false);

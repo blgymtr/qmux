@@ -52,7 +52,7 @@ export const KEY_HELP = [
   ['x', 'close the pane (asks first)'],
   ['c', 'new window'],
   ['n / p', 'next / previous window'],
-  ['0-9', 'go to window'],
+  ['0-9', 'go to window (a mark # = output there, ~ = silence: setw monitor-activity / monitor-silence; going there clears it)'],
   ['s', 'choose a workspace, window or pane (tree with a masked preview)'],
   ['w', 'choose a window (the same tree, current window open)'],
   ['Space', 'next layout (next-layout)'],

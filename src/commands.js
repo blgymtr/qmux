@@ -14,11 +14,12 @@
 //   buffers (a BufferRing, memory only), bracketedPaste(id) -> bool
 //   clients() -> attached pages, popup() -> { pane, w, h, closeOnExit } | null,
 //   openPopup({ profile, workspace, cols, rows, w, h, closeOnExit }) -> info   (display-popup)
+//   pipes (a PipeManager: get / start / stop, pipe-pane), alerts() -> [{ window, activity, silence }]
 //   log(line)
 // Every reply is passed through redact.js (and the private-key mask) before it leaves.
 import * as L from '../public/layout.js';
 import { KEY_HELP, DEFAULT_LINES, parsePrefix } from '../public/keys.js';
-import { splitSize, popupPercent, popupCells, POPUP_DEFAULT } from '../public/ui.js';
+import { splitSize, popupPercent, popupCells, POPUP_DEFAULT, alertMarks } from '../public/ui.js';
 import { buildTree, treeText } from '../public/tree.js';
 import { redactText } from './redact.js';
 import { unmasked } from './interlock.js';
@@ -26,6 +27,7 @@ import { maskKeyBlocks } from './gitdiff.js';
 import { cleanText, maskForMac, sendTargets, secretMacPanes, macPanesText } from './sendpane.js';
 import { CAPTURE_LINES } from './capture.js';
 import { BufferError, pastePlan } from './buffers.js';
+import { PipeError, pipeName, defaultPipeName, capText } from './pipes.js';
 
 export const LINE_MAX = 4096;
 export const CONF_MAX_LINES = 1000;
@@ -176,6 +178,7 @@ function profileArg(ctx, name, fallback) {
 }
 
 const hostTag = (h) => (h === 'mac' ? '[MAC]' : '[PC]');
+const piped = (ctx, id) => (ctx.pipes && ctx.pipes.get(id) ? ' (piped)' : '');
 
 function windowCells(ctx, win) {
   for (const r of L.computeRects(win.root).panes) {
@@ -239,7 +242,7 @@ const keyName = (k) => (k === ' ' ? 'Space' : k);
 
 // ---------------------------------------------------------------- commands
 
-const REFUSED = ['run-shell', 'run', 'if-shell', 'if', 'pipe-pane', 'pipep', 'respawn-pane', 'respawnp', 'respawn-window', 'respawnw',
+const REFUSED = ['run-shell', 'run', 'if-shell', 'if', 'respawn-pane', 'respawnp', 'respawn-window', 'respawnw',
   'new-session', 'new', 'kill-server', 'command-prompt', 'confirm-before', 'confirm'];
 // tmux's buffer <-> file commands: qmux paste buffers live in the hub's memory only.
 const REFUSED_DISK = ['save-buffer', 'saveb', 'load-buffer', 'loadb'];
@@ -269,11 +272,13 @@ def('list-windows', 'lsw', '[-t workspace]', { value: 't' }, (ctx, { flags }) =>
   const lay = ctx.layout();
   const b = baseIndex(ctx);
   const lines = [];
+  const alerts = new Map((ctx.alerts?.() || []).map((a) => [a.window, a]));
   lay.windows.forEach((w, i) => {
     if (flags.t !== undefined && w.workspace !== flags.t) return;
     const n = L.leaves(w.root).length;
     const title = w.name || (ctx.pane(w.active) || {}).title || '';
-    lines.push(`${i + b}: ${title}${w.id === lay.current ? '*' : ''}${w.zoom ? 'Z' : ''} (${n} pane${n === 1 ? '' : 's'}) [${w.workspace}] @${w.id}${w.layout ? ` ${w.layout}` : ''}${w.sync ? ' (synchronized)' : ''}`);
+    const cur = w.id === lay.current;
+    lines.push(`${i + b}: ${title}${cur ? '*' : ''}${w.zoom ? 'Z' : ''}${cur ? '' : alertMarks(alerts.get(w.id))} (${n} pane${n === 1 ? '' : 's'}) [${w.workspace}] @${w.id}${w.layout ? ` ${w.layout}` : ''}${w.sync ? ' (synchronized)' : ''}`);
   });
   return lines.join('\n');
 });
@@ -287,13 +292,13 @@ def('list-panes', 'lsp', '[-a] [-t window]', { bool: 'a', value: 't' }, (ctx, { 
       const p = ctx.pane(id);
       if (!p) return;
       const where = flags.a ? `${lay.windows.indexOf(w) + baseIndex(ctx)}.${i}` : `${i}`;
-      lines.push(`${where}: %${id} ${hostTag(p.host)} ${p.title} ${p.cols}x${p.rows} ${p.state} [${p.workspace}]${id === w.active ? ' (active)' : ''}`);
+      lines.push(`${where}: %${id} ${hostTag(p.host)} ${p.title} ${p.cols}x${p.rows} ${p.state} [${p.workspace}]${id === w.active ? ' (active)' : ''}${piped(ctx, id)}`);
     });
   }
   // A popup pane (stage 11) is in no window: only -a shows it, marked (popup).
   if (flags.a) {
     for (const p of ctx.panes()) {
-      if (p.popup === true) lines.push(`popup: %${p.id} ${hostTag(p.host)} ${p.title} ${p.cols}x${p.rows} ${p.state} [${p.workspace}] (popup)`);
+      if (p.popup === true) lines.push(`popup: %${p.id} ${hostTag(p.host)} ${p.title} ${p.cols}x${p.rows} ${p.state} [${p.workspace}] (popup)${piped(ctx, p.id)}`);
     }
   }
   return lines.join('\n');
@@ -551,6 +556,31 @@ def('capture-pane', 'capturep', '[-p] [-S start] [-t pane]', { bool: 'pJe', valu
   return ctx.capture(id, Math.min(lines, CAPTURE_LINES));
 });
 
+// pipe-pane (stage 11): appends the pane's output, ANSI-stripped and masked line by line, to
+// pipes/<name>.log in the run folder (default pane-<id>-<time>.log). Without -o it toggles: a piped
+// pane stops. -o only opens. tmux's shell command does not exist: one bare file name at most.
+// The reply names pipes/<name> only, never the full folder.
+const pipeCall = (fn) => { try { return fn(); } catch (err) { if (err instanceof PipeError) fail(err.message); throw err; } };
+
+def('pipe-pane', 'pipep', '[-o] [-t pane] [name]', { bool: 'o', value: 't', args: [0, Infinity] }, (ctx, { flags, args }) => {
+  if (args.length > 1) {
+    fail("pipe-pane: no shell command: qmux never pipes into a program; give at most one bare file name (the pane's masked output goes to pipes/<name>.log in the run folder)");
+  }
+  const name = args[0] === undefined ? null : pipeCall(() => pipeName(args[0]));
+  if (!ctx.pipes) fail('pipe-pane is not available here');
+  const id = paneTarget(ctx, flags.t);
+  const on = ctx.pipes.get(id);
+  if (on) {
+    if (flags.o) return `pane %${id} is already piped to pipes/${on.name}`;
+    const r = ctx.pipes.stop(id);
+    return `pane %${id}: pipe to pipes/${r.name} stopped (${r.bytes} bytes in the file)`;
+  }
+  const st = ctx.pane(id).state;
+  if (st === 'exited') fail(`pane ${id} is exited; there is no output to pipe`);
+  const r = pipeCall(() => ctx.pipes.start(id, name || defaultPipeName(id)));
+  return `piping pane %${id} to pipes/${r.name} in the run folder (ANSI-stripped, masked, at most ${capText(ctx.pipes.maxBytes)}); pipe-pane -t ${id} again stops it`;
+});
+
 // ---------------------------------------------------------------- paste buffers (stage 11)
 // The hub's memory only (src/buffers.js). Every answer goes through clean(), so show-buffer and
 // the list show masked text; pastes write the raw text, under the [MAC] secret rule.
@@ -621,28 +651,47 @@ def('show-options', 'show', '[-g] [option]', { bool: 'gv', args: [0, 1] }, (ctx,
 // Window options (stage 11). They live on the window in the shared layout, so every client sees
 // them. synchronize-panes: input to one pane of the window goes to every live pane of it (the hub
 // fans it out); send-keys / paste-buffer / send-to-pane follow the [MAC] secret rule for all of them.
-export const WINDOW_OPTIONS = ['synchronize-panes'];
+// monitor-activity on|off and monitor-silence <seconds> (0 = off): the hub marks a window that is not
+// the current one # when a pane of it writes output, ~ when none of them wrote for that many seconds
+// (src/monitor.js); selecting the window clears the mark.
+export const WINDOW_OPTIONS = ['synchronize-panes', 'monitor-activity', 'monitor-silence'];
 const windowOption = (name) => (WINDOW_OPTIONS.includes(name) ? name : fail(`unknown or unsafe window option: ${String(name).slice(0, 40)} (allowed: ${WINDOW_OPTIONS.join(', ')})`));
 const windowIndex = (ctx, w) => ctx.layout().windows.findIndex((x) => x.id === w.id) + baseIndex(ctx);
+const ON_OFF = {
+  'synchronize-panes': { get: (w) => w.sync === true, set: L.setSync },
+  'monitor-activity': { get: (w) => w.monitorActivity === true, set: L.setMonitorActivity },
+};
+const windowValue = (w, name) => (name === 'monitor-silence' ? String(L.silenceOf(w)) : ON_OFF[name].get(w) ? 'on' : 'off');
 
-def('set-window-option', 'setw', '[-u] [-t window] option [on|off]', { bool: 'qu', value: 't', args: [1, 2] }, (ctx, { flags, args }) => {
-  windowOption(args[0]);
+def('set-window-option', 'setw', '[-u] [-t window] option [value]', { bool: 'qu', value: 't', args: [1, 2] }, (ctx, { flags, args }) => {
+  const name = windowOption(args[0]);
   const w = windowTarget(ctx, flags.t);
   const v = args[1];
+  const where = `window ${windowIndex(ctx, w)}`;
+  if (name === 'monitor-silence') {
+    let secs;
+    if (flags.u) secs = 0;
+    else if (v === undefined) fail('monitor-silence needs a number of seconds (0 turns it off)');
+    else secs = int(v, 'monitor-silence', 0, L.MONITOR_SILENCE_MAX);
+    ctx.setLayout(L.setMonitorSilence(ctx.layout(), w.id, secs));
+    return secs ? `monitor-silence ${secs} s for ${where}: marked ~ after ${secs} s without output` : `monitor-silence off for ${where}`;
+  }
+  const opt = ON_OFF[name];
   let on;
   if (flags.u) on = false;
-  else if (v === undefined) on = w.sync !== true; // no value: toggle, like tmux for on/off options
+  else if (v === undefined) on = !opt.get(w); // no value: toggle, like tmux for on/off options
   else if (v === 'on' || v === 'off') on = v === 'on';
-  else fail('synchronize-panes must be on or off');
-  ctx.setLayout(L.setSync(ctx.layout(), w.id, on));
+  else fail(`${name} must be on or off`);
+  ctx.setLayout(opt.set(ctx.layout(), w.id, on));
+  if (name === 'monitor-activity') return `monitor-activity ${on ? 'on' : 'off'} for ${where}${on ? ': marked # when it has output while another window is shown' : ''}`;
   const n = L.leaves(w.root).length;
-  return `synchronize-panes ${on ? 'on' : 'off'} for window ${windowIndex(ctx, w)} (${n} pane${n === 1 ? '' : 's'})`;
+  return `synchronize-panes ${on ? 'on' : 'off'} for ${where} (${n} pane${n === 1 ? '' : 's'})`;
 });
 
 def('show-window-options', 'showw', '[-t window] [option]', { bool: 'gv', value: 't', args: [0, 1] }, (ctx, { flags, args }) => {
   const names = args.length ? [windowOption(args[0])] : WINDOW_OPTIONS;
   const w = windowTarget(ctx, flags.t);
-  return names.map((n) => `${n} ${w.sync === true ? 'on' : 'off'}`).join('\n');
+  return names.map((n) => `${n} ${windowValue(w, n)}`).join('\n');
 });
 
 def('bind-key', 'bind', '[-T prefix] key command [arguments]', { bool: 'r', value: 'T', args: [2, Infinity] }, (ctx, { flags, args }) => {

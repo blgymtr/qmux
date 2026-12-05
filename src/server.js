@@ -28,6 +28,11 @@ import { SEND_MAX, maskForMac, sendBytes, sendTargets, secretMacPanes, macPanesT
 import { emptyLayout, sanitizeLayout, removePane, syncTargets } from '../public/layout.js';
 import { execute, runLine, sourceText, defaultOptions, commandNames } from './commands.js';
 import { BufferRing, BufferError, pastePlan } from './buffers.js';
+import { PipeManager, PIPE_MAX_BYTES } from './pipes.js';
+import { emptyMonitor, stepMonitor, windowOutputAt, publicAlerts } from './monitor.js';
+
+const MONITOR_TICK_MS = 1000;
+const MONITOR_SOON_MS = 100; // after output, the alerts are checked this soon
 
 const MAX_LAYOUT_BYTES = 100_000;
 const MAX_CMD_BODY = 32 * 1024;
@@ -104,7 +109,9 @@ export function resolveToken(value) {
 // child_process.spawn for the reverse tunnel.
 // env replaces process.env for the targets folder settings; probe overrides StatusMonitor options;
 // spawnPty replaces the real PTY and handoffSpawn the ssh of the shortlist hand-off (all for tests).
-export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, env = process.env, probe, burpFetch, bolaLib, spawnPty, handoffSpawn, gitExec, conf, log = () => {} }) {
+// pipeMaxBytes (the pipe-pane cap) and monitorTickMs (the window alert timer) are for tests too.
+export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, env = process.env, probe, burpFetch, bolaLib, spawnPty, handoffSpawn, gitExec, conf, log = () => {},
+  pipeMaxBytes = PIPE_MAX_BYTES, monitorTickMs = MONITOR_TICK_MS }) {
   const token = resolveToken(presetToken);
   const addresses = bindAddresses(config, ifaces);
   const transport = addresses.length > 1 ? 'tailscale' : 'loopback';
@@ -310,13 +317,45 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   let popup = null;
   const windowPanes = () => new Set(panes.list().filter((p) => p.popup !== true).map((p) => p.id));
 
+  // pipe-pane (stage 11): a pane's output, masked line by line, appended to <run dir>/pipes/<name>.log.
+  // Clients learn pane ids and file names only (`pipes`). A pipe stops when its pane exits or closes.
+  const pipes = new PipeManager({ dir: path.join(runDir, 'pipes'), maxBytes: pipeMaxBytes, log });
+  pipes.on('change', () => broadcast({ t: 'pipes', pipes: pipes.publicList() }));
+
+  // monitor-activity / monitor-silence (stage 11): window alerts decided here, so every client shows
+  // the same # and ~ marks. Checked on a timer, soon after output and after every layout change.
+  const outputAt = new Map(); // pane id -> time of its last output
+  let monitorMem = emptyMonitor();
+  let alerts = [];
+  let monitorSoon = null;
+  function checkAlerts(now = Date.now()) {
+    monitorMem = stepMonitor(monitorMem, { layout, lastOutput: (w) => windowOutputAt(w, outputAt), now });
+    const next = publicAlerts(monitorMem.alerts);
+    if (JSON.stringify(next) === JSON.stringify(alerts)) return;
+    alerts = next;
+    broadcast({ t: 'alerts', alerts });
+  }
+  const monitorTimer = setInterval(() => checkAlerts(), monitorTickMs);
+  monitorTimer.unref?.();
+
   panes.on('update', (info) => broadcast({ t: 'pane', pane: info }));
   panes.on('update', (info) => {
     if (popup && popup.closeOnExit && info.id === popup.pane && info.state === 'exited') panes.close(info.id);
   });
+  panes.on('update', (info) => { if (info.state === 'exited') pipes.stop(info.id); });
   panes.on('output', (id, data) => { const p = panes.get(id); if (p) signals.feed(p.info, data); });
+  panes.on('output', (id, data) => {
+    pipes.feed(id, data);
+    outputAt.set(id, Date.now());
+    if (!monitorSoon) {
+      monitorSoon = setTimeout(() => { monitorSoon = null; checkAlerts(); }, MONITOR_SOON_MS);
+      monitorSoon.unref?.();
+    }
+  });
   panes.on('closed', (id) => {
     signals.forget(id);
+    pipes.stop(id);
+    outputAt.delete(id);
     broadcast({ t: 'closed', pane: id });
     if (popup && popup.pane === id) {
       popup = null;
@@ -324,6 +363,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     }
     layout = removePane(layout, id);
     broadcast({ t: 'layout', layout });
+    checkAlerts();
   });
   panes.on('output', (id, data) => {
     // Binary frame: type (1) | pane id (u32 BE) | raw bytes.
@@ -412,6 +452,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     setLayout: (next) => {
       layout = sanitizeLayout(next, windowPanes());
       broadcast({ t: 'layout', layout });
+      checkAlerts();
     },
     panes: () => panes.list(),
     pane: infoOf,
@@ -442,6 +483,8 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       broadcast({ t: 'popup', popup });
       return info;
     },
+    pipes,
+    alerts: () => alerts,
     log,
   };
 
@@ -510,6 +553,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         if (JSON.stringify(msg.layout ?? null).length > MAX_LAYOUT_BYTES) { reply({ t: 'error', message: 'layout too large' }); return; }
         layout = sanitizeLayout(msg.layout, windowPanes()); // a popup pane never goes into a window
         broadcast({ t: 'layout', layout });
+        checkAlerts(); // a window this client made current loses its alert marks
         return;
       }
       case 'kill': panes.kill(msg.pane); return;
@@ -796,6 +840,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       ...panes.catalog(), workspaces: wsCatalog(), panes: panes.list(), layout,
       ...targetState(), status: monitor ? monitor.status() : null, scopeLib: scope.source,
       signals: signals.list(), signalLib: signalLib.source, buffers: buffers.publicList(), popup,
+      pipes: pipes.publicList(), alerts,
     }));
     syncClient(ws);
     broadcastClients();
@@ -833,6 +878,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       for (const host of listenOn || addresses) servers.push(await listen(host));
     } catch (err) {
       stopServers(servers);
+      clearInterval(monitorTimer);
       panes.killAll();
       throw err;
     }
@@ -859,11 +905,14 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       stopBurpLoop();
       signals.stop();
       if (shortTimer) clearInterval(shortTimer);
+      clearInterval(monitorTimer);
+      clearTimeout(monitorSoon);
+      pipes.stopAll();
       panes.killAll();
       for (const c of clients) c.close(1001, 'hub shutting down');
       stopServers(servers);
     };
-    return { server: servers[0], servers, info, panes, cmdCtx, confReport, layout: () => layout, tunnel, monitor, burp, pollBurp, signals, signalLib: signalLib.source, runShortlistSync, close };
+    return { server: servers[0], servers, info, panes, pipes, alerts: () => alerts, cmdCtx, confReport, layout: () => layout, tunnel, monitor, burp, pollBurp, signals, signalLib: signalLib.source, runShortlistSync, close };
   })();
 }
 
