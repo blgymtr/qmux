@@ -323,7 +323,7 @@ function renderTree() {
     row.append(el('span', 'ws-name', wsId), el('span', `ws-type ${meta.type}`, meta.type), el('span', 'grow'));
     if (meta.runtime) {
       // Added from the sidebar (run/workspaces.json): it can be removed here too.
-      const del = el('button', 'icon del', '×');
+      const del = el('button', 'icon del', '00d7');
       del.type = 'button';
       del.title = `Remove workspace ${wsId} (its panes must be closed)`;
       del.addEventListener('click', () => ask(`remove workspace ${wsId}? y/n`, () => send({ t: 'workspace-remove', name: wsId })));
