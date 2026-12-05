@@ -1,6 +1,7 @@
 // Pane registry. A pane is one process (a PTY) plus the metadata every client sees:
 //   id, host (pc | mac), workspace, workspaceType, profile, title,
-//   state (running | idle | needs_input | exited), cols, rows, pid, exitCode.
+//   state (running | idle | needs_input | reconnecting | exited), cols, rows, pid, exitCode.
+// A [MAC] pane is an ssh client; when ssh drops (exit 255) it reconnects in place (state reconnecting).
 // State rules (docs/DESIGN.md): output within idleMs = running; silence = idle;
 // a bell or an OSC 9 / OSC 777 notification = needs_input until the next input;
 // process gone = exited. Exited panes stay listed until a client closes them.
@@ -9,6 +10,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { Pty, clampSize } from './pty.js';
 import { Screen } from './screen.js';
+import { paneSshArgs, findSsh, windowsCommandLine } from './remote.js';
+
+// ssh exits with 255 when the connection fails or drops. A [MAC] pane then reconnects in place,
+// keeping its id and scrollback, with a growing pause; it gives up after this many tries without output.
+export const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 15000, 30000];
+export const RECONNECT_GIVE_UP = 12;
 
 const MAX_OSC = 512;
 
@@ -62,8 +69,10 @@ export class SignalScanner {
 }
 
 export class PaneManager extends EventEmitter {
-  constructor({ profiles, workspaces, spawnPty = (opts) => new Pty(opts), idleMs = 2000 }) {
+  constructor({ profiles, workspaces, mac = null, spawnPty = (opts) => new Pty(opts), idleMs = 2000, reconnectDelays = RECONNECT_DELAYS }) {
     super();
+    this.mac = mac;
+    this.reconnectDelays = reconnectDelays;
     this.profiles = profiles;
     this.workspaces = workspaces;
     this.spawnPty = spawnPty;
@@ -95,27 +104,74 @@ export class PaneManager extends EventEmitter {
       id, host: prof.host === 'mac' ? 'mac' : 'pc', workspace, workspaceType: ws.type,
       profile, title: prof.label || profile, state: 'running', cols: c, rows: r, pid: null, exitCode: null,
     };
-    const pty = this.spawnPty({ command: prof.command, cols: c, rows: r, cwd: resolveCwd(ws.cwd) });
-    const screen = new Screen(c, r, (reply) => { if (info.state !== 'exited') pty.write(reply); });
-    const pane = { info, pty, screen, scanner: new SignalScanner(), idleTimer: null };
+    const remote = info.host === 'mac';
+    const launch = remote
+      ? { command: windowsCommandLine(findSsh(this.mac || {}), paneSshArgs(this.mac, { remote: prof.remote, macCwd: ws.macCwd })), cwd: os.homedir() }
+      : { command: prof.command, cwd: resolveCwd(ws.cwd) };
+    const pane = { info, launch, remote, pty: null, screen: null, scanner: new SignalScanner(), idleTimer: null,
+      stopping: false, failures: 0, retryTimer: null };
+    pane.screen = new Screen(c, r, (reply) => { if (pane.pty && info.state !== 'exited' && info.state !== 'reconnecting') pane.pty.write(reply); });
     this.panes.set(id, pane);
-
-    pty.on('ready', (pid) => { info.pid = pid; this._update(pane); });
-    pty.on('data', (data) => this._onOutput(pane, data));
-    pty.on('exit', (code) => {
-      clearTimeout(pane.idleTimer);
-      info.state = 'exited';
-      info.exitCode = code;
-      this._update(pane);
-    });
+    this._start(pane);
     this._armIdle(pane);
     this._update(pane);
     return info;
   }
 
+  _start(pane) {
+    const { info } = pane;
+    const pty = this.spawnPty({ command: pane.launch.command, cols: info.cols, rows: info.rows, cwd: pane.launch.cwd });
+    pane.pty = pty;
+    pane.gotOutput = false;
+    pty.on('ready', (pid) => { if (pane.pty === pty) { info.pid = pid; this._update(pane); } });
+    pty.on('data', (data) => {
+      if (pane.pty !== pty) return;
+      if (!pane.gotOutput) { pane.gotOutput = true; pane.failures = 0; }
+      if (info.state === 'reconnecting') { info.state = 'running'; this._update(pane); }
+      this._onOutput(pane, data);
+    });
+    pty.on('exit', (code) => { if (pane.pty === pty) this._onExit(pane, code); });
+  }
+
+  _onExit(pane, code) {
+    const { info } = pane;
+    clearTimeout(pane.idleTimer);
+    info.exitCode = code;
+    if (pane.remote && code === 255 && !pane.stopping && this.panes.has(info.id)) {
+      if (!pane.gotOutput) pane.failures++;
+      if (pane.failures < RECONNECT_GIVE_UP) {
+        const delay = this.reconnectDelays[Math.min(pane.failures, this.reconnectDelays.length - 1)];
+        info.state = 'reconnecting';
+        info.reconnects = (info.reconnects || 0) + 1;
+        this._notice(pane, `link to the Mac lost (ssh exit 255); reconnecting in ${Math.round(delay / 1000)} s`);
+        this._update(pane);
+        pane.retryTimer = setTimeout(() => {
+          pane.retryTimer = null;
+          if (pane.stopping || !this.panes.has(info.id)) return;
+          this._notice(pane, 'reconnecting to the Mac');
+          this._start(pane);
+        }, delay);
+        pane.retryTimer.unref?.();
+        return;
+      }
+      this._notice(pane, `giving up after ${pane.failures} failed connections; check ssh to the Mac and open a new pane`);
+    }
+    info.state = 'exited';
+    this._update(pane);
+  }
+
+  // A line from qmux itself in the pane, kept in scrollback like any output.
+  _notice(pane, text) {
+    const data = Buffer.from(`
+[33m[qmux] ${text}[0m
+`, 'utf8');
+    pane.screen.write(data);
+    this.emit('output', pane.info.id, data);
+  }
+
   input(id, data) {
     const pane = this.get(id);
-    if (!pane || pane.info.state === 'exited' || typeof data !== 'string') return false;
+    if (!pane || pane.info.state === 'exited' || pane.info.state === 'reconnecting' || typeof data !== 'string') return false;
     if (pane.info.state === 'needs_input') { pane.info.state = 'running'; this._update(pane); this._armIdle(pane); }
     pane.pty.write(data);
     return true;
@@ -129,7 +185,7 @@ export class PaneManager extends EventEmitter {
     pane.info.cols = c;
     pane.info.rows = r;
     pane.screen.resize(c, r);
-    pane.pty.resize(c, r);
+    if (pane.info.state !== 'reconnecting') pane.pty.resize(c, r); // a new ssh starts at info.cols x rows
     this._update(pane);
     return true;
   }
@@ -137,6 +193,8 @@ export class PaneManager extends EventEmitter {
   kill(id) {
     const pane = this.get(id);
     if (!pane || pane.info.state === 'exited') return false;
+    pane.stopping = true;
+    if (pane.retryTimer) { clearTimeout(pane.retryTimer); pane.retryTimer = null; this._onExit(pane, pane.info.exitCode); return true; }
     pane.pty.kill();
     return true;
   }
@@ -145,7 +203,9 @@ export class PaneManager extends EventEmitter {
   close(id) {
     const pane = this.get(id);
     if (!pane) return false;
-    if (pane.info.state !== 'exited') pane.pty.kill();
+    pane.stopping = true;
+    clearTimeout(pane.retryTimer);
+    if (pane.info.state !== 'exited' && pane.info.state !== 'reconnecting') pane.pty.kill();
     clearTimeout(pane.idleTimer);
     pane.screen.dispose();
     this.panes.delete(pane.info.id);
@@ -156,7 +216,9 @@ export class PaneManager extends EventEmitter {
   killAll() {
     for (const pane of this.panes.values()) {
       clearTimeout(pane.idleTimer);
-      if (pane.info.state !== 'exited') pane.pty.kill();
+      clearTimeout(pane.retryTimer);
+      pane.stopping = true;
+      if (pane.info.state !== 'exited' && pane.info.state !== 'reconnecting') pane.pty.kill();
     }
   }
 

@@ -79,7 +79,7 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
   const guard = new Guard({ port, token });
   const clients = new Set();
   const url = `http://${BIND}:${port}/?t=${token}`;
-  const panes = new PaneManager({ profiles: config.profiles || {}, workspaces: config.workspaces || {} });
+  const panes = new PaneManager({ profiles: config.profiles || {}, workspaces: config.workspaces || {}, mac: config.mac || null });
 
   function broadcast(obj) {
     const msg = JSON.stringify(obj);

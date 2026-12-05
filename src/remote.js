@@ -1,0 +1,121 @@
+// Mac side of qmux: ssh command lines for [MAC] panes and the reverse tunnel, and the transport
+// (loopback or tailscale) the hub binds to. Pure functions, so the tests can check every rule.
+import fs from 'node:fs';
+import os from 'node:os';
+
+// ---------------------------------------------------------------- transport
+
+// Tailscale hands out addresses from the carrier-grade NAT block 100.64.0.0/10 only.
+export function isTailscaleAddress(ip) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(ip));
+  if (!m) return false;
+  const o = m.slice(1).map(Number);
+  if (o.some((x) => x > 255)) return false;
+  return o[0] === 100 && o[1] >= 64 && o[1] <= 127;
+}
+
+export function detectTailscaleAddress(ifaces = os.networkInterfaces()) {
+  for (const list of Object.values(ifaces || {})) {
+    for (const a of list || []) {
+      if ((a.family === 'IPv4' || a.family === 4) && !a.internal && isTailscaleAddress(a.address)) return a.address;
+    }
+  }
+  return null;
+}
+
+// Addresses to listen on. Loopback always; the Tailscale address only in tailscale mode.
+// Never a wildcard: anything that is not loopback or a Tailscale address is refused.
+export function bindAddresses(config = {}, ifaces) {
+  const mode = config.transport || 'loopback';
+  if (mode === 'loopback') return ['127.0.0.1'];
+  if (mode !== 'tailscale') throw new Error(`unknown transport: ${mode} (use loopback or tailscale)`);
+  const wanted = config.tailscaleAddress || detectTailscaleAddress(ifaces);
+  if (!wanted) throw new Error('transport is tailscale but no Tailscale address (100.64.0.0/10) was found');
+  if (!isTailscaleAddress(wanted)) throw new Error(`not a Tailscale address: ${wanted}`);
+  return ['127.0.0.1', wanted];
+}
+
+// ---------------------------------------------------------------- ssh
+
+const SAFE_TARGET = /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+const SAFE_REMOTE = /^[A-Za-z0-9 _./=:,+-]+$/;
+const SAFE_CWD = /^(~|~\/[A-Za-z0-9 _./-]*|\/[A-Za-z0-9 _./-]*)$/;
+
+// Options every qmux ssh carries: keys only, no prompts, known hosts only, nothing forwarded,
+// and keepalives so a dead link is noticed in about 45 s instead of hanging forever.
+export const SSH_BASE = [
+  '-o', 'BatchMode=yes',
+  '-o', 'StrictHostKeyChecking=yes',
+  '-o', 'ServerAliveInterval=15',
+  '-o', 'ServerAliveCountMax=3',
+  '-o', 'ConnectTimeout=10',
+  '-o', 'ForwardAgent=no',
+  '-o', 'ForwardX11=no',
+  '-o', 'PermitLocalCommand=no',
+];
+
+function checkMac(mac) {
+  if (!mac || typeof mac !== 'object') throw new Error('config.mac is missing: set mac.target to an ssh host alias');
+  if (typeof mac.target !== 'string' || !SAFE_TARGET.test(mac.target)) {
+    throw new Error('mac.target must be an ssh host alias or user@host (letters, digits, . _ -)');
+  }
+  const out = [];
+  if (mac.port !== undefined) {
+    if (!Number.isInteger(mac.port) || mac.port < 1 || mac.port > 65535) throw new Error('mac.port must be 1..65535');
+    out.push('-p', String(mac.port));
+  }
+  if (mac.identityFile !== undefined) {
+    if (typeof mac.identityFile !== 'string' || !mac.identityFile || /["\r\n]/.test(mac.identityFile) || mac.identityFile.startsWith('-')) {
+      throw new Error('mac.identityFile must be a plain path');
+    }
+    out.push('-i', mac.identityFile.replace(/^~(?=[\\/])/, os.homedir()), '-o', 'IdentitiesOnly=yes');
+  }
+  return out;
+}
+
+// The command a [MAC] pane runs on the Mac: change to the workspace folder, then the profile's program.
+export function remoteCommand(remote, macCwd) {
+  const prog = remote === undefined || remote === '' ? 'exec "$SHELL" -l' : remote;
+  if (remote !== undefined && remote !== '' && !SAFE_REMOTE.test(remote)) throw new Error(`unsafe remote command: ${remote}`);
+  if (macCwd === undefined || macCwd === '') return prog;
+  if (!SAFE_CWD.test(macCwd)) throw new Error(`unsafe mac cwd: ${macCwd}`);
+  const dir = macCwd === '~' ? '"$HOME"' : macCwd.startsWith('~/') ? `"$HOME"/'${macCwd.slice(2)}'` : `'${macCwd}'`;
+  return `cd ${dir} 2>/dev/null; ${prog}`;
+}
+
+// Arguments for a [MAC] pane: a terminal on the Mac, with all forwarding switched off.
+export function paneSshArgs(mac, { remote, macCwd } = {}) {
+  return ['-tt', ...SSH_BASE, '-o', 'ClearAllForwardings=yes', ...checkMac(mac), '--', mac.target, remoteCommand(remote, macCwd)];
+}
+
+// Arguments for the reverse tunnel that lets the Mac reach the hub at its own 127.0.0.1:<port>.
+export function tunnelSshArgs(mac, port) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('invalid port');
+  return ['-N', '-T', ...SSH_BASE, '-o', 'ExitOnForwardFailure=yes', ...checkMac(mac),
+    '-R', `127.0.0.1:${port}:127.0.0.1:${port}`, '--', mac.target];
+}
+
+export function findSsh(mac = {}) {
+  if (mac.ssh) return mac.ssh;
+  const sys = 'C:\\Windows\\System32\\OpenSSH\\ssh.exe';
+  return process.platform === 'win32' && fs.existsSync(sys) ? sys : 'ssh';
+}
+
+// Windows command line from argv, with the quoting rules of CommandLineToArgvW / the MSVC runtime.
+export function quoteWindowsArg(arg) {
+  const s = String(arg);
+  if (s !== '' && !/[\s"]/.test(s)) return s;
+  let out = '"';
+  let slashes = 0;
+  for (const ch of s) {
+    if (ch === '\\') { slashes++; continue; }
+    if (ch === '"') { out += '\\'.repeat(slashes * 2 + 1) + '"'; slashes = 0; continue; }
+    out += '\\'.repeat(slashes) + ch;
+    slashes = 0;
+  }
+  return out + '\\'.repeat(slashes * 2) + '"';
+}
+
+export function windowsCommandLine(exe, args) {
+  return [exe, ...args].map(quoteWindowsArg).join(' ');
+}

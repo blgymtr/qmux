@@ -19,13 +19,15 @@ class FakePty extends EventEmitter {
   kill() { this.killed = true; setImmediate(() => this.emit('exit', 1)); }
 }
 
-function fakeManager(idleMs = 60) {
+function fakeManager(idleMs = 60, reconnectDelays = [20, 40]) {
   const ptys = [];
   const mgr = new PaneManager({
-    profiles: { sh: { host: 'pc', label: 'Shell', command: 'x' }, m: { host: 'mac', command: 'ssh -tt mac' } },
-    workspaces: { home: { type: 'general', cwd: '~' }, bb: { type: 'bugbounty', cwd: 'Z:\\does-not-exist' } },
+    profiles: { sh: { host: 'pc', label: 'Shell', command: 'x' }, m: { host: 'mac', label: 'zsh', remote: 'zsh -l' } },
+    workspaces: { home: { type: 'general', cwd: '~' }, bb: { type: 'bugbounty', cwd: 'Z:\\does-not-exist', macCwd: '~/bugbounty' } },
+    mac: { target: 'mac' },
     spawnPty: (opts) => { const p = new FakePty(opts); ptys.push(p); return p; },
     idleMs,
+    reconnectDelays,
   });
   return { mgr, ptys };
 }
@@ -191,4 +193,69 @@ test('protocol: panes survive a client disconnect', { skip: !win }, async () => 
   b.send({ t: 'close', pane: pane.id });
   await b.waitFor((m) => m.t === 'closed' && m.pane === pane.id);
   b.socket.destroy();
+});
+
+test('mac pane: runs ssh -tt with keys only, keepalives and the workspace folder on the Mac', () => {
+  const { mgr, ptys } = fakeManager();
+  mgr.spawn({ profile: 'm', workspace: 'bb', cols: 80, rows: 24 });
+  const cmd = ptys[0].opts.command;
+  for (const want of ['-tt', 'BatchMode=yes', 'StrictHostKeyChecking=yes', 'ServerAliveInterval=15', 'ClearAllForwardings=yes', ' -- mac ']) {
+    assert.ok(cmd.includes(want), `${want} missing in ${cmd}`);
+  }
+  assert.match(cmd, /"cd \\"\$HOME\\"\/'bugbounty' 2>\/dev\/null; zsh -l"$/);
+  mgr.killAll();
+});
+
+test('mac pane: ssh exit 255 reconnects in place, keeps the id and sizes, then runs again', async () => {
+  const { mgr, ptys } = fakeManager();
+  const states = [];
+  mgr.on('update', (i) => states.push(i.state));
+  const info = mgr.spawn({ profile: 'm', workspace: 'bb', cols: 80, rows: 24 });
+  ptys[0].emit('data', Buffer.from('hello from the mac'));
+  mgr.resize(info.id, 100, 30);
+  ptys[0].emit('exit', 255);
+  assert.equal(mgr.get(info.id).info.state, 'reconnecting');
+  assert.equal(mgr.input(info.id, 'ls\r'), false, 'no keystrokes into a dead link');
+  mgr.resize(info.id, 90, 28);
+  await sleep(60);
+  assert.equal(ptys.length, 2, 'a new ssh was started');
+  assert.deepEqual([ptys[1].opts.cols, ptys[1].opts.rows], [90, 28]);
+  ptys[1].emit('data', Buffer.from('back'));
+  assert.equal(mgr.get(info.id).info.state, 'running');
+  assert.ok(states.includes('reconnecting'));
+  const shot = await new Promise((r) => mgr.snapshot(info.id, r));
+  assert.match(shot.data, /hello from the mac/);
+  assert.match(shot.data, /\[qmux\] link to the Mac lost/);
+  mgr.killAll();
+});
+
+test('mac pane: other exit codes, kill and close do not reconnect', async () => {
+  const { mgr, ptys } = fakeManager();
+  const a = mgr.spawn({ profile: 'm', workspace: 'bb', cols: 80, rows: 24 });
+  ptys[0].emit('exit', 0);
+  assert.equal(mgr.get(a.id).info.state, 'exited');
+  const b = mgr.spawn({ profile: 'm', workspace: 'bb', cols: 80, rows: 24 });
+  ptys[1].emit('exit', 255);                       // waiting to reconnect...
+  assert.equal(mgr.kill(b.id), true);               // ...and the user stops it
+  assert.equal(mgr.get(b.id).info.state, 'exited');
+  const c = mgr.spawn({ profile: 'm', workspace: 'bb', cols: 80, rows: 24 });
+  mgr.close(c.id);
+  await sleep(80);
+  assert.equal(ptys.length, 3, 'no ssh restarted after exit 0, kill or close');
+  const pc = mgr.spawn({ profile: 'sh', workspace: 'home', cols: 80, rows: 24 });
+  ptys[3].emit('exit', 255);
+  assert.equal(mgr.get(pc.id).info.state, 'exited', 'PC panes never reconnect');
+  mgr.killAll();
+});
+
+test('mac pane: gives up after repeated failures without any output', async () => {
+  const { mgr, ptys } = fakeManager(60, [1]);
+  const info = mgr.spawn({ profile: 'm', workspace: 'bb', cols: 80, rows: 24 });
+  for (let i = 0; i < 20 && mgr.get(info.id).info.state !== 'exited'; i++) {
+    ptys[ptys.length - 1].emit('exit', 255);
+    await sleep(15);
+  }
+  assert.equal(mgr.get(info.id).info.state, 'exited');
+  assert.ok(ptys.length >= 10 && ptys.length <= 13, `tries: ${ptys.length}`);
+  mgr.killAll();
 });
