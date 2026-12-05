@@ -26,8 +26,14 @@ import { gitStatus, gitDiff, publicStatus, workspaceDir } from './gitdiff.js';
 import { checkNewWorkspace, loadRuntime, saveRuntime, WS_NAME } from './workspaces.js';
 import { SEND_MAX, needsWarning, maskForMac, sendBytes } from './sendpane.js';
 import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
+import { execute, runLine, sourceText, defaultOptions, commandNames } from './commands.js';
 
 const MAX_LAYOUT_BYTES = 100_000;
+const MAX_CMD_BODY = 32 * 1024;
+const CONF_MAX_BYTES = 64 * 1024;
+// source-file takes a bare *.conf name from the run dir (or the startup conf); never a path.
+const CONF_NAME = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,62}\.conf$/;
+const LOOPBACK_PEER = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 
 const OUTPUT_FRAME = 0x01;
 const SLOW_CLIENT_BYTES = 8 << 20; // stop streaming to a client that falls this far behind
@@ -95,7 +101,7 @@ export function resolveToken(value) {
 // child_process.spawn for the reverse tunnel.
 // env replaces process.env for the targets folder settings; probe overrides StatusMonitor options;
 // spawnPty replaces the real PTY and handoffSpawn the ssh of the shortlist hand-off (all for tests).
-export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, env = process.env, probe, burpFetch, bolaLib, spawnPty, handoffSpawn, gitExec, log = () => {} }) {
+export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, env = process.env, probe, burpFetch, bolaLib, spawnPty, handoffSpawn, gitExec, conf, log = () => {} }) {
   const token = resolveToken(presetToken);
   const addresses = bindAddresses(config, ifaces);
   const transport = addresses.length > 1 ? 'tailscale' : 'loopback';
@@ -336,6 +342,69 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     }
   }
 
+  // Saves a pane as plain, redacted text (Ctrl+Shift+S and capture-pane without -p).
+  function saveCapture(id) {
+    const pane = panes.get(id);
+    if (!pane) return Promise.resolve({ ok: false, error: 'no such pane' });
+    const info = { ...pane.info };
+    const dest = captureDest(info);
+    return new Promise((resolve) => panes.plainText(info.id, CAPTURE_LINES, (text) => {
+      try {
+        const now = new Date();
+        const file = writeCapture(dest, info, captureBody({ info, target: dest.target, text, now }), now);
+        resolve({ ok: true, pane: info.id, file });
+      } catch (err) {
+        log(`capture of pane ${info.id} failed: ${err.message}`);
+        resolve({ ok: false, pane: info.id, error: `could not save the capture (${err.code || 'write error'})` });
+      }
+    }));
+  }
+
+  // Command engine (stage 10): tmux options and key bindings live here and reach every client.
+  const options = defaultOptions(config);
+  const bindings = {};
+  const confFile = path.resolve(conf || env.QMUX_CONF || path.join(runDir, 'qmux.conf'));
+  const optionState = () => ({ t: 'options', options: { ...options }, bindings: { ...bindings } });
+
+  // Only the startup conf, or a bare *.conf name in the run dir. A regular file (no link), 64 KB at most.
+  function readConf(arg) {
+    let file;
+    if (arg === undefined || arg === '' || arg === confFile) file = confFile;
+    else if (typeof arg === 'string' && CONF_NAME.test(arg) && !arg.includes('..')) file = path.join(runDir, arg);
+    else throw Object.assign(new Error('source-file: refused: only qmux.conf files in the run folder (a bare name like extra.conf)'), { code: 'EREFUSED', refused: true });
+    const st = fs.lstatSync(file);
+    if (!st.isFile()) throw Object.assign(new Error('not a file'), { code: 'EISDIR' });
+    if (st.size > CONF_MAX_BYTES) throw Object.assign(new Error('too big'), { code: 'EFBIG' });
+    return { label: file === confFile ? path.basename(confFile) : arg, text: fs.readFileSync(file, 'utf8') };
+  }
+
+  const cmdCtx = {
+    layout: () => layout,
+    setLayout: (next) => {
+      layout = sanitizeLayout(next, new Set(panes.list().map((p) => p.id)));
+      broadcast({ t: 'layout', layout });
+    },
+    panes: () => panes.list(),
+    pane: (id) => { const p = panes.get(id); return p ? p.info : null; },
+    spawn: ({ profile, workspace, cols, rows }) => panes.spawn({ profile, workspace, cols, rows, target: spawnTarget(workspace) }),
+    closePane: (id) => panes.close(id),
+    input: (id, bytes) => panes.input(id, bytes),
+    capture: (id, lines) => new Promise((resolve) => { if (!panes.plainText(id, lines, resolve)) resolve(''); }),
+    saveCapture,
+    options,
+    setOption: (name, value) => { options[name] = value; broadcast(optionState()); },
+    bindings,
+    setBinding: (key, line) => {
+      if (line === undefined) delete bindings[key]; else bindings[key] = line;
+      broadcast(optionState());
+    },
+    get profiles() { return Object.keys(config.profiles || {}); },
+    get workspaces() { return wsCatalog(); },
+    defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
+    readConf,
+    log,
+  };
+
   // New panes in a bugbounty workspace open under the active target; other workspaces never do.
   function spawnTarget(workspace) {
     const ws = Object.hasOwn(workspaces, workspace) ? workspaces[workspace] : null;
@@ -446,21 +515,13 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         signals.reset(activeTarget);
         broadcast(signalState(true));
         return;
-      case 'capture': {
-        const pane = panes.get(msg.pane);
-        if (!pane) { reply({ t: 'captured', ok: false, error: 'no such pane' }); return; }
-        const info = { ...pane.info };
-        const dest = captureDest(info);
-        panes.plainText(info.id, CAPTURE_LINES, (text) => {
-          try {
-            const now = new Date();
-            const file = writeCapture(dest, info, captureBody({ info, target: dest.target, text, now }), now);
-            reply({ t: 'captured', ok: true, pane: info.id, file });
-          } catch (err) {
-            log(`capture of pane ${info.id} failed: ${err.message}`);
-            reply({ t: 'captured', ok: false, pane: info.id, error: `could not save the capture (${err.code || 'write error'})` });
-          }
-        });
+      case 'capture':
+        saveCapture(msg.pane).then((r) => reply({ t: 'captured', ...r }));
+        return;
+      case 'cmd': {
+        // Ctrl+B : (stage 10): one command line, or argv, run by the shared engine.
+        const job = Array.isArray(msg.argv) ? execute(cmdCtx, msg.argv) : runLine(cmdCtx, typeof msg.line === 'string' ? msg.line : '');
+        job.then((r) => reply({ t: 'cmd-result', ...r }));
         return;
       }
       case 'shortlist-sync':
@@ -555,6 +616,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       res.end(`${verdict.status} ${verdict.reason}\n`);
       return;
     }
+    if (u.pathname === '/api/cmd') { onCommandRequest(req, res, verdict, headers); return; }
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       res.writeHead(405, headers); res.end(); return;
     }
@@ -579,6 +641,38 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     });
   }
 
+  // POST /api/cmd (stage 10): the qmux CLI. Loopback peers only, the token in the X-Qmux-Token
+  // header only (never a cookie or the URL), a small JSON body { argv: [...] } or { line }.
+  // The reply passes the same interlock as every WebSocket reply.
+  function onCommandRequest(req, res, verdict, headers) {
+    const answer = (status, obj) => {
+      res.writeHead(status, { ...headers, 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify(obj));
+    };
+    if (req.method !== 'POST') { res.writeHead(405, { ...headers, Allow: 'POST' }); res.end(); return; }
+    if (verdict.via !== 'header') { answer(401, { ok: false, error: 'the token goes in the X-Qmux-Token header' }); return; }
+    if (!LOOPBACK_PEER.has(req.socket.remoteAddress)) { answer(403, { ok: false, error: 'the command API is for this PC only' }); return; }
+    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) { answer(415, { ok: false, error: 'send application/json' }); return; }
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    req.on('data', (c) => {
+      if (done) return;
+      size += c.length;
+      if (size > MAX_CMD_BODY) { done = true; answer(413, { ok: false, error: 'command too long' }); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      let body;
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { answer(400, { ok: false, error: 'bad JSON' }); return; }
+      if (!body || typeof body !== 'object') { answer(400, { ok: false, error: 'bad request' }); return; }
+      const job = Array.isArray(body.argv) ? execute(cmdCtx, body.argv) : runLine(cmdCtx, typeof body.line === 'string' ? body.line : '');
+      job.then((r) => answer(200, outgoing({ t: 'cmd-result', ...r })));
+    });
+  }
+
   function onUpgrade(req, socket, head) {
     socket.on('error', () => {});
     const u = new URL(req.url, 'http://placeholder');
@@ -589,7 +683,8 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     if (!ws) return;
     clients.add(ws);
     ws.sendJSON(outgoing({
-      t: 'hello', name: 'qmux', version: VERSION, prefix: config.prefix,
+      t: 'hello', name: 'qmux', version: VERSION, prefix: options.prefix,
+      options: { ...options }, bindings: { ...bindings }, commands: commandNames(),
       defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
       windowsPty: windowsPtyInfo(), transport, tunnel: tunnel ? tunnel.status() : null,
       ...panes.catalog(), workspaces: wsCatalog(), panes: panes.list(), layout,
@@ -636,6 +731,18 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       throw err;
     }
     fs.mkdirSync(runDir, { recursive: true });
+    // qmux.conf (stage 10): run/qmux.conf or QMUX_CONF, if it exists. A bad line is logged with its
+    // number and the rest still runs; the hub starts either way.
+    let confReport = null;
+    try {
+      const c = readConf();
+      const r = await sourceText(cmdCtx, c.text, c.label);
+      confReport = { file: c.label, ran: r.ran, errors: r.errors };
+      log(`${c.label}: ${r.ran} command${r.ran === 1 ? '' : 's'}${r.errors.length ? `, ${r.errors.length} bad line${r.errors.length === 1 ? '' : 's'}` : ''}`);
+      for (const e of r.errors) log(e);
+    } catch (err) {
+      if (err.code !== 'ENOENT') log(`qmux.conf not loaded: ${err.code === 'EFBIG' ? 'larger than 64 KB' : err.code || err.message}`);
+    }
     const info = { name: 'qmux', version: VERSION, pid: process.pid, host: BIND, port, token, url, transport, addresses, tailscaleUrl };
     fs.writeFileSync(path.join(runDir, 'hub.json'), JSON.stringify(info, null, 2));
     if (tunnel) tunnel.start();
@@ -650,7 +757,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       for (const c of clients) c.close(1001, 'hub shutting down');
       stopServers(servers);
     };
-    return { server: servers[0], servers, info, panes, tunnel, monitor, burp, pollBurp, signals, signalLib: signalLib.source, runShortlistSync, close };
+    return { server: servers[0], servers, info, panes, cmdCtx, confReport, layout: () => layout, tunnel, monitor, burp, pollBurp, signals, signalLib: signalLib.source, runShortlistSync, close };
   })();
 }
 

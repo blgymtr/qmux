@@ -512,7 +512,7 @@ def('source-file', 'source', '[-q] [file]', { bool: 'qnv', args: [0, 1] }, async
   let conf;
   try { conf = ctx.readConf(args[0]); } catch (err) {
     if (flags.q && err.code === 'ENOENT') return '';
-    fail(err instanceof CommandError ? err.message : `source-file: ${err.code === 'ENOENT' ? 'no such file' : 'cannot read the file'}`);
+    fail(err instanceof CommandError || err.refused ? err.message : `source-file: ${err.code === 'ENOENT' ? 'no such file' : 'cannot read the file'}`);
   }
   const r = await sourceText(ctx, conf.text, conf.label, env.depth + 1);
   if (r.errors.length) fail(r.errors.join('\n'));

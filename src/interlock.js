@@ -17,7 +17,7 @@ const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 // A `file` field anywhere is a relative name, never a full local path.
 // Git Diff (stage 9): gitstatus carries relative file names and a branch, gitdiff masked diff text.
 export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist',
-  'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent']);
+  'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options']);
 export const SIGNAL_KEYS = ['n', 'pattern', 'label', 'rank', 'line', 'source', 'pane', 'host', 'target', 'ts'];
 
 const onlyKeys = (obj, allowed) => Object.keys(obj).find((k) => !allowed.includes(k));
@@ -106,6 +106,19 @@ export function interlockCheck(msg) {
   if (isObj(msg) && (msg.t === 'signals' || msg.signals !== undefined)) {
     const s = msg.t === 'signals' ? checkSignals(msg.entries, 'msg.entries') : checkSignals(msg.signals, 'msg.signals');
     if (s) return { ok: false, why: s };
+  }
+  // Command replies (stage 10) carry masked text only; key bindings are command lines.
+  if (isObj(msg) && msg.t === 'cmd-result') {
+    for (const f of ['output', 'error']) {
+      if (msg[f] === undefined) continue;
+      if (typeof msg[f] !== 'string') return { ok: false, why: `msg.${f} is not a string` };
+      if (unmasked(msg[f])) return { ok: false, why: `msg.${f} carries an unmasked secret` };
+    }
+  }
+  if (isObj(msg) && isObj(msg.bindings)) {
+    for (const [k, line] of Object.entries(msg.bindings)) {
+      if (line !== null && (typeof line !== 'string' || unmasked(line))) return { ok: false, why: `msg.bindings[${JSON.stringify(k)}] is not a plain command line` };
+    }
   }
   if (isObj(msg) && (msg.t === 'gitstatus' || msg.t === 'gitdiff')) {
     const g = checkGit(msg);
