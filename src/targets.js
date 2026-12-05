@@ -123,3 +123,30 @@ export function checkTargetHost(targetsDir, name, host, scopeLib = builtinScope)
 export function targetEnv(info) {
   return { QMUX_TARGET: info.name, QMUX_MAX_RPS: String(info.rules.maxRPS) };
 }
+
+// One line about the limits, for tooltips.
+export function rulesNotes(rules) {
+  if (!rules || !rules.hasRules) return 'no rules.md: 1 RPS default, automated tooling not forbidden';
+  const rps = rules.limit
+    ? `rules.md allows ${rules.limit}/s; tools throttle to ${rules.maxRPS}/s`
+    : `no limit in rules.md: ${rules.maxRPS} RPS default`;
+  return rules.automatedAllowed ? rps : `${rps}; automated tooling forbidden`;
+}
+
+// What a browser may see of a target: names and numbers only. No folder paths, and of the
+// rules only automatedAllowed, maxRPS and notes (see interlock.js).
+export function publicTarget(info) {
+  if (!info) return null;
+  const s = info.scope || {};
+  return {
+    name: info.name,
+    hasScope: Boolean(info.hasScope),
+    hasRules: Boolean(info.hasRules),
+    scope: { hosts: s.hosts | 0, wildcards: s.wildcards | 0, outOfScope: s.outOfScope | 0, pathOnly: s.pathOnly | 0, ignored: s.ignored | 0 },
+    rules: { automatedAllowed: info.rules.automatedAllowed !== false, maxRPS: info.rules.maxRPS, notes: rulesNotes(info.rules) },
+  };
+}
+
+export function publicTargetList(list) {
+  return (list || []).map((t) => ({ name: t.name, hasScope: Boolean(t.hasScope), hasRules: Boolean(t.hasRules) }));
+}

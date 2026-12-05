@@ -12,6 +12,10 @@ import { PaneManager } from './panes.js';
 import { windowsPtyInfo } from './screen.js';
 import { bindAddresses } from './remote.js';
 import { TunnelSupervisor } from './tunnel.js';
+import { resolveDirs, listTargets, readTarget, checkTargetHost, isTargetName, publicTarget, publicTargetList } from './targets.js';
+import { loadScopeLib } from './scope.js';
+import { StatusMonitor } from './status.js';
+import { interlockCheck, GUARDED } from './interlock.js';
 import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
 
 const MAX_LAYOUT_BYTES = 100_000;
@@ -80,7 +84,9 @@ export function resolveToken(value) {
 // listenOn and tunnelSpawn are for tests only: listenOn replaces the addresses the servers listen
 // on (the guard still allows exactly what bindAddresses(config) returns); tunnelSpawn replaces
 // child_process.spawn for the reverse tunnel.
-export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, log = () => {} }) {
+// env replaces process.env for the targets folder settings; probe overrides StatusMonitor options
+// (both for tests).
+export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, env = process.env, probe, log = () => {} }) {
   const token = resolveToken(presetToken);
   const addresses = bindAddresses(config, ifaces);
   const transport = addresses.length > 1 ? 'tailscale' : 'loopback';
@@ -95,10 +101,46 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     : null;
   const panes = new PaneManager({ profiles: config.profiles || {}, workspaces: config.workspaces || {}, mac: config.mac || null });
 
+  // Targets (stage 6): cyber-base's targets folder, its scope matcher, the active target kept in
+  // the run dir, and loopback status probes for the top bar. Folder paths never leave the hub.
+  const dirs = resolveDirs(config, env);
+  const scope = loadScopeLib(dirs.cyberBaseDir);
+  const targetFile = path.join(runDir, 'target.json');
+  const monitor = config.probes === false ? null : new StatusMonitor({ ...(config.probes || {}), ...(probe || {}) });
+  let activeTarget = loadActiveTarget();
+
+  function loadActiveTarget() {
+    let name = null;
+    try { name = JSON.parse(fs.readFileSync(targetFile, 'utf8')).name; } catch { return null; }
+    return isTargetName(name) && readTarget(dirs.targetsDir, name, scope.lib) ? name : null;
+  }
+
+  function saveActiveTarget() {
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(targetFile, JSON.stringify({ name: activeTarget || '' }) + '\n');
+  }
+
+  // Read fresh every time, so edits to scope.txt and rules.md show up without a restart.
+  function targetState() {
+    const info = activeTarget ? readTarget(dirs.targetsDir, activeTarget, scope.lib) : null;
+    return { target: publicTarget(info), targets: publicTargetList(listTargets(dirs.targetsDir)) };
+  }
+
+  // hello, status and target messages pass the leak interlock (interlock.js) before they leave.
+  function outgoing(obj) {
+    if (!GUARDED.has(obj.t)) return obj;
+    const verdict = interlockCheck(obj);
+    if (verdict.ok) return obj;
+    log(`interlock blocked a ${obj.t} message: ${verdict.why}`);
+    return { t: 'error', message: `interlock blocked a ${obj.t} message` };
+  }
+
   function broadcast(obj) {
-    const msg = JSON.stringify(obj);
+    const msg = JSON.stringify(outgoing(obj));
     for (const c of clients) c.send(msg);
   }
+
+  if (monitor) monitor.on('change', (status) => broadcast({ t: 'status', status }));
 
   function broadcastClients() { broadcast({ t: 'clients', n: clients.size }); }
 
@@ -150,6 +192,19 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     }
   }
 
+  // New panes in a bugbounty workspace open under the active target; other workspaces never do.
+  function spawnTarget(workspace) {
+    const ws = config.workspaces && Object.hasOwn(config.workspaces, workspace) ? config.workspaces[workspace] : null;
+    if (!ws || ws.type !== 'bugbounty' || !activeTarget) return null;
+    const info = readTarget(dirs.targetsDir, activeTarget, scope.lib);
+    if (!info) throw new Error(`active target ${activeTarget} is gone from the targets folder; pick another`);
+    return {
+      name: info.name, maxRPS: info.rules.maxRPS,
+      pcDir: path.join(dirs.targetsDir, info.name),
+      macDir: `${dirs.macTargetsDir.replace(/\/+$/, '')}/${info.name}`,
+    };
+  }
+
   function handleMessage(ws, msg) {
     const reply = (obj) => ws.sendJSON({ ...obj, req: msg.req });
     switch (msg.t) {
@@ -157,16 +212,35 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       case 'list': reply({ t: 'panes', panes: panes.list() }); return;
       case 'spawn':
         try {
+          const workspace = msg.workspace ?? config.defaultWorkspace;
           const info = panes.spawn({
             profile: msg.profile ?? config.defaultProfile,
-            workspace: msg.workspace ?? config.defaultWorkspace,
-            cols: msg.cols, rows: msg.rows,
+            workspace, cols: msg.cols, rows: msg.rows, target: spawnTarget(workspace),
           });
           reply({ t: 'spawned', pane: info });
         } catch (err) {
           reply({ t: 'error', message: err.message });
         }
         return;
+      case 'target': {
+        const name = typeof msg.name === 'string' ? msg.name : null;
+        if (name === null) { reply({ t: 'error', message: 'target: name must be a string' }); return; }
+        if (name !== '' && !(isTargetName(name) && readTarget(dirs.targetsDir, name, scope.lib))) {
+          reply({ t: 'error', message: `unknown target: ${name.slice(0, 80)}` });
+          return;
+        }
+        activeTarget = name || null;
+        try { saveActiveTarget(); } catch (err) { log(`could not save the active target: ${err.message}`); }
+        broadcast({ t: 'target', ...targetState() });
+        return;
+      }
+      case 'scope-check': {
+        const name = typeof msg.target === 'string' ? msg.target.slice(0, 254) : '';
+        const host = typeof msg.host === 'string' ? msg.host.slice(0, 300) : '';
+        const r = checkTargetHost(dirs.targetsDir, name, host, scope.lib);
+        reply(r.ok ? { t: 'scope-result', target: name, host, ok: true, via: r.via } : { t: 'scope-result', target: name, host, ok: false, why: r.why });
+        return;
+      }
       case 'input': panes.input(msg.pane, msg.data); return;
       case 'resize':
         try { panes.resize(msg.pane, msg.cols, msg.rows); } catch (err) { reply({ t: 'error', message: err.message }); }
@@ -225,12 +299,13 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     const ws = acceptUpgrade(req, socket, head);
     if (!ws) return;
     clients.add(ws);
-    ws.sendJSON({
+    ws.sendJSON(outgoing({
       t: 'hello', name: 'qmux', version: VERSION, prefix: config.prefix,
       defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
       windowsPty: windowsPtyInfo(), transport, tunnel: tunnel ? tunnel.status() : null,
       ...panes.catalog(), panes: panes.list(), layout,
-    });
+      ...targetState(), status: monitor ? monitor.status() : null, scopeLib: scope.source,
+    }));
     syncClient(ws);
     broadcastClients();
     ws.on('text', (text) => {
@@ -269,13 +344,15 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     const info = { name: 'qmux', version: VERSION, pid: process.pid, host: BIND, port, token, url, transport, addresses, tailscaleUrl };
     fs.writeFileSync(path.join(runDir, 'hub.json'), JSON.stringify(info, null, 2));
     if (tunnel) tunnel.start();
+    if (monitor) monitor.start();
     const close = () => {
       if (tunnel) tunnel.stop();
+      if (monitor) monitor.stop();
       panes.killAll();
       for (const c of clients) c.close(1001, 'hub shutting down');
       stopServers(servers);
     };
-    return { server: servers[0], servers, info, panes, tunnel, close };
+    return { server: servers[0], servers, info, panes, tunnel, monitor, close };
   })();
 }
 
