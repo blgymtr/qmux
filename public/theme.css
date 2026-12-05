@@ -42,6 +42,9 @@ button.icon:hover { color: var(--accent); }
 }
 #app.drawer-closed { grid-template-columns: var(--side-w) minmax(0, 1fr) 0; }
 #app.drawer-closed #drawer { visibility: hidden; border: 0; }
+/* general workspaces: no target bar at all, the stage takes the full height */
+#app.no-tbar { grid-template-rows: 0 minmax(0, 1fr) 24px; }
+#tbar[hidden] { display: none; }
 
 /* ---------- target and scope bar ---------- */
 #tbar { grid-area: tbar; display: flex; align-items: center; height: 26px; background: #1c140e; border-bottom: 1px solid var(--line); color: var(--dim); white-space: nowrap; font: 12px var(--mono); overflow: hidden; }

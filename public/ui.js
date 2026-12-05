@@ -93,6 +93,12 @@ export function macState(panes, tunnel) {
 
 const upDown = (up, optional) => (up === true ? ['UP', 'ok'] : up === false ? ['DOWN', optional ? 'off' : 'bad'] : ['?', 'off']);
 
+// qmux is a general terminal first: the target bar exists only while a bugbounty workspace is
+// active. In home and every general workspace it is gone and the stage takes its height.
+export function showTargetBar(workspaceType) {
+  return workspaceType === 'bugbounty';
+}
+
 // Segments of the top bar, left to right: { key, text, cls (ok | warn | bad | off), title }.
 export function barSegments({ target, status, mac }) {
   const out = [];
@@ -104,8 +110,7 @@ export function barSegments({ target, status, mac }) {
       ? { key: 'scope', text: 'SCOPE: LOCKED', cls: 'ok', title: `${s.hosts} hosts, ${s.wildcards} wildcards, ${s.outOfScope} out of scope, ${s.pathOnly} path-only` }
       : { key: 'scope', text: 'SCOPE: NONE', cls: 'bad', title: 'scope.txt missing: every host is out of scope' });
     const r = target.rules;
-    out.push({ key: 'rps', text: `RPS: ${r.maxRPS}/s`, cls: 'ok',
-      title: r.limit ? `rules.md allows ${r.limit}/s; tools throttle to ${r.maxRPS}/s` : 'no limit in rules.md: 1 RPS default' });
+    out.push({ key: 'rps', text: `RPS: ${r.maxRPS}/s`, cls: 'ok', title: r.notes || `tools throttle to ${r.maxRPS}/s` });
     out.push(r.automatedAllowed
       ? { key: 'auto', text: 'AUTO: OK', cls: 'ok', title: 'rules.md does not forbid automated tooling' }
       : { key: 'auto', text: 'AUTO: MANUAL ONLY', cls: 'bad', title: 'rules.md forbids automated tooling' });

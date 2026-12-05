@@ -3,7 +3,7 @@
 // asks for sizes and proposes layout changes. Authentication rides on the HttpOnly cookie set by the hub.
 import * as L from './layout.js';
 import { PrefixHandler, KEY_HELP, COPY_HELP, copyModeKey } from './keys.js';
-import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState } from './ui.js';
+import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState, showTargetBar } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -427,6 +427,11 @@ function renderDrawer() {
   const wsId = win ? win.workspace : state.catalog.defaults.workspace;
   const meta = state.catalog.workspaces.find((w) => w.id === wsId);
   const type = meta ? meta.type : 'general';
+  // The target bar belongs to bugbounty workspaces only; elsewhere the stage gets its height back
+  // (the ResizeObserver on #cards refits the panes).
+  const bar = showTargetBar(type);
+  $('app').classList.toggle('no-tbar', !bar);
+  $('tbar').hidden = !bar;
   const tabs = drawerTabs(type);
   const sel = tabs.find((t) => t.id === state.drawerTab[type]) || tabs[0];
   const nav = $('drawer-tabs');
@@ -467,9 +472,10 @@ function scopeView() {
   } else {
     row('scope.txt', 'missing: every host is out of scope', 'bad');
   }
-  row('rules.md', t.rules.hasRules ? 'present' : 'missing (1 RPS default)', t.rules.hasRules ? '' : 'bad');
+  row('rules.md', t.hasRules ? 'present' : 'missing (1 RPS default)', t.hasRules ? '' : 'bad');
   row('automation', t.rules.automatedAllowed ? 'allowed' : 'forbidden (manual only)', t.rules.automatedAllowed ? 'ok' : 'bad');
-  row('rps', t.rules.limit ? `${t.rules.maxRPS}/s (limit ${t.rules.limit}/s)` : `${t.rules.maxRPS}/s`);
+  row('rps', `${t.rules.maxRPS}/s`);
+  if (t.rules.notes) row('notes', t.rules.notes);
   row('matcher', state.scopeLib || '-');
   box.append(dl);
   const form = el('form');
