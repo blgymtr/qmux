@@ -15,6 +15,9 @@ import { TunnelSupervisor } from './tunnel.js';
 import { resolveDirs, listTargets, readTarget, checkTargetHost, isTargetName, publicTarget, publicTargetList } from './targets.js';
 import { loadScopeLib } from './scope.js';
 import { StatusMonitor } from './status.js';
+import { BurpClient, quietFeed, signature } from './burp.js';
+import { runBola } from './bola.js';
+import { redactText } from './redact.js';
 import { interlockCheck, GUARDED } from './interlock.js';
 import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
 
@@ -86,7 +89,7 @@ export function resolveToken(value) {
 // child_process.spawn for the reverse tunnel.
 // env replaces process.env for the targets folder settings; probe overrides StatusMonitor options
 // (both for tests).
-export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, env = process.env, probe, log = () => {} }) {
+export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, env = process.env, probe, burpFetch, bolaLib, log = () => {} }) {
   const token = resolveToken(presetToken);
   const addresses = bindAddresses(config, ifaces);
   const transport = addresses.length > 1 ? 'tailscale' : 'loopback';
@@ -141,6 +144,76 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   }
 
   if (monitor) monitor.on('change', (status) => broadcast({ t: 'status', status }));
+
+  // Burp channel (stage 7). The quiet feed and every Burp call run only while a client is watching
+  // AND a target is active -- a general workspace never asks to watch, so it makes no Burp traffic.
+  // Raw history records stay on the hub keyed by signature; the client only ever sends a signature
+  // back (for Repeater or evidence), never a request body or header.
+  const burpCfg = config.burp === false ? null : (config.burp || {});
+  const burp = burpCfg ? new BurpClient({ port: (config.probes && config.probes.burpMcpPort) || 9876, ...(burpFetch ? { fetchImpl: burpFetch } : {}) }) : null;
+  const burpWatchers = new Set();
+  let burpSeen = new Set();        // signatures already shown for the active target
+  let burpRecords = new Map();     // signature -> raw (unmasked) record, this poll's window
+  let burpTimer = null;
+  let burpPolling = false;
+  const burpInterval = Math.max(1000, Number(burpCfg && burpCfg.intervalMs) || 4000);
+  const burpWindow = Math.max(50, Number(burpCfg && burpCfg.count) || 200);
+
+  function burpCheckHost(host) {
+    if (!activeTarget) return { ok: false };
+    return checkTargetHost(dirs.targetsDir, activeTarget, host, scope.lib);
+  }
+
+  function resetBurpFeed() {
+    burpSeen = new Set();
+    burpRecords = new Map();
+  }
+
+  // Raw request/response written to targets/<target>/findings/evidence/, redacted by default so
+  // no credential lands on disk. Returns the path (relative to the target folder) for the client.
+  function saveEvidence(rec) {
+    const dir = path.join(dirs.targetsDir, activeTarget, 'findings', 'evidence');
+    fs.mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const slug = String(rec.path || '/').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60) || 'root';
+    const stem = `${stamp}_${rec.method}_${slug}`;
+    const reqLines = [`${rec.method} ${rec.path} HTTP/1.1`, `Host: ${rec.host}`,
+      ...Object.entries(rec.reqHeaders || {}).flatMap(([k, v]) => (Array.isArray(v) ? v : [v]).map((x) => `${k}: ${x}`))];
+    if (rec.reqBody) reqLines.push('', String(rec.reqBody));
+    const respLines = [`HTTP/1.1 ${rec.status}`,
+      ...Object.entries(rec.respHeaders || {}).flatMap(([k, v]) => (Array.isArray(v) ? v : [v]).map((x) => `${k}: ${x}`)), '', String(rec.respBody || '')];
+    fs.writeFileSync(path.join(dir, `${stem}.req.txt`), redactText(reqLines.join('\r\n')));
+    fs.writeFileSync(path.join(dir, `${stem}.resp.txt`), redactText(respLines.join('\r\n')));
+    return `findings/evidence/${stem}.{req,resp}.txt`;
+  }
+
+  async function pollBurp() {
+    if (!burp || burpPolling || burpWatchers.size === 0 || !activeTarget) return;
+    burpPolling = true;
+    try {
+      const hist = await burp.proxyHistory({ count: burpWindow });
+      if (!hist.ok) { broadcast({ t: 'burp', entries: [], dropped: null, down: true }); return; }
+      const { entries, dropped } = quietFeed(hist.records, { checkHost: burpCheckHost, seen: burpSeen });
+      for (const rec of hist.records) { const s = signature(rec); if (burpRecords.size < 1000) burpRecords.set(s, rec); }
+      if (entries.length) broadcast({ t: 'burp', entries, dropped, down: false });
+    } catch (err) {
+      log(`burp poll failed: ${err.message}`);
+    } finally {
+      burpPolling = false;
+    }
+  }
+
+  function startBurpLoop() {
+    if (burpTimer || !burp) return;
+    pollBurp();
+    burpTimer = setInterval(() => { pollBurp(); }, burpInterval);
+    if (burpTimer.unref) burpTimer.unref();
+  }
+
+  function stopBurpLoop() {
+    if (burpTimer) clearInterval(burpTimer);
+    burpTimer = null;
+  }
 
   function broadcastClients() { broadcast({ t: 'clients', n: clients.size }); }
 
@@ -231,7 +304,9 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         }
         activeTarget = name || null;
         try { saveActiveTarget(); } catch (err) { log(`could not save the active target: ${err.message}`); }
+        resetBurpFeed(); // a new target means a fresh feed; already-seen signatures do not carry over
         broadcast({ t: 'target', ...targetState() });
+        if (!activeTarget) stopBurpLoop(); else if (burpWatchers.size) startBurpLoop();
         return;
       }
       case 'scope-check': {
@@ -253,6 +328,47 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       }
       case 'kill': panes.kill(msg.pane); return;
       case 'close': panes.close(msg.pane); return;
+      case 'burp-watch': {
+        // A client opens the Burp tab in a bugbounty workspace. General workspaces never send this.
+        if (!burp) { reply({ t: 'burp', entries: [], dropped: null, down: true }); return; }
+        if (msg.on) { burpWatchers.add(ws); if (activeTarget) startBurpLoop(); }
+        else { burpWatchers.delete(ws); if (burpWatchers.size === 0) stopBurpLoop(); }
+        return;
+      }
+      case 'burp-repeater': {
+        if (!burp) { reply({ t: 'burp-action', action: 'repeater', ok: false, error: 'Burp MCP is not configured' }); return; }
+        const rec = burpRecords.get(String(msg.sig || ''));
+        if (!rec) { reply({ t: 'burp-action', action: 'repeater', ok: false, error: 'request not in the current window; refresh the feed' }); return; }
+        const lines = Object.entries(rec.reqHeaders || {}).flatMap(([k, v]) => (Array.isArray(v) ? v : [v]).map((x) => `${k}: ${x}`));
+        burp.sendToRepeater({ method: rec.method, url: rec.url, headerLines: lines, body: rec.reqBody || '' })
+          .then((r) => reply({ t: 'burp-action', action: 'repeater', ok: r.ok, error: r.error }))
+          .catch((err) => reply({ t: 'burp-action', action: 'repeater', ok: false, error: err.message }));
+        return;
+      }
+      case 'burp-evidence': {
+        const rec = burpRecords.get(String(msg.sig || ''));
+        if (!activeTarget) { reply({ t: 'burp-action', action: 'evidence', ok: false, error: 'no active target' }); return; }
+        if (!rec) { reply({ t: 'burp-action', action: 'evidence', ok: false, error: 'request not in the current window; refresh the feed' }); return; }
+        try {
+          const file = saveEvidence(rec);
+          reply({ t: 'burp-action', action: 'evidence', ok: true, file });
+        } catch (err) { reply({ t: 'burp-action', action: 'evidence', ok: false, error: err.message }); }
+        return;
+      }
+      case 'burp-bola': {
+        const info = activeTarget ? readTarget(dirs.targetsDir, activeTarget, scope.lib) : null;
+        if (!info) { reply({ t: 'bola', ok: false, error: 'no active target' }); return; }
+        if (info.rules.automatedAllowed === false) { reply({ t: 'bola', ok: false, error: 'rules.md forbids automated tooling for this target; BOLA diff is disabled' }); return; }
+        const rec = burpRecords.get(String(msg.sig || '')) || null;
+        const url = rec ? rec.url : (typeof msg.url === 'string' ? msg.url : null);
+        const method = rec ? rec.method : (typeof msg.method === 'string' ? msg.method : 'GET');
+        const body = rec ? rec.reqBody : (typeof msg.body === 'string' ? msg.body : undefined);
+        if (!url) { reply({ t: 'bola', ok: false, error: 'no request selected' }); return; }
+        runBola({ cyberBaseDir: dirs.cyberBaseDir, targetsDir: dirs.targetsDir, target: activeTarget, scopeLib: scope.lib, method, url, body, ...(bolaLib ? { bolaLib } : {}) })
+          .then((r) => reply({ t: 'bola', ...r }))
+          .catch((err) => reply({ t: 'bola', ok: false, error: err.message }));
+        return;
+      }
       default: reply({ t: 'error', message: `unknown message type: ${msg.t}` });
     }
   }
@@ -313,7 +429,12 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       try { msg = JSON.parse(text); } catch { return; }
       if (msg && typeof msg === 'object' && typeof msg.t === 'string') handleMessage(ws, msg);
     });
-    ws.on('close', () => { clients.delete(ws); broadcastClients(); });
+    ws.on('close', () => {
+      clients.delete(ws);
+      burpWatchers.delete(ws);
+      if (burpWatchers.size === 0) stopBurpLoop();
+      broadcastClients();
+    });
   }
 
   // One server per address, same handlers. Never a wildcard listen.
@@ -348,11 +469,12 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     const close = () => {
       if (tunnel) tunnel.stop();
       if (monitor) monitor.stop();
+      stopBurpLoop();
       panes.killAll();
       for (const c of clients) c.close(1001, 'hub shutting down');
       stopServers(servers);
     };
-    return { server: servers[0], servers, info, panes, tunnel, monitor, close };
+    return { server: servers[0], servers, info, panes, tunnel, monitor, burp, pollBurp, close };
   })();
 }
 

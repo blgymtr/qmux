@@ -9,8 +9,10 @@ export const TARGET_KEYS = ['name', 'hasScope', 'hasRules', 'scope', 'rules'];
 const LIST_KEYS = ['name', 'hasScope', 'hasRules'];
 const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 
-// Messages the interlock applies to.
-export const GUARDED = new Set(['hello', 'status', 'target']);
+// Messages the interlock applies to. The burp feed carries masked header lines as strings
+// (reqHeaderLines / respHeaderLines), never a `headers` object, and a redacted bodyPreview,
+// so it passes the forbidden-key check like the rest.
+export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola']);
 
 const onlyKeys = (obj, allowed) => Object.keys(obj).find((k) => !allowed.includes(k));
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);

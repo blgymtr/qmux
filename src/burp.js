@@ -117,6 +117,7 @@ function recordFromJson(o) {
     status: Number(o.status || res.status || res.statusCode || 0) || 0,
     length: Number(o.length || res.length || (res.body ? String(res.body).length : 0)) || 0,
     reqHeaders: req.headers || o.requestHeaders || {},
+    reqBody: req.body || o.requestBody || '',
     respHeaders: res.headers || o.responseHeaders || {},
     respBody: res.body || o.responseBody || '',
   };
