@@ -1,9 +1,11 @@
 // Access control for the qmux hub.
 // Every HTTP and WebSocket request must pass three checks:
-//   1. Host header is exactly 127.0.0.1:<port> or localhost:<port> (blocks DNS rebinding).
+//   1. Host header is exactly 127.0.0.1:<port> or localhost:<port>, or <tailscale ip>:<port> when the
+//      hub also listens on its Tailscale address (blocks DNS rebinding).
 //   2. Origin header, when present, is our own origin (blocks cross-site requests / CSWSH).
 //   3. A valid random token is presented (header, cookie or ?t= query).
 import crypto from 'node:crypto';
+import { isTailscaleAddress } from './remote.js';
 
 export function newToken() {
   return crypto.randomBytes(32).toString('base64url');
@@ -31,12 +33,20 @@ export function parseCookies(header) {
 }
 
 export class Guard {
-  constructor({ port, token }) {
+  // extraHosts: Tailscale addresses the hub also listens on. Each one is allowed as Host and
+  // Origin with this exact port, and nothing else: no names, no other 100.x addresses.
+  constructor({ port, token, extraHosts = [] }) {
     this.port = port;
     this.token = token;
     this.cookieName = `qmux_${port}`;
-    this.hosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
-    this.origins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+    const names = ['127.0.0.1', 'localhost'];
+    for (const h of extraHosts) {
+      if (!isTailscaleAddress(h)) throw new Error(`extra host is not a Tailscale address: ${h}`);
+      if (!names.includes(h)) names.push(h);
+    }
+    this.names = names;
+    this.hosts = new Set(names.map((h) => `${h}:${port}`));
+    this.origins = new Set(names.map((h) => `http://${h}:${port}`));
   }
 
   // Returns { ok: true, via } or { ok: false, status, reason }.
@@ -67,7 +77,7 @@ export class Guard {
   }
 
   securityHeaders() {
-    const ws = `ws://127.0.0.1:${this.port} ws://localhost:${this.port}`;
+    const ws = this.names.map((h) => `ws://${h}:${this.port}`).join(' ');
     return {
       'Content-Security-Policy': [
         "default-src 'none'",

@@ -1,4 +1,5 @@
-// qmux hub entry point. Binds to 127.0.0.1 only.
+// qmux hub entry point. Binds to 127.0.0.1, plus the PC's Tailscale address in tailscale mode.
+// Never to 0.0.0.0 or a LAN address (see bindAddresses in remote.js).
 // Usage: node src/server.js [--port N] [--no-open] [--run-dir DIR]
 import http from 'node:http';
 import fs from 'node:fs';
@@ -9,6 +10,7 @@ import { Guard, newToken } from './security.js';
 import { acceptUpgrade, rejectUpgrade } from './ws.js';
 import { PaneManager } from './panes.js';
 import { windowsPtyInfo } from './screen.js';
+import { bindAddresses } from './remote.js';
 import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
 
 const MAX_LAYOUT_BYTES = 100_000;
@@ -18,7 +20,7 @@ const SLOW_CLIENT_BYTES = 8 << 20; // stop streaming to a client that falls this
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version;
-const BIND = '127.0.0.1'; // never configurable: qmux is reached from the Mac via an SSH tunnel only
+const BIND = '127.0.0.1'; // always bound; the Mac reaches it through the reverse tunnel, or uses tailscale mode
 
 function parseArgs(argv) {
   const config = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8'));
@@ -74,11 +76,17 @@ export function resolveToken(value) {
   return value;
 }
 
-export function startHub({ port, open, runDir, config, token: presetToken }) {
+// listenOn is for tests only: it replaces the addresses the servers listen on, while the guard
+// still allows exactly the addresses bindAddresses(config) returns.
+export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn }) {
   const token = resolveToken(presetToken);
-  const guard = new Guard({ port, token });
+  const addresses = bindAddresses(config, ifaces);
+  const transport = addresses.length > 1 ? 'tailscale' : 'loopback';
+  const tailscale = addresses.find((a) => a !== BIND) || null;
+  const guard = new Guard({ port, token, extraHosts: tailscale ? [tailscale] : [] });
   const clients = new Set();
   const url = `http://${BIND}:${port}/?t=${token}`;
+  const tailscaleUrl = tailscale ? `http://${tailscale}:${port}/?t=${token}` : null;
   const panes = new PaneManager({ profiles: config.profiles || {}, workspaces: config.workspaces || {}, mac: config.mac || null });
 
   function broadcast(obj) {
@@ -164,7 +172,7 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
     }
   }
 
-  const server = http.createServer((req, res) => {
+  function onRequest(req, res) {
     const u = new URL(req.url, 'http://placeholder');
     const verdict = guard.check(req, u);
     const headers = guard.securityHeaders();
@@ -195,9 +203,9 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
       res.writeHead(200, { ...headers, 'Content-Type': entry[1] });
       res.end(req.method === 'HEAD' ? undefined : body);
     });
-  });
+  }
 
-  server.on('upgrade', (req, socket, head) => {
+  function onUpgrade(req, socket, head) {
     socket.on('error', () => {});
     const u = new URL(req.url, 'http://placeholder');
     const verdict = guard.check(req, u);
@@ -209,7 +217,7 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
     ws.sendJSON({
       t: 'hello', name: 'qmux', version: VERSION, prefix: config.prefix,
       defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
-      windowsPty: windowsPtyInfo(),
+      windowsPty: windowsPtyInfo(), transport,
       ...panes.catalog(), panes: panes.list(), layout,
     });
     syncClient(ws);
@@ -220,24 +228,42 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
       if (msg && typeof msg === 'object' && typeof msg.t === 'string') handleMessage(ws, msg);
     });
     ws.on('close', () => { clients.delete(ws); broadcastClients(); });
-  });
+  }
 
-  return new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, BIND, () => {
-      server.off('error', reject);
-      fs.mkdirSync(runDir, { recursive: true });
-      const info = { name: 'qmux', version: VERSION, pid: process.pid, host: BIND, port, token, url };
-      fs.writeFileSync(path.join(runDir, 'hub.json'), JSON.stringify(info, null, 2));
-      const close = () => {
-        panes.killAll();
-        for (const c of clients) c.close(1001, 'hub shutting down');
-        server.closeAllConnections();
-        server.close();
-      };
-      resolve({ server, info, panes, close });
+  // One server per address, same handlers. Never a wildcard listen.
+  function listen(host) {
+    return new Promise((resolve, reject) => {
+      if (!host || host === '0.0.0.0' || host === '::') { reject(new Error(`refusing to listen on ${host}`)); return; }
+      const server = http.createServer(onRequest);
+      server.on('upgrade', onUpgrade);
+      server.once('error', reject);
+      server.listen(port, host, () => { server.off('error', reject); resolve(server); });
     });
-  });
+  }
+
+  const stopServers = (servers) => {
+    for (const s of servers) { s.closeAllConnections(); s.close(); }
+  };
+
+  return (async () => {
+    const servers = [];
+    try {
+      for (const host of listenOn || addresses) servers.push(await listen(host));
+    } catch (err) {
+      stopServers(servers);
+      panes.killAll();
+      throw err;
+    }
+    fs.mkdirSync(runDir, { recursive: true });
+    const info = { name: 'qmux', version: VERSION, pid: process.pid, host: BIND, port, token, url, transport, addresses, tailscaleUrl };
+    fs.writeFileSync(path.join(runDir, 'hub.json'), JSON.stringify(info, null, 2));
+    const close = () => {
+      panes.killAll();
+      for (const c of clients) c.close(1001, 'hub shutting down');
+      stopServers(servers);
+    };
+    return { server: servers[0], servers, info, panes, close };
+  })();
 }
 
 async function main() {
@@ -248,8 +274,9 @@ async function main() {
     const shutdown = () => { close(); setTimeout(() => process.exit(0), 500).unref(); };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
-    console.log(`qmux ${info.version} listening on http://${info.host}:${info.port}`);
+    console.log(`qmux ${info.version} listening on ${info.addresses.map((a) => `http://${a}:${info.port}`).join(' and ')}`);
     console.log(`open: ${info.url}`);
+    if (info.tailscaleUrl) console.log(`from the Mac over Tailscale: ${info.tailscaleUrl}`);
     console.log(`QMUX_READY ${JSON.stringify({ host: info.host, port: info.port, token: info.token })}`);
     if (args.open) openBrowser(info.url);
   } catch (err) {
