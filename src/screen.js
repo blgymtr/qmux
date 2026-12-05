@@ -46,5 +46,25 @@ export class Screen {
     }));
   }
 
+  // Calls fn(text) with the last maxLines lines (screen plus recent scrollback) as plain text,
+  // once every byte written so far has been parsed. Wrapped rows are joined into one line and
+  // trailing blank lines are dropped. No colours, no escape sequences.
+  plainText(maxLines, fn) {
+    this.term.write('', () => {
+      const buf = this.term.buffer.active;
+      const end = buf.length;
+      const out = [];
+      for (let i = Math.max(0, end - Math.max(1, maxLines | 0)); i < end; i++) {
+        const line = buf.getLine(i);
+        if (!line) continue;
+        const next = buf.getLine(i + 1);
+        const s = line.translateToString(!(next && next.isWrapped));
+        if (line.isWrapped && out.length) out[out.length - 1] += s; else out.push(s);
+      }
+      while (out.length && !out[out.length - 1].trim()) out.pop();
+      fn(out.join('\n'));
+    });
+  }
+
   dispose() { this.term.dispose(); }
 }

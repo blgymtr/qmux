@@ -132,6 +132,28 @@ export function tmuxKillArgs(mac, session) {
     `${TMUX_PATH}; tmux kill-session -t =${session} 2>/dev/null; true`];
 }
 
+// ---------------------------------------------------------------- shortlist hand-off (stage 8)
+
+// Exit code of the remote command when the target has no shortlist.json on the Mac yet.
+export const SHORTLIST_NO_FILE = 3;
+const SAFE_TARGET_NAME = /^[A-Za-z0-9][A-Za-z0-9.-]{0,253}$/;
+const SAFE_MAC_DIR = /^(~|~\/[A-Za-z0-9._/-]+|\/[A-Za-z0-9._/-]+)$/;
+
+// Arguments for the one-way read of <macTargetsDir>/<target>/shortlist.json on the Mac. Mac -> PC
+// only: no terminal, no stdin (-n), every forwarding off, and the remote side only tests the file
+// and prints at most maxBytes + 1 bytes of it (head -c), so an oversized file is detected here.
+export function shortlistSshArgs(mac, macTargetsDir, target, maxBytes) {
+  if (typeof target !== 'string' || !SAFE_TARGET_NAME.test(target) || target.includes('..')) throw new Error('invalid target name');
+  if (typeof macTargetsDir !== 'string' || !SAFE_MAC_DIR.test(macTargetsDir) || macTargetsDir.split('/').includes('..')) {
+    throw new Error('unsafe macTargetsDir');
+  }
+  if (!Number.isInteger(maxBytes) || maxBytes < 1) throw new Error('invalid size limit');
+  const rel = `${macTargetsDir.replace(/\/+$/, '')}/${target}/shortlist.json`;
+  const quoted = rel.startsWith('~/') ? `"$HOME"/'${rel.slice(2)}'` : `'${rel}'`;
+  const cmd = `f=${quoted}; [ -f "$f" ] || exit ${SHORTLIST_NO_FILE}; exec head -c ${maxBytes + 1} -- "$f"`;
+  return ['-n', '-T', ...SSH_BASE, '-o', 'ClearAllForwardings=yes', ...checkMac(mac), '--', mac.target, cmd];
+}
+
 // Arguments for the reverse tunnel that lets the Mac reach the hub at its own 127.0.0.1:<port>.
 export function tunnelSshArgs(mac, port) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('invalid port');

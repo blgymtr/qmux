@@ -277,6 +277,14 @@ export class PaneManager extends EventEmitter {
     return true;
   }
 
+  // Calls fn(text) with the pane's last maxLines lines as plain text (see Screen.plainText).
+  plainText(id, maxLines, fn) {
+    const pane = this.get(id);
+    if (!pane) return false;
+    pane.screen.plainText(maxLines, fn);
+    return true;
+  }
+
   _onOutput(pane, data) {
     const { info } = pane;
     pane.screen.write(data);
