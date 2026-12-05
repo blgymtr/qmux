@@ -51,7 +51,15 @@ const state = {
   scopeLib: null,    // 'cyber-base' | 'built-in'
   scopeInput: '',
   scopeResult: null,
+  burp: [],          // quiet feed entries (stage 7), newest last, capped
+  burpDown: false,   // Burp MCP not answering
+  burpDropped: null, // { outOfScope, static, duplicate } totals since the feed reset
+  burpSel: null,     // selected entry signature
+  burpWatching: false,
+  bola: null,        // last BOLA diff result or error
 };
+
+const BURP_MAX = 500;
 
 function send(obj) {
   if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(obj));
@@ -442,15 +450,90 @@ function renderDrawer() {
     return b;
   }));
   const note = el('div', 'ws-note', `workspace: ${wsId || '-'} (${type})`);
+  // The Burp feed watches only while its tab is open in a bugbounty workspace with the drawer open.
+  setBurpWatch(state.drawerOpen && type === 'bugbounty' && sel.id === 'burp');
   if (sel.id === 'scope') {
     const hadFocus = document.activeElement && document.activeElement.id === 'scope-host';
     $('drawer-body').replaceChildren(scopeView(), note);
     if (hadFocus) $('scope-host').focus();
     return;
   }
+  if (sel.id === 'burp') { $('drawer-body').replaceChildren(burpView(), note); return; }
   const ph = el('div', 'placeholder');
   ph.append(el('h3', '', sel.label), el('p', '', sel.note));
   $('drawer-body').replaceChildren(ph, note);
+}
+
+function setBurpWatch(on) {
+  if (on === state.burpWatching) return;
+  state.burpWatching = on;
+  send({ t: 'burp-watch', on });
+}
+
+// Burp tab: the quiet feed and the three actions on the selected request.
+function burpView() {
+  const box = el('div', 'burp-view');
+  if (!state.target) {
+    box.append(el('p', 'muted', 'Pick a target in the top bar. The quiet in-scope feed starts then.'));
+    return box;
+  }
+  if (state.burpDown) box.append(el('p', 'bad', 'Burp MCP is not answering on its loopback port. Open Burp and enable its MCP server.'));
+  const head = el('div', 'burp-head');
+  if (state.burpDropped) {
+    const d = state.burpDropped;
+    head.append(el('span', 'muted', `hidden: ${d.outOfScope} out of scope, ${d.static} static, ${d.duplicate} repeats`));
+  }
+  box.append(head);
+
+  const list = el('div', 'burp-list');
+  if (!state.burp.length) list.append(el('p', 'muted', 'Waiting for in-scope requests through Burp...'));
+  for (const e of state.burp.slice(-200).reverse()) {
+    const row = el('button', `burp-row${e.sig === state.burpSel ? ' on' : ''}`);
+    row.type = 'button';
+    const cls = e.status >= 500 ? 'bad' : e.status >= 400 ? 'warn' : 'ok';
+    row.append(el('span', 'm', e.method), el('span', `s ${cls}`, String(e.status || '-')), el('span', 'p', `${e.host}${e.path}`));
+    for (const f of e.flags || []) row.append(el('span', `flag ${f === '5xx' || f === '4xx' ? 'warn' : 'ok'}`, f));
+    row.addEventListener('click', () => { state.burpSel = e.sig; renderDrawer(); });
+    list.append(row);
+  }
+  box.append(list);
+
+  const sel = state.burp.find((e) => e.sig === state.burpSel);
+  if (sel) {
+    const act = el('div', 'burp-actions');
+    const mkBtn = (label, fn) => { const b = el('button', '', label); b.type = 'button'; b.addEventListener('click', fn); return b; };
+    act.append(
+      mkBtn('Send to Repeater', () => send({ t: 'burp-repeater', sig: sel.sig })),
+      mkBtn('Save as evidence', () => send({ t: 'burp-evidence', sig: sel.sig })),
+    );
+    if (!state.target || state.target.rules.automatedAllowed !== false) {
+      act.append(mkBtn('BOLA diff (A/B/unauth)', () => { state.bola = { pending: true }; renderDrawer(); send({ t: 'burp-bola', sig: sel.sig }); }));
+    } else {
+      act.append(el('span', 'muted', 'BOLA diff off: rules.md is manual-only'));
+    }
+    box.append(act);
+
+    const det = el('div', 'burp-detail');
+    det.append(el('h4', '', `${sel.method} ${sel.host}${sel.path}`));
+    for (const l of sel.reqHeaderLines || []) det.append(el('div', 'hl', l));
+    if (sel.bodyPreview) det.append(el('pre', 'body', sel.bodyPreview));
+    box.append(det);
+  }
+
+  if (state.bola) {
+    const b = el('div', 'bola-result');
+    if (state.bola.pending) b.append(el('span', 'muted', 'running BOLA diff...'));
+    else if (state.bola.ok === false) b.append(el('span', 'bad', state.bola.error));
+    else if (state.bola.result) {
+      const r = state.bola.result;
+      const sev = r.severity === 'critical' || r.severity === 'high' ? 'bad' : r.severity === 'medium' ? 'warn' : 'ok';
+      b.append(el('div', `verdict ${sev}`, `${r.verdict} (${r.severity})`));
+      b.append(el('div', 'muted', `A ${r.statuses?.a ?? '-'} / B ${r.statuses?.b ?? '-'} / unauth ${r.statuses?.unauth ?? '-'}`));
+      for (const reason of r.reasons || []) b.append(el('div', 'reason', reason));
+    }
+    box.append(b);
+  }
+  return box;
 }
 
 // Scope tab: the active target's scope.txt and rules.md in numbers, and a host check.
@@ -852,9 +935,12 @@ function onMessage(msg) {
       state.target = msg.target || null;
       state.status = msg.status || null;
       state.scopeLib = msg.scopeLib || null;
+      state.burpWatching = false; state.burp = []; state.burpDropped = null; state.burpSel = null; state.bola = null;
       fillTargets();
       showTunnel(msg.tunnel);
       render();
+      renderBar();
+      renderDrawer();
       scheduleFit();
       break;
     }
@@ -896,12 +982,26 @@ function onMessage(msg) {
       state.target = msg.target || null;
       state.targets = msg.targets || state.targets;
       state.scopeResult = null;
+      state.burp = []; state.burpDropped = null; state.burpSel = null; state.bola = null; // new target, fresh feed
       fillTargets();
       renderBar();
       renderDrawer();
       break;
     case 'status': state.status = msg.status; renderBar(); break;
     case 'scope-result': state.scopeResult = msg; renderDrawer(); break;
+    case 'burp':
+      state.burpDown = !!msg.down;
+      if (msg.dropped) state.burpDropped = msg.dropped;
+      if (msg.entries && msg.entries.length) {
+        state.burp.push(...msg.entries);
+        if (state.burp.length > BURP_MAX) state.burp.splice(0, state.burp.length - BURP_MAX);
+      }
+      renderDrawer();
+      break;
+    case 'burp-action':
+      flash(msg.ok ? (msg.action === 'evidence' ? `saved: ${msg.file}` : `${msg.action}: done`) : `${msg.action} failed: ${msg.error}`);
+      break;
+    case 'bola': state.bola = msg; renderDrawer(); break;
     case 'clients': $('clients').textContent = `${msg.n} client${msg.n === 1 ? '' : 's'}`; break;
     case 'error':
       if (msg.req !== undefined) state.pending.delete(msg.req);

@@ -8,7 +8,7 @@ const DRAWER_TABS = {
     { id: 'diff', label: 'Git Diff', note: 'Working tree changes of this workspace. Arrives with the drawer stage.' },
   ],
   bugbounty: [
-    { id: 'burp', label: 'Burp', note: 'Quiet in-scope feed. Arrives in stage 7.' },
+    { id: 'burp', label: 'Burp', note: 'Quiet in-scope feed from Burp.' },
     { id: 'signals', label: 'Signals', note: 'Pinned hits from every pane. Arrives in stage 8.' },
     { id: 'scope', label: 'Scope', note: 'Target and scope lock.' },
   ],
