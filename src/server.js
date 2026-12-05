@@ -22,6 +22,7 @@ import { interlockCheck, GUARDED } from './interlock.js';
 import { SignalBoard, loadSignalLib } from './signals.js';
 import { CAPTURE_LINES, captureBody, writeCapture } from './capture.js';
 import { syncShortlist } from './handoff.js';
+import { gitStatus, gitDiff, publicStatus, workspaceDir } from './gitdiff.js';
 import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
 
 const MAX_LAYOUT_BYTES = 100_000;
@@ -92,7 +93,7 @@ export function resolveToken(value) {
 // child_process.spawn for the reverse tunnel.
 // env replaces process.env for the targets folder settings; probe overrides StatusMonitor options;
 // spawnPty replaces the real PTY and handoffSpawn the ssh of the shortlist hand-off (all for tests).
-export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, env = process.env, probe, burpFetch, bolaLib, spawnPty, handoffSpawn, log = () => {} }) {
+export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, env = process.env, probe, burpFetch, bolaLib, spawnPty, handoffSpawn, gitExec, log = () => {} }) {
   const token = resolveToken(presetToken);
   const addresses = bindAddresses(config, ifaces);
   const transport = addresses.length > 1 ? 'tailscale' : 'loopback';
@@ -105,7 +106,8 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   const tunnel = config.mac && config.mac.tunnel === true
     ? new TunnelSupervisor({ mac: config.mac, port, ...(tunnelSpawn ? { spawn: tunnelSpawn } : {}) })
     : null;
-  const panes = new PaneManager({ profiles: config.profiles || {}, workspaces: config.workspaces || {}, mac: config.mac || null, ...(spawnPty ? { spawnPty } : {}) });
+  const workspaces = { ...(config.workspaces || {}) };
+  const panes = new PaneManager({ profiles: config.profiles || {}, workspaces, mac: config.mac || null, ...(spawnPty ? { spawnPty } : {}) });
 
   // Targets (stage 6): cyber-base's targets folder, its scope matcher, the active target kept in
   // the run dir, and loopback status probes for the top bar. Folder paths never leave the hub.
@@ -329,7 +331,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
 
   // New panes in a bugbounty workspace open under the active target; other workspaces never do.
   function spawnTarget(workspace) {
-    const ws = config.workspaces && Object.hasOwn(config.workspaces, workspace) ? config.workspaces[workspace] : null;
+    const ws = Object.hasOwn(workspaces, workspace) ? workspaces[workspace] : null;
     if (!ws || ws.type !== 'bugbounty' || !activeTarget) return null;
     const info = readTarget(dirs.targetsDir, activeTarget, scope.lib);
     if (!info) throw new Error(`active target ${activeTarget} is gone from the targets folder; pick another`);
@@ -457,6 +459,25 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       case 'shortlist-sync':
         runShortlistSync().then((m) => { if (!(m.ok && m.changed)) reply(m); });
         return;
+      case 'git-status':
+      case 'git-diff': {
+        // Git Diff tab (stage 9): general workspaces only, read-only, in the workspace's PC folder.
+        // The folder path itself never goes to the client.
+        const kind = msg.t === 'git-status' ? 'gitstatus' : 'gitdiff';
+        const name = typeof msg.workspace === 'string' ? msg.workspace : '';
+        const wsCfg = Object.hasOwn(workspaces, name) ? workspaces[name] : null;
+        const fail = (error) => reply({ t: kind, workspace: name.slice(0, 32), ok: false, error });
+        if (!wsCfg) { fail('unknown workspace'); return; }
+        if (wsCfg.type !== 'general') { fail('Git Diff is for general workspaces only'); return; }
+        const dir = workspaceDir(wsCfg.cwd);
+        if (!dir) { fail('the workspace folder does not exist on the PC'); return; }
+        const job = kind === 'gitstatus'
+          ? gitStatus(dir, gitExec ? { execFile: gitExec } : {}).then(publicStatus)
+          : gitDiff(dir, typeof msg.file === 'string' ? msg.file : '', gitExec ? { execFile: gitExec } : {});
+        job.then((r) => reply({ t: kind, workspace: name, ...r }))
+          .catch((err) => { log(`git failed: ${err.message}`); fail('git failed'); });
+        return;
+      }
       default: reply({ t: 'error', message: `unknown message type: ${msg.t}` });
     }
   }

@@ -64,6 +64,7 @@ const state = {
   shortlist: null,   // last shortlist hand-off result, or { pending: true }
   preview: loadPreview(), // Preview tab (stage 9): { host, port, path }
   previewView: null,      // its DOM, kept so the iframe does not reload on every render
+  diff: { workspace: null, status: null, sel: null, text: null }, // Git Diff tab (stage 9)
 };
 
 function loadPreview() {
@@ -488,6 +489,12 @@ function renderDrawer() {
     return;
   }
   if (sel.id === 'burp') { $('drawer-body').replaceChildren(burpView(), note); return; }
+  if (sel.id === 'diff') {
+    // First look at a workspace's diff asks the hub; Refresh asks again.
+    if (state.diff.workspace !== wsId && state.drawerOpen && wsId) requestGitStatus(wsId);
+    $('drawer-body').replaceChildren(diffView(), note);
+    return;
+  }
   if (sel.id === 'preview') {
     // The view is kept across renders: detaching an iframe reloads it.
     const view = previewView();
@@ -552,6 +559,69 @@ function previewView() {
   });
   box.append(form, msg, frame);
   state.previewView = box;
+  return box;
+}
+
+// Git Diff tab (general workspaces): the hub runs git read-only in the workspace's PC folder and
+// sends relative names, the branch and masked diff text. Nothing here reaches the file system.
+function requestGitStatus(wsId) {
+  state.diff = { workspace: wsId, status: { pending: true }, sel: state.diff.workspace === wsId ? state.diff.sel : null, text: null };
+  send({ t: 'git-status', workspace: wsId });
+}
+
+function requestGitDiff(file) {
+  state.diff.sel = file;
+  state.diff.text = { pending: true, file };
+  send({ t: 'git-diff', workspace: state.diff.workspace, file });
+}
+
+function diffLines(text) {
+  const pre = el('pre', 'diff-text');
+  for (const line of text.split('\n')) {
+    const cls = line.startsWith('@@') ? 'hunk'
+      : /^(\+\+\+|---|diff |index |# |new file|deleted file|similarity|rename |old mode|new mode)/.test(line) ? 'meta'
+        : line.startsWith('+') ? 'add' : line.startsWith('-') ? 'del' : '';
+    pre.append(el('span', cls, `${line}\n`));
+  }
+  return pre;
+}
+
+function diffView() {
+  const box = el('div', 'diff-view');
+  const st = state.diff.status;
+  const head = el('div', 'diff-head');
+  const refresh = el('button', '', 'Refresh');
+  refresh.type = 'button';
+  refresh.title = 'Run git status again';
+  refresh.addEventListener('click', () => { requestGitStatus(state.diff.workspace); renderDrawer(); if (state.diff.sel) requestGitDiff(state.diff.sel); });
+  const branch = el('span', 'branch', st && st.repo ? `branch: ${st.branch || '?'}` : '');
+  head.append(branch, refresh);
+  box.append(head);
+  if (!st || st.pending) { box.append(el('p', 'muted', 'reading git status...')); return box; }
+  if (st.ok === false) { box.append(el('p', 'bad', st.error)); return box; }
+  if (!st.repo) { box.append(el('p', 'muted', 'This workspace folder is not a git repository.')); return box; }
+  if (!st.files.length) { box.append(el('p', 'muted', 'Working tree clean.')); return box; }
+  const list = el('div', 'diff-files');
+  for (const f of st.files) {
+    const row = el('button', `diff-file${f.file === state.diff.sel ? ' on' : ''}`);
+    row.type = 'button';
+    row.title = f.from ? `${f.from} -> ${f.file}` : f.file;
+    row.append(el('span', 'xy', `${f.x}${f.y}`), el('span', 'f', f.from ? `${f.from} -> ${f.file}` : f.file));
+    row.addEventListener('click', () => { requestGitDiff(f.file); renderDrawer(); });
+    list.append(row);
+  }
+  box.append(list);
+  if (st.truncated) box.append(el('p', 'muted', 'more files changed than shown'));
+  const d = state.diff.text;
+  if (d && d.file === state.diff.sel) {
+    if (d.pending) box.append(el('p', 'muted', 'reading diff...'));
+    else if (d.ok === false) box.append(el('p', 'bad', d.error));
+    else {
+      if (d.note) box.append(el('p', 'muted', d.note));
+      if (d.diff) box.append(diffLines(d.diff));
+      if (d.truncated) box.append(el('p', 'muted', 'diff cut at 256 KB'));
+    }
+  }
   return box;
 }
 
@@ -1182,6 +1252,19 @@ function onMessage(msg) {
       state.shortlist = msg;
       if (msg.ok) flash(msg.changed ? `shortlist.json synced (${msg.items} item${msg.items === 1 ? '' : 's'})` : 'shortlist.json unchanged');
       else flash(msg.missing ? 'no shortlist.json on the Mac yet' : `shortlist sync failed: ${msg.error}`);
+      renderDrawer();
+      break;
+    case 'gitstatus':
+      if (msg.workspace !== state.diff.workspace) break;
+      state.diff.status = msg;
+      if (msg.ok && msg.repo && state.diff.sel && !msg.files.some((f) => f.file === state.diff.sel)) { state.diff.sel = null; state.diff.text = null; }
+      renderDrawer();
+      break;
+    case 'gitdiff':
+      if (msg.workspace !== state.diff.workspace || !state.diff.text) break;
+      if (msg.ok === false && !msg.file) msg.file = state.diff.text.file;
+      if (msg.file !== state.diff.text.file) break;
+      state.diff.text = msg;
       renderDrawer();
       break;
     case 'clients': $('clients').textContent = `${msg.n} client${msg.n === 1 ? '' : 's'}`; break;

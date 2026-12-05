@@ -15,7 +15,9 @@ const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 // so it passes the forbidden-key check like the rest. Signals (stage 8) carry pane text, so
 // their entries take a fixed set of fields and every text field must already be masked.
 // A `file` field anywhere is a relative name, never a full local path.
-export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist']);
+// Git Diff (stage 9): gitstatus carries relative file names and a branch, gitdiff masked diff text.
+export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist',
+  'gitstatus', 'gitdiff', 'workspaces', 'sent']);
 export const SIGNAL_KEYS = ['n', 'pattern', 'label', 'rank', 'line', 'source', 'pane', 'host', 'target', 'ts'];
 
 const onlyKeys = (obj, allowed) => Object.keys(obj).find((k) => !allowed.includes(k));
@@ -38,6 +40,28 @@ function checkSignals(entries, where) {
     for (const f of ['line', 'label', 'pattern']) {
       if (typeof e[f] !== 'string') return `${where}[${i}].${f} is not a string`;
       if (unmasked(e[f])) return `${where}[${i}].${f} carries an unmasked secret`;
+    }
+  }
+  return null;
+}
+
+const relName = (s) => typeof s === 'string' && !ABS_PATH.test(s) && !/(^|[\\/])\.\.([\\/]|$)/.test(s);
+
+function checkGit(msg) {
+  if (msg.diff !== undefined) {
+    if (typeof msg.diff !== 'string') return 'msg.diff is not a string';
+    if (unmasked(msg.diff)) return 'msg.diff carries an unmasked secret';
+  }
+  if (msg.file !== undefined && !relName(msg.file)) return 'msg.file is not a relative name';
+  if (msg.branch !== undefined && msg.branch !== null && (typeof msg.branch !== 'string' || unmasked(msg.branch))) return 'msg.branch is not a plain name';
+  if (msg.files !== undefined) {
+    if (!Array.isArray(msg.files)) return 'msg.files is not a list';
+    for (let i = 0; i < msg.files.length; i++) {
+      const f = msg.files[i];
+      if (!isObj(f)) return `msg.files[${i}] is not an object`;
+      const k = onlyKeys(f, ['file', 'x', 'y', 'from']);
+      if (k) return `msg.files[${i}].${k} is not allowed`;
+      if (!relName(f.file) || (f.from !== undefined && !relName(f.from))) return `msg.files[${i}] is not a relative name`;
     }
   }
   return null;
@@ -82,6 +106,11 @@ export function interlockCheck(msg) {
   if (isObj(msg) && (msg.t === 'signals' || msg.signals !== undefined)) {
     const s = msg.t === 'signals' ? checkSignals(msg.entries, 'msg.entries') : checkSignals(msg.signals, 'msg.signals');
     if (s) return { ok: false, why: s };
+  }
+  if (isObj(msg) && (msg.t === 'gitstatus' || msg.t === 'gitdiff')) {
+    const g = checkGit(msg);
+    if (g) return { ok: false, why: g };
+    return { ok: true };
   }
   if (isObj(msg) && msg.t !== 'signals' && msg.t !== 'shortlist' && msg.t !== 'captured') {
     const t = checkTarget(msg.target, 'msg.target');
