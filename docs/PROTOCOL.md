@@ -20,6 +20,10 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `layout` | `layout` (see below) | Propose a new window / split layout. The hub keeps only well-formed parts that point at live panes (first occurrence of each pane wins, at most 100 kB) and broadcasts the result as `layout` to every client, the sender included |
 | `target` | `name` (`""` clears) | Make a folder under the targets folder the active target. Unknown names are refused with `error`. Broadcast `target` |
 | `scope-check` | `target`, `host` (host or URL, at most 300 characters), `req?` | Reply `scope-result` |
+| `burp-watch` | `on` (bool) | Start / stop the quiet Burp feed. A client sends `on:true` only while the Burp tab is open in a bugbounty workspace. The hub polls only while at least one client watches **and** a target is active |
+| `burp-repeater` | `sig`, `req?` | Send the request with that signature to Burp Repeater (`create_repeater_tab`). Reply `burp-action` |
+| `burp-evidence` | `sig`, `req?` | Save the request/response (redacted) under `targets/<target>/findings/evidence/`. Reply `burp-action` |
+| `burp-bola` | `sig` (or `method`, `url`, `body`), `req?` | Run a BOLA diff for the request. Reply `bola`. Refused when `rules.md` is manual-only or `tokens.json` is missing |
 | `ping` | `id` | Reply `pong` |
 
 ## Hub -> client
@@ -38,6 +42,9 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `target` | `target Target | null`, `targets [{name, hasScope, hasRules}]` - broadcast when the active target changes |
 | `status` | `status Status` - broadcast when a probe result changes |
 | `scope-result` | `target`, `host`, `ok`, `via` (when ok) or `why` |
+| `burp` | `entries [FeedEntry]`, `dropped {outOfScope, static, duplicate}` or `null`, `down` (bool) - broadcast when new in-scope requests appear |
+| `burp-action` | `action` (`repeater` / `evidence`), `ok`, `file?` (evidence), `error?` |
+| `bola` | `ok`, `result {target, url, method, verdict, severity, reasons, statuses, scopeVia}` or `error` - never any header or token |
 | `error` | `message` |
 | `pong` | `id` |
 
@@ -132,11 +139,11 @@ qmux only shows and passes the limit; cyber-base and the tools enforce it. Pane 
 The active target is kept in `<run dir>/target.json` and restored when the hub starts. A `target` message
 with a name that is not a folder of `<targetsDir>` (or contains `..`, slashes, spaces) gets an `error`.
 
-Leak interlock (`src/interlock.js`): every `hello`, `status` and `target` message passes `interlockCheck`
-before it is sent. No key named `cfg`, `config`, `apiKey`, `env`, `.env`, `token(s)`, `headers`, `cookie(s)`,
-`authorization`, `secret(s)`, `password(s)` or `credential(s)` may appear at any depth; `Target` carries
-exactly the fields above (no folder paths) and its `rules` only `automatedAllowed`, `maxRPS`, `notes`.
-A message that fails is replaced by `{t: "error"}` and logged.
+Leak interlock (`src/interlock.js`): every `hello`, `status`, `target`, `burp` and `bola` message passes
+`interlockCheck` before it is sent. No key named `cfg`, `config`, `apiKey`, `env`, `.env`, `token(s)`,
+`headers`, `cookie(s)`, `authorization`, `secret(s)`, `password(s)` or `credential(s)` may appear at any
+depth; `Target` carries exactly the fields above (no folder paths) and its `rules` only `automatedAllowed`,
+`maxRPS`, `notes`. A message that fails is replaced by `{t: "error"}` and logged.
 
 The target bar is drawn only while the current window belongs to a `bugbounty` workspace; `general`
 workspaces get the full height for their panes.
@@ -144,3 +151,28 @@ workspaces get the full height for their panes.
 Probes run every 15 s against 127.0.0.1 only: Burp proxy and Burp MCP by TCP connect, the cyber-base
 server likewise (it may be offline), and the local AI by `GET /api/tags` (Ollama) then `GET /v1/models`
 (OpenAI-compatible: llama.cpp, LM Studio). The local AI URL must be loopback and never a Burp port.
+
+## Quiet Burp feed (stage 7)
+
+```
+FeedEntry = { sig, method, host, path, status, length, flags [...],
+              reqHeaderLines [string], respHeaderLines [string], bodyPreview }   // all masked / redacted
+```
+
+The hub talks to Burp's official MCP server on `http://127.0.0.1:9876/mcp` with Streamable HTTP
+JSON-RPC (`initialize`, then `tools/call`: `get_proxy_http_history`, `create_repeater_tab`); a plain
+`GET /` is an open SSE stream and would hang, so every call is a POST (same client shape as cyber-base's
+`burp_bridge.js`). Polling runs only while a client watches **and** a target is active, so a general
+workspace produces no Burp traffic. The quiet filter keeps in-scope requests (cyber-base `scope.js`),
+drops static assets, and collapses repeats by `signature` (method + path with ids blanked + status
+class), flagging `4xx` / `5xx` and auth. `flags` is a subset of `4xx`, `5xx`, `auth`, `set-cookie`,
+`www-auth`, `authz`. Secrets are masked by `redact.js`: `reqHeaderLines` / `respHeaderLines` are strings
+(never a `headers` object) and `bodyPreview` is redacted and capped.
+
+Raw history records stay on the hub keyed by `signature`. `burp-repeater` and `burp-evidence` round-trip
+only a `sig`, so no request body or header ever leaves on the client's send path. Evidence is written
+redacted under `targets/<target>/findings/evidence/`. `burp-bola` runs cyber-base's
+`bola_diff.auditEndpoint` with the target's `scope.txt`, `headers.json` and `tokens.json`
+(`{ "A", "B" }`); the A/B tokens are read on the hub, used as the `Authorization` header for the live
+A/B/unauth requests, and never put in the `bola` reply (only verdict, severity, reasons, status codes
+and scope match). It is refused when `rules.md` is manual-only or `tokens.json` is missing.

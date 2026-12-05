@@ -10,6 +10,7 @@
   "targetsDir": "",
   "macTargetsDir": "~/bugbounty-recon",
   "probes": { "burpPort": 8080, "burpMcpPort": 9876, "cyberBasePort": 8787, "localAi": "http://127.0.0.1:11434", "intervalMs": 15000 },
+  "burp": { "intervalMs": 4000, "count": 200 },
   "profiles": {
     "pwsh": { "host": "pc", "label": "PowerShell", "command": "powershell.exe -NoLogo" },
     "cmd": { "host": "pc", "label": "cmd", "command": "cmd.exe /d" },

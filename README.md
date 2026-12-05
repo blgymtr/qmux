@@ -8,11 +8,12 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel or Tailscale. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 6 of 9** - real shells in the browser through xterm.js, panes that outlive the browser,
+> Status: **stage 7 of 9** - real shells in the browser through xterm.js, panes that outlive the browser,
 > windows and splits shared by every client, tmux keys (`Ctrl+B`), search, copy mode and detach
 > ([docs/PROTOCOL.md](docs/PROTOCOL.md)). `[MAC]` panes over ssh that reconnect in place, optional tmux
 > persistence, reverse tunnel or Tailscale for the Mac's browser ([docs/MAC.md](docs/MAC.md)).
-> Target and scope bar for bugbounty workspaces. Next: quiet Burp feed. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Target and scope bar and a quiet Burp feed (Repeater, evidence, BOLA diff) for bugbounty
+> workspaces. Next: signals pane. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in
 `vendor/xterm/` with their licenses; versions in `vendor/xterm/VERSIONS.txt`.
@@ -71,6 +72,23 @@ height. It shows, left to right:
   with cyber-base's own `app/lib/scope.js` (a built-in port of it when cyber-base is absent).
 - Status lights probe loopback only (`probes` in `config.json`; `"probes": false` turns them off).
 
+#### Quiet Burp feed
+
+The `Burp` drawer tab shows a quiet feed of Burp's proxy history, read from Burp's official MCP
+server on `127.0.0.1:9876` (`"burp": false` in `config.json` turns the channel off). It runs only
+while the tab is open in a bugbounty workspace with a target selected, so a general workspace makes
+no Burp traffic at all.
+
+- The feed keeps only in-scope requests (cyber-base's `scope.js`), drops static assets and collapses
+  repeats of the same endpoint; `4xx`, `5xx` and auth requests are flagged. Header values are masked
+  and bodies redacted before anything reaches the browser.
+- Select a request for three actions: **Send to Repeater** (Burp MCP `create_repeater_tab`),
+  **Save as evidence** (writes the redacted request/response under `targets/<target>/findings/evidence/`),
+  and **BOLA diff** -- runs cyber-base's `bola_diff.auditEndpoint` for accounts A/B and unauthenticated
+  using `targets/<target>/tokens.json` (`{ "A": ..., "B": ... }`). The tokens stay on the hub and never
+  reach the browser; the action is hidden when `rules.md` is manual-only, and reports clearly when
+  `tokens.json` is missing.
+
 Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 
 | Key | Action |
@@ -114,7 +132,9 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 | `src/targets.js` | Targets folder: listing, `rules.md` limits, scope counts, host checks, what a browser may see |
 | `src/scope.js` | Scope matcher: cyber-base's `scope.js` when present, a faithful built-in port otherwise |
 | `src/status.js` | Loopback status probes for Burp, Burp MCP, cyber-base and a local AI server |
-| `src/interlock.js` | Leak interlock: `hello`, `status` and `target` messages carry no config, keys, `.env` or paths |
+| `src/interlock.js` | Leak interlock: `hello`, `status`, `target`, `burp` and `bola` messages carry no config, keys, `.env` or paths |
+| `src/burp.js` | Burp MCP client (loopback JSON-RPC) and the quiet-feed filter: in-scope, non-static, de-duplicated, masked |
+| `src/bola.js` | BOLA runner: cyber-base's `bola_diff.auditEndpoint` with the target's A/B tokens, kept on the hub |
 | `src/redact.js` | Masks secret headers, cookies, JWTs and key formats in text that leaves a pane |
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
 | `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`), workspaces (`general`, `bugbounty`, with `macCwd`), `cyberBaseDir`, `targetsDir`, `macTargetsDir`, `probes` |
