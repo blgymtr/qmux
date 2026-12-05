@@ -24,13 +24,16 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `burp-repeater` | `sig`, `req?` | Send the request with that signature to Burp Repeater (`create_repeater_tab`). Reply `burp-action` |
 | `burp-evidence` | `sig`, `req?` | Save the request/response (redacted) under `targets/<target>/findings/evidence/`. Reply `burp-action` |
 | `burp-bola` | `sig` (or `method`, `url`, `body`), `req?` | Run a BOLA diff for the request. Reply `bola`. Refused when `rules.md` is manual-only or `tokens.json` is missing |
+| `signals-clear` | - | Empty the signals board. Broadcast `signals` with `reset: true` |
+| `capture` | `pane` | Save the pane (screen plus up to 2,000 lines of scrollback, plain text, redacted) to disk. Reply `captured`. The browser sends it on `Ctrl+Shift+S` for the active pane |
+| `shortlist-sync` | - | Copy the active target's `shortlist.json` from the Mac (one way). Reply `shortlist`, or a broadcast `shortlist` when the file changed |
 | `ping` | `id` | Reply `pong` |
 
 ## Hub -> client
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`) |
+| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`), `signals [SignalEntry]` (most severe first), `signalLib` (`"cyber-base"` or `"built-in"`) |
 | `snapshot` | `pane`, `cols`, `rows`, `data` - the pane's screen plus up to 5,000 lines of scrollback, serialized by the hub's headless xterm.js. Sent for every pane right after `hello` and when a lagging client catches up; output frames for that pane that arrived meanwhile follow it in order |
 | `clients` | `n` (attached clients) |
 | `panes` | `panes [Pane]` |
@@ -45,6 +48,9 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `burp` | `entries [FeedEntry]`, `dropped {outOfScope, static, duplicate}` or `null`, `down` (bool) - broadcast when new in-scope requests appear |
 | `burp-action` | `action` (`repeater` / `evidence`), `ok`, `file?` (evidence), `error?` |
 | `bola` | `ok`, `result {target, url, method, verdict, severity, reasons, statuses, scopeVia}` or `error` - never any header or token |
+| `signals` | `entries [SignalEntry]` - a broadcast batch of new hits (about every 250 ms at most); or `reset: true`, `entries` (the whole board), `lib` - after a target change or `signals-clear` |
+| `captured` | `ok`, `pane`, `file` (relative: `targets/<t>/findings/evidence/pane-<time>-<id>.txt` or `run/snapshots/...`) or `error` |
+| `shortlist` | `target`, `ok`, `at` (ISO time) and `changed`, `items`, `bytes` when ok, or `error` and `missing` (no file on the Mac) |
 | `error` | `message` |
 | `pong` | `id` |
 
@@ -139,11 +145,14 @@ qmux only shows and passes the limit; cyber-base and the tools enforce it. Pane 
 The active target is kept in `<run dir>/target.json` and restored when the hub starts. A `target` message
 with a name that is not a folder of `<targetsDir>` (or contains `..`, slashes, spaces) gets an `error`.
 
-Leak interlock (`src/interlock.js`): every `hello`, `status`, `target`, `burp` and `bola` message passes
+Leak interlock (`src/interlock.js`): every `hello`, `status`, `target`, `burp`, `bola`, `burp-action`,
+`signals`, `captured` and `shortlist` message (and every direct reply) passes
 `interlockCheck` before it is sent. No key named `cfg`, `config`, `apiKey`, `env`, `.env`, `token(s)`,
 `headers`, `cookie(s)`, `authorization`, `secret(s)`, `password(s)` or `credential(s)` may appear at any
 depth; `Target` carries exactly the fields above (no folder paths) and its `rules` only `automatedAllowed`,
-`maxRPS`, `notes`. A message that fails is replaced by `{t: "error"}` and logged.
+`maxRPS`, `notes`. `SignalEntry` objects carry only their own fields (below) and their `line`, `label`
+and `pattern` must already be masked; a `file` field anywhere must be a relative name, never a full
+local path. A message that fails is replaced by `{t: "error"}` and logged.
 
 The target bar is drawn only while the current window belongs to a `bugbounty` workspace; `general`
 workspaces get the full height for their panes.
@@ -176,3 +185,38 @@ redacted under `targets/<target>/findings/evidence/`. `burp-bola` runs cyber-bas
 (`{ "A", "B" }`); the A/B tokens are read on the hub, used as the `Authorization` header for the live
 A/B/unauth requests, and never put in the `bola` reply (only verdict, severity, reasons, status codes
 and scope match). It is refused when `rules.md` is manual-only or `tokens.json` is missing.
+
+## Signals, captures and the shortlist hand-off (stage 8)
+
+```
+SignalEntry = { n, pattern, label, rank, line, source, pane, host, target, ts }
+```
+
+- `n`: entry number, never reused while the hub runs (a `reset` included), so a client counts unread
+  entries as those above the highest `n` it has shown.
+- `pattern`: cyber-base `SIGNAL_PATTERNS` id (`secret-leak`, `exposure`, `cors-misconfig`,
+  `graphql-introspection`, `cloud-bucket`, `open-redirect`, `server-error`, `api-surface`,
+  `admin-surface`, `auth-surface`) or `bola`. `rank`: 0 (`secret-leak`) .. 10, with `bola` at 1;
+  lists are ordered by `rank`, then newest first.
+- `line`: the matching line with ANSI removed, masked (`redact.js`, secret-shaped query parameters,
+  every `secret-leak` match, and for a `secret-leak` hit any long opaque token), at most 300 characters.
+- `source`: `pane` (then `pane` is its id and `host` is `pc` or `mac`) or `bola` (`pane` and `host` are
+  `null`; `line` is `METHOD url -> A <status> / B <status> / unauth <status>`).
+- `target`: the active target when the hit was made; `ts`: ISO time.
+
+Only panes of a `bugbounty` workspace feed the board, `[PC]` and `[MAC]` alike; `general` panes never do.
+Matching and de-duplication are cyber-base's `app/lib/signalListener.js` (loaded with `createRequire`),
+with a built-in copy when cyber-base is missing (`signalLib` says which). A BOLA diff adds an entry only
+for `LIKELY_BOLA` and `UNAUTH_ACCESS`. The board keeps 300 entries; when full, the least severe, oldest
+entry goes. A target change empties it.
+
+`capture` writes the hub's own plain-text copy of the pane (headless emulator, no colours), always
+redacted, to `targets/<t>/findings/evidence/` for a `bugbounty` pane whose target (the pane's own first,
+then the active one) exists, and to `<run dir>/snapshots/` otherwise. Files are never overwritten.
+
+`shortlist-sync` runs one read-only ssh command on the Mac (`-n -T`, `BatchMode=yes`,
+`StrictHostKeyChecking=yes`, `ClearAllForwardings=yes`) that prints
+`<macTargetsDir>/<target>/shortlist.json`. Nothing goes from the PC to the Mac. The bytes must be at
+most 2 MB and valid JSON; they are written atomically to `targets/<t>/recon/shortlist.json`, and only
+when they changed. `config.shortlist.pollMs` (0 = off, else at least 60000) syncs on a timer while a
+target is active and a client is attached.

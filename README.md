@@ -8,12 +8,13 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel or Tailscale. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 7 of 9** - real shells in the browser through xterm.js, panes that outlive the browser,
+> Status: **stage 8 of 9** - real shells in the browser through xterm.js, panes that outlive the browser,
 > windows and splits shared by every client, tmux keys (`Ctrl+B`), search, copy mode and detach
 > ([docs/PROTOCOL.md](docs/PROTOCOL.md)). `[MAC]` panes over ssh that reconnect in place, optional tmux
 > persistence, reverse tunnel or Tailscale for the Mac's browser ([docs/MAC.md](docs/MAC.md)).
-> Target and scope bar and a quiet Burp feed (Repeater, evidence, BOLA diff) for bugbounty
-> workspaces. Next: signals pane. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Target and scope bar, a quiet Burp feed (Repeater, evidence, BOLA diff), a Signals tab,
+> `Ctrl+Shift+S` pane captures and a Mac -> PC shortlist hand-off for bugbounty workspaces.
+> Next: general workspace and BridgeMind core (Preview, Git Diff, Send-to-Pane). See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in
 `vendor/xterm/` with their licenses; versions in `vendor/xterm/VERSIONS.txt`.
@@ -89,6 +90,36 @@ no Burp traffic at all.
   reach the browser; the action is hidden when `rules.md` is manual-only, and reports clearly when
   `tokens.json` is missing.
 
+#### Signals
+
+The `Signals` drawer tab pins hits from the output of every pane in a bugbounty workspace, `[PC]` and
+`[MAC]` alike, using cyber-base's own `app/lib/signalListener.js` patterns (a built-in copy when
+cyber-base is absent): secret leaks, exposures, CORS, GraphQL introspection, cloud buckets, open
+redirects, 5xx, API / admin / auth surface. BOLA diff results of `LIKELY_BOLA` and `UNAUTH_ACCESS`
+land there too. General workspaces never feed it.
+
+- Lines are stripped of ANSI codes and masked before they leave the hub (a leaked key shows as `****`).
+- Most severe first; a red badge on the tab and on the `drawer` button counts unread hits.
+- Click a row to jump to the pane it came from. `Clear` empties the board for every client; a new
+  target starts a fresh board.
+
+#### Pane captures (`Ctrl+Shift+S`)
+
+`Ctrl+Shift+S` saves the active pane (screen plus up to 2,000 lines of scrollback) as plain, redacted
+text. A bugbounty pane goes to `targets/<target>/findings/evidence/pane-<time>-<id>.txt`; any other
+pane to `run/snapshots/`. The status line shows the relative file name. The browser's own "save page"
+shortcut is blocked while qmux has focus.
+
+#### Shortlist hand-off (Mac -> PC)
+
+`Sync shortlist from the Mac` in the Scope tab copies `<macTargetsDir>/<target>/shortlist.json` from
+the Mac to `targets/<target>/recon/shortlist.json`. It is strictly one way: one read-only ssh command
+(`BatchMode`, known hosts only, no stdin, no forwarding); nothing is sent to the Mac, and
+`headers.json` / `tokens.json` never leave the PC. The file must be valid JSON of at most 2 MB; it is
+written atomically and only when it changed, and every client sees "shortlist.json synced".
+`"shortlist": { "pollMs": 0 }` in `config.json` keeps it manual; a value of 60000 or more syncs on a
+timer while a target is active.
+
 Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 
 | Key | Action |
@@ -104,7 +135,8 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 | `?` | Key help |
 | `Ctrl+B` | Send `Ctrl+B` to the program |
 
-Selecting text with the mouse copies it at once. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste.
+Selecting text with the mouse copies it at once. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste;
+`Ctrl+Shift+S` captures the active pane.
 
 ## Tests
 
@@ -132,14 +164,17 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 | `src/targets.js` | Targets folder: listing, `rules.md` limits, scope counts, host checks, what a browser may see |
 | `src/scope.js` | Scope matcher: cyber-base's `scope.js` when present, a faithful built-in port otherwise |
 | `src/status.js` | Loopback status probes for Burp, Burp MCP, cyber-base and a local AI server |
-| `src/interlock.js` | Leak interlock: `hello`, `status`, `target`, `burp` and `bola` messages carry no config, keys, `.env` or paths |
+| `src/interlock.js` | Leak interlock: `hello`, `status`, `target`, `burp`, `bola`, `signals`, `captured` and `shortlist` messages carry no config, keys, `.env`, paths or unmasked secrets |
+| `src/signals.js` | Signals board: cyber-base's `signalListener.js` over bugbounty pane output and BOLA hits, masked lines |
+| `src/capture.js` | `Ctrl+Shift+S` pane capture: redacted plain text into evidence or the run dir |
+| `src/handoff.js` | One-way Mac -> PC `shortlist.json` hand-off: read-only ssh, size and JSON checks, atomic write |
 | `src/burp.js` | Burp MCP client (loopback JSON-RPC) and the quiet-feed filter: in-scope, non-static, de-duplicated, masked |
 | `src/bola.js` | BOLA runner: cyber-base's `bola_diff.auditEndpoint` with the target's A/B tokens, kept on the hub |
 | `src/redact.js` | Masks secret headers, cookies, JWTs and key formats in text that leaves a pane |
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
-| `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`), workspaces (`general`, `bugbounty`, with `macCwd`), `cyberBaseDir`, `targetsDir`, `macTargetsDir`, `probes` |
+| `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`), workspaces (`general`, `bugbounty`, with `macCwd`), `cyberBaseDir`, `targetsDir`, `macTargetsDir`, `probes`, `burp`, `shortlist` |
 | `public/layout.js` | Window and split model shared by the hub and the browser |
-| `public/keys.js` | Prefix and copy-mode keys |
+| `public/keys.js` | Prefix, copy-mode and `Ctrl+Shift+S` keys |
 | `public/ui.js`, `public/app.js` | Browser client: helpers and the page itself |
 | `public/theme.css` | Look and feel |
 | `test/` | Node test runner suites |
