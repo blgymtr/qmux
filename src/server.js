@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { Guard, newToken } from './security.js';
 import { acceptUpgrade, rejectUpgrade } from './ws.js';
 import { PaneManager } from './panes.js';
+import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
+
+const MAX_LAYOUT_BYTES = 100_000;
 
 const OUTPUT_FRAME = 0x01;
 const SLOW_CLIENT_BYTES = 8 << 20; // stop streaming to a client that falls this far behind
@@ -36,6 +39,8 @@ const CSS = 'text/css; charset=utf-8';
 const STATIC = {
   '/': ['public/index.html', 'text/html; charset=utf-8'],
   '/app.js': ['public/app.js', JS],
+  '/layout.js': ['public/layout.js', JS],
+  '/keys.js': ['public/keys.js', JS],
   '/theme.css': ['public/theme.css', CSS],
   '/vendor/xterm.js': ['vendor/xterm/xterm/lib/xterm.js', JS],
   '/vendor/xterm.css': ['vendor/xterm/xterm/css/xterm.css', CSS],
@@ -81,8 +86,16 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
 
   function broadcastClients() { broadcast({ t: 'clients', n: clients.size }); }
 
+  // Windows and splits, shared by every client like a tmux session. Clients send whole layouts;
+  // the hub keeps only well-formed parts that point at live panes and broadcasts the result.
+  let layout = emptyLayout();
+
   panes.on('update', (info) => broadcast({ t: 'pane', pane: info }));
-  panes.on('closed', (id) => broadcast({ t: 'closed', pane: id }));
+  panes.on('closed', (id) => {
+    broadcast({ t: 'closed', pane: id });
+    layout = removePane(layout, id);
+    broadcast({ t: 'layout', layout });
+  });
   panes.on('output', (id, data) => {
     // Binary frame: type (1) | pane id (u32 BE) | raw bytes.
     const frame = Buffer.alloc(5 + data.length);
@@ -137,6 +150,12 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
       case 'resize':
         try { panes.resize(msg.pane, msg.cols, msg.rows); } catch (err) { reply({ t: 'error', message: err.message }); }
         return;
+      case 'layout': {
+        if (JSON.stringify(msg.layout ?? null).length > MAX_LAYOUT_BYTES) { reply({ t: 'error', message: 'layout too large' }); return; }
+        layout = sanitizeLayout(msg.layout, new Set(panes.list().map((p) => p.id)));
+        broadcast({ t: 'layout', layout });
+        return;
+      }
       case 'kill': panes.kill(msg.pane); return;
       case 'close': panes.close(msg.pane); return;
       default: reply({ t: 'error', message: `unknown message type: ${msg.t}` });
@@ -188,7 +207,7 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
     ws.sendJSON({
       t: 'hello', name: 'qmux', version: VERSION, prefix: config.prefix,
       defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
-      ...panes.catalog(), panes: panes.list(),
+      ...panes.catalog(), panes: panes.list(), layout,
     });
     syncClient(ws);
     broadcastClients();
