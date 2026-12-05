@@ -8,7 +8,7 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel or Tailscale. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 10 of 12** - real shells in the browser through xterm.js, panes that outlive the browser,
+> Status: **stage 11 of 12** - real shells in the browser through xterm.js, panes that outlive the browser,
 > windows and splits shared by every client, tmux keys (`Ctrl+B`), search, copy mode and detach
 > ([docs/PROTOCOL.md](docs/PROTOCOL.md)). `[MAC]` panes over ssh that reconnect in place, optional tmux
 > persistence, reverse tunnel or Tailscale for the Mac's browser ([docs/MAC.md](docs/MAC.md)).
@@ -17,7 +17,9 @@ output sit side by side in panes, and either machine can type into them.
 > For every workspace: a Preview tab for local dev servers, a read-only Git Diff tab, `+ Workspace`
 > from the sidebar and send-to-pane between `[PC]` and `[MAC]` panes.
 > One tmux command engine behind the `Ctrl+B :` prompt, the `qmux` CLI and `run/qmux.conf`.
-> Next: tmux power features (`choose-tree`, vi copy mode, paste buffers, `synchronize-panes`, popups).
+> tmux power features: `choose-tree` with a masked preview, vi copy mode, paste buffers,
+> `synchronize-panes`, `display-popup`, masked `pipe-pane` logs and `monitor-activity` / `monitor-silence`.
+> Next: more hosts (`[VM]`, `[VPS]`) with a badge colour each.
 > See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in
@@ -446,3 +448,10 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 - `pipe-pane` files (`run/pipes/*.log`, git-ignored) hold pane output masked line by line by
   `redact.js` (plus private key blocks), never raw; masking is pattern-based, so treat them as you
   would a terminal log and delete them when done.
+- Paste buffers live in the hub's memory only (20 buffers, 64 kB each, gone when the hub stops);
+  lists, previews and `show-buffer` are masked, and `set-buffer` lines never enter the prompt history.
+- Pastes and sends into a `[MAC]` pane that would carry a secret need an explicit choice (masked / as
+  is / cancel; `--mask` / `--raw` in the CLI). In a synchronized window this covers every `[MAC]`
+  pane the send reaches; typed keys and `Ctrl+Shift+V` clipboard pastes are not scanned.
+- `display-popup` starts `config.json` profiles only and never runs a command; `pipe-pane` writes
+  only bare file names under `run/pipes/` and never pipes into a program.
