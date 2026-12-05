@@ -154,13 +154,48 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 | `{` / `}` | Swap the pane with the previous / next one |
 | `:` | Command prompt (see below) |
 | `/` | Search the pane: `Enter` next, `Shift+Enter` previous, `Esc` closes |
-| `[` | Copy mode: arrows or `j`/`k`, `PgUp`/`PgDn`, `g`/`G`, drag to select, `y` copies, `q` leaves |
+| `[` | vi copy mode with a visible copy cursor (see below); `y` / `Enter` copy and leave, `q` / `Esc` leave |
+| `]` | Paste the newest paste buffer into the active pane (no Enter is pressed) |
+| `#` | Choose a paste buffer: newest first, masked first lines; `j`/`k` or arrows move, `Enter` pastes into the active pane, `d` deletes, `q`/`Esc` leaves; click selects, double click pastes |
 | `d` | Detach this page; panes keep running, `Enter` attaches again |
 | `?` | Key help |
 | `Ctrl+B` | Send `Ctrl+B` to the program |
 
-Selecting text with the mouse copies it at once. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste;
-`Ctrl+Shift+S` captures the active pane.
+Selecting text with the mouse copies it at once. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste
+(also in copy mode; a paste leaves copy mode first); `Ctrl+Shift+S` captures the active pane.
+
+#### Copy mode and paste buffers
+
+`Ctrl+B [` stops the pane's input and puts a block cursor on the terminal cursor (or on the last
+visible row when you had scrolled up). The status line shows `[row/rows]`, `VISUAL` / `VISUAL LINE`
+and a typed count.
+
+| Key | Action |
+| --- | --- |
+| `h` `j` `k` `l`, arrows | Move (a count first repeats: `5j`, `3w`) |
+| `w` `b` `e` / `W` `B` `E` | Next word, word start, word end; the capital ones take blank-separated words |
+| `0` `^` `$` | Line start, first non-blank, line end |
+| `f` `F` `t` `T` + a character, `;` `,` | To that character on the line; repeat; repeat the other way |
+| `g` / `G`, `Home` / `End` | Top / bottom of the history |
+| `H` `M` `L` | Top, middle, bottom of the screen |
+| `Ctrl+u` / `Ctrl+d` | Half a page up / down |
+| `Ctrl+b` / `Ctrl+f`, `PgUp` / `PgDn` | A page up / down (`Ctrl+b` only when the prefix is not `C-b`) |
+| `Ctrl+y` / `Ctrl+e` | Scroll a line up / down |
+| `/` / `?`, `n` / `N` | Search down / up in the prompt line (`Enter` finds, an empty pattern repeats the last one; a capital letter makes it case-sensitive; wraps around), next / previous match |
+| `v` or `Space` / `V` | Select characters / whole lines (again: stop selecting); `o` jumps to the other end |
+| `y` / `Enter` | Copy the selection (no selection: a mouse selection, else the visible screen) to the clipboard and a paste buffer, and leave |
+| `q` / `Esc` / `Ctrl+c` | Leave |
+
+A mouse drag inside copy mode is copied too and becomes a paste buffer, as does `Ctrl+Shift+C`.
+
+Paste buffers live in the hub's memory only (never on disk): the last 20, at most 64 kB each,
+named `buffer0`, `buffer1`, ... (`set-buffer -b name` picks a name). Every page sees the same list.
+The page only ever gets a buffer's name, size, line count and its first line masked by `redact.js`;
+the text stays on the hub until a paste writes it into a pane. A paste works like send-to-pane:
+control characters are dropped, no Enter is pressed, and a multi-line buffer goes in as one bracketed
+paste when the program asked for it (else its lines are joined with spaces). A buffer that holds a
+secret goes into a `[MAC]` pane only after you pick **Send masked** or **Send as is** (or `Cancel`),
+the same sheet as send-to-pane; the CLI and the prompt need `--mask` or `--raw`.
 
 ### Commands: `Ctrl+B :`, the `qmux` CLI and `qmux.conf`
 
@@ -179,6 +214,9 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
   qmux send-keys -t 3 "dir" Enter
   qmux capture-pane -p -t 3
   qmux select-layout tiled
+  qmux set-buffer "ls -la"
+  qmux list-buffers
+  qmux paste-buffer -t 3
   ```
 
   `qmux` without arguments (or with `--port` / `--no-open` / `--run-dir`) still starts the hub. The CLI
@@ -201,9 +239,14 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
 `list-panes`, `list-keys`, `new-window`, `split-window`, `rename-window`, `kill-pane`, `kill-window`,
 `select-window`, `select-pane`, `select-layout`, `next-layout`, `previous-layout`, `swap-pane`,
 `rotate-window`, `resize-pane`, `break-pane`, `join-pane`, `send-keys`, `capture-pane`, `set-option`,
-`show-options`, `bind-key`, `unbind-key`, `source-file`, `choose-tree`. Panes are named by id (`3` or
-`%3`), windows by index (`1`, `:1`) or `@id`. `choose-tree [-s|-w]` opens the tree of `Ctrl+B s` /
-`w` from the prompt or a bound key; from the CLI (`qmux choose-tree`) it prints the tree as text.
+`show-options`, `bind-key`, `unbind-key`, `source-file`, `choose-tree`, and the paste-buffer commands
+`list-buffers` (`lsb`), `show-buffer` (`showb`) `[-b name]`, `set-buffer` (`setb`) `[-a] [-b name] data`,
+`paste-buffer` (`pasteb`) `[-d] [-b name] [--mask|--raw] [-t pane]`, `delete-buffer` (`deleteb`)
+`[-b name]` and `choose-buffer`. Panes are named by id (`3` or `%3`), windows by index (`1`, `:1`) or
+`@id`. `choose-tree [-s|-w]` opens the tree of `Ctrl+B s` / `w` from the prompt or a bound key; from
+the CLI (`qmux choose-tree`) it prints the tree as text. `choose-buffer` likewise opens the list of
+`Ctrl+B #` in the page and prints the list in the CLI. Without `-b` a buffer command takes the newest
+buffer; `paste-buffer -d` deletes the buffer after pasting.
 
 Safety rules:
 
@@ -215,6 +258,11 @@ Safety rules:
 - **`send-keys`** to a `[MAC]` pane refuses text that `redact.js` would mask unless `--mask` (send it
   masked) or `--raw` (send it as is, logged) is given.
 - **`capture-pane`** without `-p` saves to disk like `Ctrl+Shift+S`; every answer is redacted.
+- **Paste buffers** never touch the disk (`save-buffer` and `load-buffer` are refused). `list-buffers`,
+  `show-buffer` and the page's list show masked text only. `paste-buffer` into a `[MAC]` pane refuses a
+  buffer `redact.js` would mask unless `--mask` or `--raw` (logged, without the text) is given.
+  `set-buffer` lines are never saved in the prompt's history (`localStorage`), however the command
+  word is quoted.
 - **The choose-tree preview** is built on the hub from the pane's screen rows only, masked
   (`redact.js` plus private keys, even one whose first line scrolled off), at most 8 kB, and at most one
   request per page every 150 ms. Unmasked text never reaches the page.
@@ -255,13 +303,15 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 | `src/bola.js` | BOLA runner: cyber-base's `bola_diff.auditEndpoint` with the target's A/B tokens, kept on the hub |
 | `src/commands.js` | tmux command engine shared by `Ctrl+B :`, the CLI and `qmux.conf`: tokenizer, getopt, commands, safe options, bindings |
 | `src/cli.js` | `qmux <command>`: sends the words to the running hub (`POST /api/cmd`) and prints the answer |
+| `src/buffers.js` | Paste buffers: the in-memory ring (20, 64 kB each), masked previews, the `[MAC]` paste rule |
 | `src/redact.js` | Masks secret headers, cookies, JWTs and key formats in text that leaves a pane |
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
 | `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`), workspaces (`general`, `bugbounty`, with `macCwd`), `cyberBaseDir`, `targetsDir`, `macTargetsDir`, `probes`, `burp`, `shortlist` |
 | `public/layout.js` | Window and split model shared by the hub and the browser |
-| `public/keys.js` | Prefix, default key commands, copy-mode and `Ctrl+Shift+S` keys |
+| `public/keys.js` | Prefix, default key commands, copy-mode, choose-buffer and `Ctrl+Shift+S` keys |
 | `public/ui.js`, `public/app.js` | Browser client: helpers and the page itself |
 | `public/tree.js` | Choose-tree model (`Ctrl+B s` / `w`, `choose-tree`): rows, moves, open / close, jump targets |
+| `public/copymode.js` | vi copy mode model: word / line / page motions, counts, `f`/`t`, smart-case search, `v` / `V` ranges |
 | `public/theme.css` | Look and feel |
 | `test/` | Node test runner suites |
 | `docs/` | Roadmap, protocol, design and Mac setup ([MAC.md](docs/MAC.md)) |

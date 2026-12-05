@@ -2,10 +2,11 @@
 // The hub owns every pane and the shared window layout; this page renders them, sends keystrokes,
 // asks for sizes and proposes layout changes. Authentication rides on the HttpOnly cookie set by the hub.
 import * as L from './layout.js';
-import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_HELP, TREE_HELP, copyModeKey, treeKey, isCaptureKey } from './keys.js';
+import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_KEY_HELP, COPY_HELP, TREE_HELP, BUFFER_HELP, copyModeKey, treeKey, bufferKey, isCaptureKey } from './keys.js';
 import * as T from './tree.js';
+import * as CM from './copymode.js';
 import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState, showTargetBar,
-  sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS } from './ui.js';
+  sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -39,6 +40,7 @@ const state = {
   sizeReq: new Map(),          // pane id -> size asked for and not yet confirmed
   prefix: new PrefixHandler('C-b'),
   copy: null,                  // pane id in copy mode
+  cm: null,                    // its vi copy-mode model (copymode.js), see enterCopy
   searching: null,             // pane id whose search bar is open
   ask: null,                   // { text, yes } waiting for y / n
   drag: null,                  // gutter drag in progress
@@ -68,12 +70,14 @@ const state = {
   previewView: null,      // its DOM, kept so the iframe does not reload on every render
   diff: { workspace: null, status: null, sel: null, text: null }, // Git Diff tab (stage 9)
   sendLast: null,         // last send-to-pane target
-  sendPending: null,      // { pane, text, execute } until the hub answers (a [MAC] secret asks first)
+  sendPending: null,      // the send-to-pane / buffer-paste message until the hub answers (a [MAC] secret asks first)
   options: { 'base-index': 0, mouse: 'on', 'history-limit': 5000 }, // set-option values from the hub (stage 10)
   commands: [],           // command names for Tab completion in the Ctrl+B : prompt
   cmdReq: new Map(),      // req -> the command line, until its cmd-result
   promptOpen: false,
   tree: null,             // choose-tree overlay (stage 11), see openTree
+  buffers: [],            // paste buffers on the hub (stage 11): [{ name, size, lines, preview }], masked, newest first
+  chooser: null,          // choose-buffer sheet (Ctrl+B #), see openBuffers
 };
 
 const TREE_POLL_MS = 800;     // preview refresh while the selection stays
@@ -185,13 +189,21 @@ function ensurePane(info) {
   term.open(termHost);
   term.onData((data) => { if (state.copy !== id) send({ t: 'input', pane: id, data }); });
 
-  // Clicking a pane makes it the active one; a mouse selection is copied as soon as it ends.
+  // Clicking a pane makes it the active one; a mouse selection is copied as soon as it ends
+  // (in copy mode it also becomes a paste buffer, like tmux).
   card.addEventListener('pointerdown', () => {
     if (state.options.mouse === 'off') return; // set mouse off: clicks never change the active pane
     if (!currentWin() || currentWin().active !== id) selectPane(id);
   }, true);
   body.addEventListener('mouseup', () => setTimeout(() => {
-    if (term.hasSelection()) copyText(term.getSelection());
+    if (!term.hasSelection()) return;
+    const text = term.getSelection();
+    copyText(text);
+    if (state.copy === id) {
+      if (state.cm) state.cm = { ...state.cm, mode: null, anchor: null, ownSel: false }; // the mouse took over the selection
+      storeBuffer(text);
+      renderStatus();
+    }
   }, 0));
 
   pane = { id, info, term, fit, search, slot, card, head: { host, dot, title, size }, body, bar: null, exitNote: null };
@@ -222,7 +234,7 @@ function updateHead(pane) {
 function dropPane(id) {
   const pane = state.panes.get(id);
   if (!pane) return;
-  if (state.copy === id) state.copy = null;
+  if (state.copy === id) { state.copy = null; state.cm = null; }
   if (state.searching === id) state.searching = null;
   pane.term.dispose();
   pane.slot.remove();
@@ -495,7 +507,11 @@ function renderStatus() {
   $('chip-search').hidden = state.searching === null;
   const msg = $('msg');
   if (state.ask) { msg.textContent = state.ask.text; msg.className = 'seg msg ask'; }
-  else if (state.copy !== null && !state.msgTimer) { msg.textContent = COPY_HELP; msg.className = 'seg msg'; }
+  else if (state.copy !== null && !state.msgTimer) {
+    const p = state.panes.get(state.copy);
+    msg.textContent = state.cm && p ? `${CM.copyStatus(state.cm, p.term.buffer.active.length)}  ${COPY_HELP}` : COPY_HELP;
+    msg.className = 'seg msg';
+  }
   else if (!state.msgTimer) { msg.textContent = ''; msg.className = 'seg msg'; }
 }
 
@@ -956,24 +972,80 @@ function closeSearch() {
   if (pane) { state.focused = pane.id; pane.term.focus(); }
 }
 
+// vi copy mode (stage 11). The model (cursor, selection, counts, search) lives in state.cm and
+// moves by copymode.js; here it is drawn: the viewport follows the cursor, the cursor is a
+// one-cell decoration, v / V are an xterm.js selection. Lines are read from the buffer lazily.
+function copySource(term) {
+  const buf = term.buffer.active;
+  return { count: buf.length, line: (i) => { const l = buf.getLine(i); return l ? l.translateToString(true) : ''; } };
+}
+
 function enterCopy(id) {
   const pane = state.panes.get(id);
   if (!pane) return;
   if (state.copy !== null) leaveCopy();
   state.copy = id;
+  const buf = pane.term.buffer.active;
+  // At the bottom the copy cursor starts on the terminal cursor; scrolled up, on the last visible row.
+  const atBottom = buf.viewportY >= buf.baseY;
+  state.cm = {
+    ...CM.initCopy({ row: atBottom ? buf.baseY + buf.cursorY : buf.viewportY + pane.term.rows - 1, col: atBottom ? buf.cursorX : 0, top: buf.viewportY }, copySource(pane.term)),
+    ownSel: false,
+  };
   pane.card.classList.add('copy');
+  drawCopy(pane);
   renderStatus();
 }
 
 function leaveCopy() {
   const pane = state.panes.get(state.copy);
   state.copy = null;
+  state.cm = null;
   if (pane) {
+    clearCopyCursor(pane);
     pane.card.classList.remove('copy');
     pane.term.clearSelection();
     pane.term.scrollToBottom();
   }
   renderStatus();
+}
+
+function clearCopyCursor(pane) {
+  if (pane.cmCursor) { try { pane.cmCursor.dispose(); } catch { /* already gone */ } }
+  pane.cmCursor = null;
+}
+
+function drawCopy(pane) {
+  const m = state.cm;
+  if (!m) return;
+  const { term } = pane;
+  const buf = term.buffer.active;
+  if (buf.viewportY !== m.top) term.scrollToLine(m.top);
+  const sel = CM.selectionRange(m);
+  if (sel) {
+    if (sel.mode === 'line') term.selectLines(sel.start.row, sel.end.row);
+    else term.select(Math.min(sel.start.col, term.cols - 1), sel.start.row, CM.cellLength(sel, term.cols));
+    state.cm.ownSel = true;
+  } else if (m.ownSel) {
+    term.clearSelection(); // only our own v / V selection; a mouse selection stays for y
+    state.cm.ownSel = false;
+  }
+  // The copy cursor: a one-cell decoration on its buffer row (a marker counts from the terminal cursor).
+  clearCopyCursor(pane);
+  try {
+    const marker = term.registerMarker(m.row - (buf.baseY + buf.cursorY));
+    if (marker) {
+      const deco = term.registerDecoration({ marker, x: Math.min(m.col, term.cols - 1), width: 1, backgroundColor: '#f2a65a', foregroundColor: '#15110e', layer: 'top' });
+      pane.cmCursor = { dispose: () => { if (deco) deco.dispose(); marker.dispose(); } };
+    }
+  } catch { /* no decoration support: the status line still shows the position */ }
+}
+
+// Copies to the clipboard and keeps the text as a paste buffer on the hub (memory only).
+function storeBuffer(text) {
+  if (!text) return;
+  if (new TextEncoder().encode(text).length > 64 * 1024) { flash('copied; too big for a paste buffer (64 kB at most)'); return; }
+  send({ t: 'buffer-set', text, req: ++state.req });
 }
 
 function visibleText(term) {
@@ -989,18 +1061,37 @@ function visibleText(term) {
 
 function copyModeAction(act) {
   const pane = state.panes.get(state.copy);
-  if (!pane) { state.copy = null; renderStatus(); return; }
+  if (!pane || !state.cm) { state.copy = null; state.cm = null; renderStatus(); return; }
   const { term } = pane;
-  switch (act.action) {
-    case 'scroll': term.scrollLines(act.n); break;
-    case 'page': term.scrollPages(act.n); break;
-    case 'top': term.scrollToTop(); break;
-    case 'bottom': term.scrollToBottom(); break;
-    case 'copy': copyText(term.hasSelection() ? term.getSelection() : visibleText(term)); leaveCopy(); break;
-    case 'exit': leaveCopy(); break;
-    case 'search': openSearch(pane.id); break;
-    default: break;
+  const lines = copySource(term);
+  const r = CM.copyStep(state.cm, act, { lines, rows: term.rows, top: term.buffer.active.viewportY });
+  state.cm = r.m;
+  if (r.effect === 'copy') {
+    // v / V: the selection; otherwise a mouse selection, else the visible screen (as before).
+    const sel = CM.selectionRange(r.m);
+    let text;
+    if (sel) { drawCopy(pane); text = term.getSelection() || CM.selectedText(lines, sel); }
+    else text = term.hasSelection() ? term.getSelection() : visibleText(term);
+    copyText(text);
+    storeBuffer(text);
+    leaveCopy();
+    return;
   }
+  if (r.effect === 'exit') { leaveCopy(); return; }
+  drawCopy(pane);
+  if (r.effect === 'prompt') { openSearchPrompt(r.dir); return; }
+  if (r.m.note) flash(r.m.note);
+  renderStatus();
+}
+
+// / and ? in copy mode: the pattern is typed in the prompt line; Enter searches (smart case, wraps).
+function openSearchPrompt(dir) {
+  const last = state.cm && state.cm.search ? state.cm.search.pattern : '';
+  openLine({
+    lead: dir > 0 ? '/' : '?',
+    hint: `search ${dir > 0 ? 'down' : 'up'} (a capital letter makes it case-sensitive) - Enter finds${last ? ` (empty: ${last.slice(0, 40)})` : ''} - Esc cancels`,
+    onEnter: (pattern) => { if (state.copy !== null) copyModeAction({ action: 'search', pattern, dir }); },
+  });
 }
 
 function copyText(text) {
@@ -1031,6 +1122,7 @@ function pasteClipboard() {
 
 function showSheet(nodes, cls = '') {
   if (state.tree && cls !== 'tree') stopTree(); // another sheet replaces the tree
+  if (cls !== 'buffers') state.chooser = null; // or the buffer list
   $('sheet').className = cls ? `sheet ${cls}` : 'sheet';
   $('sheet').replaceChildren(...nodes);
   $('overlay').hidden = false;
@@ -1038,8 +1130,72 @@ function showSheet(nodes, cls = '') {
 
 function hideSheet() {
   if (state.tree) stopTree();
+  state.chooser = null;
   $('overlay').hidden = true;
   focusActive(true);
+}
+
+// ---------------------------------------------------------------- paste buffers (stage 11)
+// The hub keeps them (memory only); this page knows names, sizes and a masked first line.
+
+// Ctrl+B ] (newest) or choose-buffer's Enter (by name). The hub writes the text; a [MAC] pane
+// with a secret in the buffer answers warn: 'secret' and confirmSecretSend asks first.
+function pasteBuffer(paneId, name) {
+  if (paneId === null || paneId === undefined || !state.panes.get(paneId)) { flash('no pane to paste into'); return; }
+  if (!state.buffers.length) { flash('no paste buffers (copy something in copy mode first: prefix [, v, y)'); return; }
+  if (state.copy === paneId) leaveCopy();
+  state.sendPending = { t: 'buffer-paste', pane: paneId, ...(name ? { name } : {}), req: ++state.req };
+  send(state.sendPending);
+}
+
+function openBuffers() {
+  const pane = activePane();
+  const list = el('div', 'buf-list');
+  list.setAttribute('role', 'listbox');
+  const foot = el('div', 'tree-foot', BUFFER_HELP);
+  const note = el('p', '', pane ? `Enter pastes into pane ${pane.id} [${hostTag(pane.info.host)}] ${pane.info.title} (no Enter is pressed). Previews are masked.` : 'No pane open to paste into.');
+  showSheet([el('h2', '', 'choose-buffer'), note, list, foot], 'buffers');
+  const first = state.buffers[0];
+  state.chooser = { target: pane ? pane.id : null, sel: first ? first.name : null, index: 0, view: { list, foot } };
+  drawBuffers();
+}
+
+function drawBuffers() {
+  const c = state.chooser;
+  if (!c) return;
+  ({ name: c.sel, index: c.index } = keepBufferSel(state.buffers, c.sel, c.index));
+  c.view.list.replaceChildren(...state.buffers.map((b) => {
+    const row = el('button', `buf-row${b.name === c.sel ? ' sel' : ''}`);
+    row.type = 'button';
+    row.append(el('span', 'bname', b.name), el('span', 'bmeta', `${b.size} B, ${b.lines} line${b.lines === 1 ? '' : 's'}`), el('span', 'bprev', b.preview || '(blank)'));
+    row.addEventListener('click', () => { c.sel = b.name; drawBuffers(); });
+    row.addEventListener('dblclick', () => { c.sel = b.name; bufferAction({ action: 'paste' }); });
+    return row;
+  }));
+  if (!state.buffers.length) c.view.list.append(el('p', 'muted', 'no paste buffers yet: copy something in copy mode (prefix [, v, y)'));
+  const on = c.view.list.querySelector('.sel');
+  if (on) on.scrollIntoView({ block: 'nearest' });
+}
+
+function bufferAction(act) {
+  const c = state.chooser;
+  if (!c) return;
+  const n = state.buffers.length;
+  switch (act.action) {
+    case 'move': if (n) { c.index = Math.max(0, Math.min(n - 1, c.index + act.n)); c.sel = state.buffers[c.index].name; } break;
+    case 'edge': if (n) { c.index = act.n === 1 ? n - 1 : 0; c.sel = state.buffers[c.index].name; } break;
+    case 'paste': {
+      if (!c.sel) return;
+      const { target, sel } = c;
+      hideSheet();
+      pasteBuffer(target, sel);
+      return;
+    }
+    case 'delete': if (c.sel) send({ t: 'cmd', argv: ['delete-buffer', '-b', c.sel], req: ++state.req }); return;
+    case 'exit': hideSheet(); return;
+    default: return;
+  }
+  drawBuffers();
 }
 
 // ---------------------------------------------------------------- choose-tree (stage 11)
@@ -1220,11 +1376,17 @@ function showHelp() {
     tr.append(el('td', '', k), el('td', '', what));
     direct.append(tr);
   }
+  const copy = el('table');
+  for (const [k, what] of COPY_KEY_HELP) {
+    const tr = el('tr');
+    tr.append(el('td', '', k), el('td', '', what));
+    copy.append(tr);
+  }
   const close = el('button', 'primary', 'Close');
   close.addEventListener('click', hideSheet);
   const actions = el('div', 'actions');
   actions.append(close);
-  showSheet([el('h2', '', 'keys'), p, table, el('p', '', 'Without the prefix:'), direct, actions]);
+  showSheet([el('h2', '', 'keys'), p, table, el('p', '', 'Without the prefix:'), direct, el('p', '', 'In copy mode (prefix [):'), copy, actions], 'help');
 }
 
 // Send-to-pane sheet (stage 9): the source pane's selection (or typed text) to another open pane.
@@ -1261,8 +1423,8 @@ function openSendSheet(fromId) {
     if (!text.value) { flash('nothing to send'); return; }
     const pane = Number(sel.value);
     state.sendLast = pane;
-    state.sendPending = { pane, text: text.value, execute: exec.checked };
-    send({ t: 'send-to-pane', ...state.sendPending });
+    state.sendPending = { t: 'send-to-pane', pane, text: text.value, execute: exec.checked };
+    send(state.sendPending);
     hideSheet();
   });
   const cancel = el('button', '', 'Cancel');
@@ -1276,11 +1438,13 @@ function openSendSheet(fromId) {
   (text.value ? sel : text).focus();
 }
 
-// The hub found a secret in text bound for a [MAC] pane: ask before anything leaves the PC.
+// The hub found a secret in text bound for a [MAC] pane (send-to-pane, or a paste buffer): ask
+// before anything leaves the PC, then send the same message again with the chosen mode.
 function confirmSecretSend(msg) {
   const p = state.sendPending;
   if (!p || p.pane !== msg.pane) return;
-  const again = (mode) => { send({ t: 'send-to-pane', ...p, mode }); hideSheet(); };
+  // A buffer paste is pinned to the buffer the hub checked, even if a newer one arrives meanwhile.
+  const again = (mode) => { send({ ...p, ...(p.t === 'buffer-paste' && msg.buffer ? { name: msg.buffer } : {}), mode }); hideSheet(); };
   const masked = el('button', 'primary', 'Send masked');
   masked.type = 'button';
   masked.addEventListener('click', () => again('masked'));
@@ -1293,7 +1457,7 @@ function confirmSecretSend(msg) {
   const actions = el('div', 'actions');
   actions.append(masked, raw, cancel);
   showSheet([el('h2', '', 'secret in the text'),
-    el('p', 'warn', `The text for pane ${msg.pane} [MAC] holds something redact.js masks (a token, key or secret header).`),
+    el('p', 'warn', `${p.t === 'buffer-paste' ? `Paste buffer ${msg.buffer || ''}` : 'The text'} for pane ${msg.pane} [MAC] holds something redact.js masks (a token, key or secret header).`),
     el('p', '', 'Secrets stay on the PC by default. "Send masked" replaces them with ****.'), actions]);
   masked.focus();
 }
@@ -1367,6 +1531,8 @@ function command(r) {
     case 'detach': detach(); break;
     case 'search': if (active !== null) openSearch(active); break;
     case 'copy-mode': if (active !== null) enterCopy(active); break;
+    case 'paste-buffer': pasteBuffer(active); break;
+    case 'choose-buffer': openBuffers(); break;
     case 'help': showHelp(); break;
     default: break; // cancel
   }
@@ -1382,7 +1548,7 @@ function runCommand(line) {
 }
 
 function loadHistory() {
-  try { const h = JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); return Array.isArray(h) ? h.filter((x) => typeof x === 'string').slice(-HIST_MAX) : []; } catch { return []; }
+  try { const h = JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); return Array.isArray(h) ? h.filter((x) => typeof x === 'string' && keepInHistory(x)).slice(-HIST_MAX) : []; } catch { return []; }
 }
 
 function saveHistory(line) {
@@ -1406,16 +1572,28 @@ function completeWord(value) {
 }
 
 function openPrompt() {
+  openLine({
+    lead: ':', history: true, complete: true,
+    hint: 'Tab completes - Up/Down history - Enter runs - Esc cancels',
+    // set-buffer lines carry buffer data: they run, but never land in localStorage.
+    onEnter: (line) => { if (!line) return; if (keepInHistory(line)) saveHistory(line); runCommand(line); },
+  });
+}
+
+// The prompt line above the status bar: Ctrl+B : (lead ':') and copy mode's / and ? searches.
+function openLine({ lead, hint: hintText, history = false, complete = false, onEnter }) {
   if (state.promptOpen) return;
   state.promptOpen = true;
   const box = $('prompt');
   const input = $('prompt-input');
   const hint = $('prompt-hint');
-  const hist = loadHistory();
+  box.querySelector('.prompt-colon').textContent = lead;
+  input.setAttribute('aria-label', lead === ':' ? 'qmux command' : 'search');
+  const hist = history ? loadHistory() : [];
   let pos = hist.length;
   let draft = '';
   input.value = '';
-  hint.textContent = 'Tab completes - Up/Down history - Enter runs - Esc cancels';
+  hint.textContent = hintText;
   box.hidden = false;
   input.focus();
   const close = () => {
@@ -1426,16 +1604,17 @@ function openPrompt() {
   };
   input.onkeydown = (ev) => {
     if (ev.isComposing) return;
-    if (ev.key === 'Escape') { ev.preventDefault(); close(); return; }
+    if (ev.key === 'Escape') { ev.preventDefault(); close(); renderStatus(); return; }
     if (ev.key === 'Enter') {
       ev.preventDefault();
-      const line = input.value.trim();
+      const line = lead === ':' ? input.value.trim() : input.value; // a search may start with a blank
       close();
-      if (line) { saveHistory(line); runCommand(line); }
+      onEnter(line);
       return;
     }
     if (ev.key === 'Tab') {
       ev.preventDefault();
+      if (!complete) return;
       const r = completeWord(input.value);
       input.value = r.value;
       hint.textContent = r.hint;
@@ -1443,6 +1622,7 @@ function openPrompt() {
     }
     if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
       ev.preventDefault();
+      if (!history) return;
       if (pos === hist.length) draft = input.value;
       pos = Math.min(Math.max(pos + (ev.key === 'ArrowUp' ? -1 : 1), 0), hist.length);
       input.value = pos === hist.length ? draft : hist[pos];
@@ -1458,6 +1638,7 @@ function showCommandResult(msg) {
   state.cmdReq.delete(msg.req);
   // choose-tree from the prompt or a bound key: open the overlay instead of printing the tree.
   if (msg.ok && msg.action === 'choose-tree') { openTree(msg.mode === 'w' ? 'w' : 's'); return; }
+  if (msg.ok && msg.action === 'choose-buffer') { openBuffers(); return; }
   const text = msg.ok ? msg.output : msg.error;
   if (!text) { if (!msg.ok) flash('command failed'); return; }
   if (!text.includes('\n') && text.length <= 160) { flash(msg.ok ? text : `error: ${text}`); return; }
@@ -1520,6 +1701,13 @@ function onKeyDown(ev) {
     if (act.action !== 'ignore') treeAction(act);
     return;
   }
+  if (state.chooser && !$('overlay').hidden) {
+    // choose-buffer takes every key.
+    const act = bufferKey(ev);
+    if (act.action !== 'ignore' || !['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) consume(ev);
+    if (act.action !== 'ignore') bufferAction(act);
+    return;
+  }
   if (!$('overlay').hidden) {
     // In a sheet with fields (send-to-pane) only Escape closes it; keys go to the fields.
     const inSheet = ev.target instanceof Element && ev.target.closest('#sheet') && ev.target.matches('input, textarea, select, button');
@@ -1532,21 +1720,26 @@ function onKeyDown(ev) {
   const inField = ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement;
   // Ctrl+Shift+S before copy mode: the browser's "save page" never runs, in any mode.
   if (isCaptureKey(ev)) { consume(ev); capturePane(); return; }
-  if (state.copy !== null && !inField) {
-    const act = copyModeKey(ev);
-    if (act.action !== 'ignore' || !['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) consume(ev);
-    if (act.action !== 'ignore') copyModeAction(act);
-    return;
-  }
+  // Ctrl+Shift+C / V before copy mode, so they work there too. An explicit copy also becomes a
+  // paste buffer; a paste leaves copy mode first (a pane in copy mode takes no input).
   if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey && !inField) {
     if (ev.key === 'C' || ev.key === 'c') {
       consume(ev);
-      const pane = activePane();
-      if (pane && pane.term.hasSelection()) copyText(pane.term.getSelection());
-    } else if (ev.key === 'V' || ev.key === 'v') {
-      consume(ev);
-      pasteClipboard();
+      const pane = state.copy !== null ? state.panes.get(state.copy) : activePane();
+      if (pane && pane.term.hasSelection()) { const text = pane.term.getSelection(); copyText(text); storeBuffer(text); }
+      return;
     }
+    if (ev.key === 'V' || ev.key === 'v') {
+      consume(ev);
+      if (state.copy !== null) leaveCopy();
+      pasteClipboard();
+      return;
+    }
+  }
+  if (state.copy !== null && !inField) {
+    const act = copyModeKey(ev, { pending: state.cm && state.cm.pending, count: state.cm ? state.cm.count : 0 });
+    if (act.action !== 'ignore' || !['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) consume(ev);
+    if (act.action !== 'ignore') copyModeAction(act);
   }
 }
 
@@ -1600,6 +1793,8 @@ function onMessage(msg) {
       state.burpWatching = false; state.burp = []; state.burpDropped = null; state.burpSel = null; state.bola = null;
       state.signals = sortSignals(msg.signals || []).slice(0, SIGNALS_MAX);
       state.signalLib = msg.signalLib || null;
+      state.buffers = Array.isArray(msg.buffers) ? msg.buffers : [];
+      drawBuffers();
       // A restarted hub numbers its entries from 1 again: the old read mark would hide them.
       if (maxSignal(state.signals) < state.signalsRead) state.signalsRead = 0;
       fillTargets();
@@ -1698,7 +1893,17 @@ function onMessage(msg) {
     case 'sent':
       if (msg.warn === 'secret') { confirmSecretSend(msg); break; }
       if (msg.ok) state.sendPending = null;
-      flash(msg.ok ? `sent ${msg.chars} char${msg.chars === 1 ? '' : 's'} to pane ${msg.pane}${msg.execute ? ' and pressed Enter' : ' (no Enter)'}` : `send failed: ${msg.error}`);
+      if (msg.buffer) flash(`pasted ${msg.buffer} (${msg.chars} char${msg.chars === 1 ? '' : 's'}) into pane ${msg.pane} (no Enter)`);
+      else if (!msg.ok && state.sendPending && state.sendPending.t === 'buffer-paste') { state.sendPending = null; flash(`paste failed: ${msg.error}`); }
+      else flash(msg.ok ? `sent ${msg.chars} char${msg.chars === 1 ? '' : 's'} to pane ${msg.pane}${msg.execute ? ' and pressed Enter' : ' (no Enter)'}` : `send failed: ${msg.error}`);
+      break;
+    case 'buffers':
+      state.buffers = Array.isArray(msg.buffers) ? msg.buffers : [];
+      drawBuffers();
+      break;
+    case 'buffer-saved':
+      // After a copy: the clipboard note first, then the buffer name.
+      flash(msg.ok ? `copied - paste buffer ${msg.name} (${msg.size} B; prefix ] pastes)` : `copied; not kept as a paste buffer: ${msg.error}`);
       break;
     case 'workspaces':
       state.catalog.workspaces = msg.workspaces || [];

@@ -19,6 +19,8 @@ const COMMANDS = {
   d: 'detach',
   '/': 'search',
   '[': 'copy-mode',
+  ']': 'paste-buffer',
+  '#': 'choose-buffer',
   '?': 'help',
   ':': 'command-prompt',
   s: 'choose-tree-s',
@@ -45,7 +47,9 @@ export const KEY_HELP = [
   ['{ / }', 'swap the pane with the previous / next one'],
   [':', 'command prompt (tmux commands; list-commands shows them)'],
   ['/', 'search in the pane'],
-  ['[', 'copy mode (arrows, PgUp/PgDn, y copies, q leaves)'],
+  ['[', 'copy mode (vi keys: h j k l w b e 0 $ g G / ? n N v V, y copies, q leaves)'],
+  [']', 'paste the newest paste buffer into the pane'],
+  ['#', 'choose a paste buffer (masked previews; Enter pastes, d deletes)'],
   ['d', 'detach'],
   ['prefix twice', 'send the prefix key to the program'],
   ['?', 'this help'],
@@ -53,9 +57,23 @@ export const KEY_HELP = [
 
 // Keys that work without the prefix, for the help sheet.
 export const DIRECT_HELP = [
-  ['Ctrl+Shift+C', 'copy the selection'],
-  ['Ctrl+Shift+V', 'paste'],
+  ['Ctrl+Shift+C', 'copy the selection (also kept as a paste buffer)'],
+  ['Ctrl+Shift+V', 'paste the clipboard (leaves copy mode first)'],
   ['Ctrl+Shift+S', 'save the active pane as plain text (evidence in a bugbounty target)'],
+];
+
+// Copy mode (prefix [), for the help sheet.
+export const COPY_KEY_HELP = [
+  ['h j k l, arrows', 'move the copy cursor (a count first repeats: 5j)'],
+  ['w b e / W B E', 'next word, word start, word end (W B E: blank-separated)'],
+  ['0 ^ $', 'line start, first non-blank, line end'],
+  ['f F t T ; ,', 'to a character on the line, repeat, repeat back'],
+  ['g G / H M L', 'top, bottom of the history / top, middle, bottom of the screen'],
+  ['Ctrl+u Ctrl+d', 'half a page up / down (Ctrl+f / Ctrl+b, PgUp / PgDn: a page)'],
+  ['/ ? n N', 'search down / up (a capital letter makes it case-sensitive), next, previous'],
+  ['v Space / V / o', 'select characters / lines, jump to the other end'],
+  ['y Enter', 'copy (clipboard and a paste buffer) and leave'],
+  ['q Esc Ctrl+c', 'leave'],
 ];
 
 // Ctrl+Shift+S: capture the active pane. The browser's own "save page" must not run, so the
@@ -65,18 +83,25 @@ export function isCaptureKey(ev) {
   return ev.key === 'S' || ev.key === 's' || ev.code === 'KeyS';
 }
 
-// Copy mode: the pane stops taking keystrokes and the keys below move through the scrollback.
+// Copy mode (vi keys, stage 11): the pane stops taking keystrokes; these move a copy cursor through
+// the scrollback (public/copymode.js does the motions).
 const COPY_KEYS = {
-  ArrowUp: ['scroll', -1], k: ['scroll', -1],
-  ArrowDown: ['scroll', 1], j: ['scroll', 1],
-  PageUp: ['page', -1], b: ['page', -1],
-  PageDown: ['page', 1], f: ['page', 1], ' ': ['page', 1],
-  g: ['top'], Home: ['top'],
-  G: ['bottom'], End: ['bottom'],
-  y: ['copy'], Enter: ['copy'],
-  q: ['exit'], Escape: ['exit'],
-  '/': ['search'],
+  h: 'left', ArrowLeft: 'left', l: 'right', ArrowRight: 'right',
+  k: 'up', ArrowUp: 'up', j: 'down', ArrowDown: 'down',
+  w: 'word-next', b: 'word-prev', e: 'word-end', W: 'bigword-next', B: 'bigword-prev', E: 'bigword-end',
+  0: 'line-start', '^': 'line-first', $: 'line-end',
+  g: 'top', Home: 'top', G: 'bottom', End: 'bottom',
+  H: 'screen-top', M: 'screen-middle', L: 'screen-bottom',
+  PageUp: 'page-up', PageDown: 'page-down',
+  f: ['find', 'f'], F: ['find', 'F'], t: ['find', 't'], T: ['find', 'T'], ';': 'find-again', ',': 'find-back',
+  '/': 'search-forward', '?': 'search-back', n: 'search-next', N: 'search-prev',
+  v: 'select-char', ' ': 'select-char', V: 'select-line', o: 'swap-ends',
+  y: 'copy', Enter: 'copy',
+  q: 'exit', Escape: 'exit',
 };
+
+// Ctrl + key in copy mode. Ctrl+b reaches copy mode only when the prefix is not C-b.
+const COPY_CTRL = { u: 'half-up', d: 'half-down', b: 'page-up', f: 'page-down', y: 'scroll-up', e: 'scroll-down', c: 'exit' };
 
 // choose-tree (Ctrl+B s / w): keys inside the tree overlay.
 const TREE_KEYS = {
@@ -101,12 +126,45 @@ export function treeKey(ev) {
   return hit.length > 1 ? { action: hit[0], n: hit[1] } : { action: hit[0] };
 }
 
-export const COPY_HELP ='arrows j k line | PgUp PgDn page | g G top bottom | drag to select | y copy | q quit';
+export const COPY_HELP = 'hjkl wbe 0$ gG ^u^d move | / ? n N search | v V select | y copy | q quit';
 
-// Returns { action, n? } for a key pressed in copy mode, or { action: 'ignore' }.
-export function copyModeKey(ev) {
-  if (ev.ctrlKey || ev.altKey || ev.metaKey) return { action: 'ignore' };
+// Returns { action, ... } for a key pressed in copy mode, or { action: 'ignore' }.
+// pending: an f F t T waiting for its character (the next printable key is that character).
+// count: digits typed so far (then 0 is a digit, not "line start").
+export function copyModeKey(ev, { pending = null, count = 0 } = {}) {
+  if (ev.altKey || ev.metaKey) return { action: 'ignore' };
+  if (pending) {
+    if (ev.key === 'Escape') return { action: 'cancel' };
+    if (!ev.ctrlKey && typeof ev.key === 'string' && ev.key.length === 1) return { action: 'char', ch: ev.key };
+    return { action: 'ignore' };
+  }
+  if (ev.ctrlKey) {
+    if (ev.shiftKey) return { action: 'ignore' };
+    const a = typeof ev.key === 'string' ? COPY_CTRL[ev.key.toLowerCase()] : undefined;
+    return a ? { action: a } : { action: 'ignore' };
+  }
+  if (/^[1-9]$/.test(ev.key) || (ev.key === '0' && count > 0)) return { action: 'count', n: Number(ev.key) };
+  if (!Object.hasOwn(COPY_KEYS, ev.key)) return { action: 'ignore' };
   const hit = COPY_KEYS[ev.key];
+  return Array.isArray(hit) ? { action: hit[0], kind: hit[1] } : { action: hit };
+}
+
+// choose-buffer (Ctrl+B #): keys inside the buffer list.
+const BUFFER_KEYS = {
+  ArrowUp: ['move', -1], k: ['move', -1],
+  ArrowDown: ['move', 1], j: ['move', 1],
+  Home: ['edge', 0], g: ['edge', 0],
+  End: ['edge', 1], G: ['edge', 1],
+  Enter: ['paste'],
+  d: ['delete'], Delete: ['delete'],
+  q: ['exit'], Escape: ['exit'],
+};
+
+export const BUFFER_HELP = 'j k arrows move | Enter paste | d delete | q quit';
+
+export function bufferKey(ev) {
+  if (ev.ctrlKey || ev.altKey || ev.metaKey) return { action: 'ignore' };
+  const hit = BUFFER_KEYS[ev.key];
   if (!hit) return { action: 'ignore' };
   return hit.length > 1 ? { action: hit[0], n: hit[1] } : { action: hit[0] };
 }

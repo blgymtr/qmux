@@ -320,3 +320,15 @@ kbd { font: 11px var(--mono); padding: 1px 5px; border: 1px solid var(--line-2);
 .tree-pre.bad { color: var(--bad); }
 .tree-foot { margin-top: 8px; color: var(--dim); font: 11px var(--mono); }
 .tree-foot.ask { color: var(--warn); font-weight: bold; }
+
+.sheet.help { max-height: 88vh; overflow-y: auto; box-sizing: border-box; }
+
+/* choose-buffer (stage 11, Ctrl+B #): paste buffers, newest first, masked first lines. */
+.sheet.buffers { width: min(820px, 92vw); max-width: 92vw; box-sizing: border-box; }
+.buf-list { max-height: 50vh; overflow-y: auto; margin-top: 8px; padding: 4px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; }
+.buf-row { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 3px 8px; background: transparent; border: 1px solid transparent; border-radius: 6px; color: var(--fg); font: 12px var(--mono); cursor: pointer; }
+.buf-row:hover { border-color: var(--line-2); }
+.buf-row.sel { background: var(--accent-soft); border-color: var(--accent); }
+.buf-row .bname { flex: none; color: var(--accent); min-width: 72px; }
+.buf-row .bmeta { flex: none; color: var(--faint); font-size: 11px; min-width: 110px; }
+.buf-row .bprev { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; color: var(--dim); }

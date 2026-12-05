@@ -210,3 +210,20 @@ export function barSegments({ target, status, mac }) {
   }
   return out;
 }
+
+// Ctrl+B : history (stage 11): set-buffer / setb lines carry buffer data, so they are never kept
+// in the browser's localStorage. Quotes and backslashes in the command word do not hide it.
+const NO_HISTORY = new Set(['set-buffer', 'setb']);
+export function keepInHistory(line) {
+  const first = String(line).trim().split(/\s+/)[0].replace(/["'\\]/g, '');
+  return Boolean(first) && !NO_HISTORY.has(first);
+}
+
+// choose-buffer (stage 11): the selection after the list changed, kept on the same name when it
+// is still there, else on the same place.
+export function keepBufferSel(list, name, index = 0) {
+  if (!list.length) return { name: null, index: 0 };
+  const i = list.findIndex((b) => b.name === name);
+  const at = i >= 0 ? i : Math.max(0, Math.min(index, list.length - 1));
+  return { name: list[at].name, index: at };
+}

@@ -27,6 +27,7 @@ import { checkNewWorkspace, loadRuntime, saveRuntime, WS_NAME } from './workspac
 import { SEND_MAX, needsWarning, maskForMac, sendBytes } from './sendpane.js';
 import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
 import { execute, runLine, sourceText, defaultOptions, commandNames } from './commands.js';
+import { BufferRing, BufferError, pastePlan } from './buffers.js';
 
 const MAX_LAYOUT_BYTES = 100_000;
 const MAX_CMD_BODY = 32 * 1024;
@@ -66,6 +67,7 @@ const STATIC = {
   '/keys.js': ['public/keys.js', JS],
   '/ui.js': ['public/ui.js', JS],
   '/tree.js': ['public/tree.js', JS],
+  '/copymode.js': ['public/copymode.js', JS],
   '/theme.css': ['public/theme.css', CSS],
   '/vendor/xterm.js': ['vendor/xterm/xterm/lib/xterm.js', JS],
   '/vendor/xterm.css': ['vendor/xterm/xterm/css/xterm.css', CSS],
@@ -366,6 +368,8 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   const bindings = {};
   const confFile = path.resolve(conf || env.QMUX_CONF || path.join(runDir, 'qmux.conf'));
   const optionState = () => ({ t: 'options', options: { ...options }, bindings: { ...bindings } });
+  // Paste buffers (stage 11): memory only, never on disk; every client gets the masked list.
+  const buffers = new BufferRing({ onChange: () => broadcast({ t: 'buffers', buffers: buffers.publicList() }) });
 
   // Only the startup conf, or a bare *.conf name in the run dir. A regular file (no link), 64 KB at most.
   function readConf(arg) {
@@ -403,6 +407,8 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     get workspaces() { return wsCatalog(); },
     defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
     readConf,
+    buffers,
+    bracketedPaste: (id) => panes.bracketedPaste(id),
     log,
   };
 
@@ -567,6 +573,38 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         sent(ok ? { ok: true, chars: text.length, execute, host: pane.info.host } : { ok: false, error: `pane ${id} does not take input` });
         return;
       }
+      case 'buffer-set': {
+        // Stage 11: a copy-mode copy (y / Enter, a mouse selection in copy mode, Ctrl+Shift+C)
+        // becomes a paste buffer. The reply names the buffer; it never echoes the text.
+        try {
+          const r = buffers.set(typeof msg.text === 'string' ? msg.text : '');
+          reply({ t: 'buffer-saved', ok: true, name: r.name, size: r.size });
+        } catch (err) {
+          if (!(err instanceof BufferError)) throw err;
+          reply({ t: 'buffer-saved', ok: false, error: err.message });
+        }
+        return;
+      }
+      case 'buffer-paste': {
+        // Stage 11: Ctrl+B ] (newest) and choose-buffer's Enter (by name). Written like send-to-pane
+        // (no Enter); a buffer with a secret for a [MAC] pane waits for mode 'masked' or 'raw'.
+        const id = Number(msg.pane);
+        const pane = panes.get(id);
+        const sent = (obj) => reply({ t: 'sent', pane: Number.isInteger(id) ? id : null, ...obj });
+        if (!pane) { sent({ ok: false, error: 'no such pane' }); return; }
+        const st = pane.info.state;
+        if (st === 'exited' || st === 'reconnecting') { sent({ ok: false, error: `pane ${id} is ${st}` }); return; }
+        const name = typeof msg.name === 'string' ? msg.name : undefined;
+        const mode = msg.mode === 'masked' || msg.mode === 'raw' ? msg.mode : undefined;
+        const plan = pastePlan(buffers, { name, host: pane.info.host, mode, bracketed: panes.bracketedPaste(id) });
+        if (plan.warn) { sent({ ok: false, warn: 'secret', host: pane.info.host, execute: false, buffer: plan.name }); return; }
+        if (!plan.ok) { sent({ ok: false, error: plan.error }); return; }
+        if (plan.raw) log(`paste-buffer: unmasked ${plan.name} pasted into [MAC] pane ${id} on request`);
+        const ok = panes.input(id, plan.bytes);
+        if (ok && msg.delete === true) buffers.delete(plan.name);
+        sent(ok ? { ok: true, chars: plan.chars, execute: false, host: pane.info.host, buffer: plan.name } : { ok: false, error: `pane ${id} does not take input` });
+        return;
+      }
       case 'workspace-add': {
         // + Workspace (stage 9): saved to run/workspaces.json, never config.json. Folders stay here.
         const r = checkNewWorkspace(msg, workspaces);
@@ -707,7 +745,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       windowsPty: windowsPtyInfo(), transport, tunnel: tunnel ? tunnel.status() : null,
       ...panes.catalog(), workspaces: wsCatalog(), panes: panes.list(), layout,
       ...targetState(), status: monitor ? monitor.status() : null, scopeLib: scope.source,
-      signals: signals.list(), signalLib: signalLib.source,
+      signals: signals.list(), signalLib: signalLib.source, buffers: buffers.publicList(),
     }));
     syncClient(ws);
     broadcastClients();

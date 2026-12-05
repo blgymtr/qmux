@@ -34,13 +34,15 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `send-to-pane` | `pane`, `text` (at most 16 kB), `execute?` (only `true` presses Enter), `mode?` (`masked` / `raw`), `req?` | Write the text to another pane. Control characters are dropped; without `execute` line breaks never run a line (bracketed paste when the program asked for it, else spaces). A `[MAC]` target whose text `redact.js` would mask gets nothing until `mode` is given. Reply `sent` |
 | `cmd` | `line` (one command line, at most 4,096 characters) or `argv [string]`, `req?` | Stage 10: run a tmux-style command with the shared engine (`src/commands.js`), as `Ctrl+B :` does. Reply `cmd-result`; changes it makes go out as the usual broadcasts (`layout`, `options`, `pane`, ...) |
 | `preview` | `pane` (an integer pane id), `req?` | Stage 11, choose-tree: the pane's current screen as masked plain text. Reply `preview`. Unknown panes are refused; one request per client every 150 ms at most (a faster one gets `limited: true`) |
+| `buffer-set` | `text` (a string, at most 64 kB of UTF-8 after cleaning), `req?` | Stage 11: keep the text as a new paste buffer (copy mode's `y` / `Enter`, a mouse selection in copy mode, `Ctrl+Shift+C`). Control characters other than tab and line breaks are dropped. Reply `buffer-saved`; broadcast `buffers` |
+| `buffer-paste` | `pane`, `name?` (default: the newest buffer), `mode?` (`masked` / `raw`), `delete?` (only `true` deletes the buffer after the paste), `req?` | Stage 11: write a paste buffer into the pane like `send-to-pane` without `execute` (no Enter; bracketed paste when the program asked for it, else line breaks become spaces). A `[MAC]` pane and a buffer `redact.js` would mask: nothing is written until `mode` is given. Reply `sent` |
 | `ping` | `id` | Reply `pong` |
 
 ## Hub -> client
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`), `signals [SignalEntry]` (most severe first), `signalLib` (`"cyber-base"` or `"built-in"`), `options` (Options), `bindings` (Bindings), `commands [string]` (command names and aliases, for `Tab` completion) |
+| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`), `signals [SignalEntry]` (most severe first), `signalLib` (`"cyber-base"` or `"built-in"`), `options` (Options), `bindings` (Bindings), `commands [string]` (command names and aliases, for `Tab` completion), `buffers [BufferInfo]` (paste buffers, newest first) |
 | `snapshot` | `pane`, `cols`, `rows`, `data` - the pane's screen plus up to 5,000 lines of scrollback, serialized by the hub's headless xterm.js. Sent for every pane right after `hello` and when a lagging client catches up; output frames for that pane that arrived meanwhile follow it in order |
 | `clients` | `n` (attached clients) |
 | `panes` | `panes [Pane]` |
@@ -62,16 +64,21 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `gitdiff` | `workspace`, `ok`, `file`, `diff` (masked text, at most 256 kB), `truncated`, `note?` (secret file, untracked, binary); or `error` |
 | `workspaces` | `workspaces [{id, type, runtime?}]` - broadcast after an add or remove; never a folder |
 | `wsresult` | `action` (`add` / `remove`), `ok`, `name` or `error` |
-| `sent` | `pane`, `ok`, `chars`, `execute`, `host`; or `warn: "secret"` (a `[MAC]` target, nothing written yet); or `error`. Never echoes the text |
+| `sent` | `pane`, `ok`, `chars`, `execute`, `host`; or `warn: "secret"` (a `[MAC]` target, nothing written yet); or `error`. Never echoes the text. A reply to `buffer-paste` adds `buffer` (the buffer's name), also with `warn` |
+| `buffers` | `buffers [BufferInfo]` - broadcast after any buffer change (set, delete, eviction) |
+| `buffer-saved` | `req`, `ok`, `name`, `size` (bytes); or `error` (empty, too big). Never the text |
 | `cmd-result` | `req`, `ok`, `output` (text, may be several lines) or `error` - redacted, at most 512 kB; `action?`, `mode?` (see choose-tree below) |
 | `preview` | `req`, `pane`, `ok`, `cols`, `rows`, `text` (masked screen text, at most 8 kB); or `error` (`no such pane`), with `limited: true` when the request came too fast |
 | `options` | `options` (Options), `bindings` (Bindings) - broadcast after `set-option`, `bind-key`, `unbind-key` or `qmux.conf` |
 | `error` | `message` |
 | `pong` | `id` |
 
-`gitstatus`, `gitdiff`, `workspaces`, `wsresult`, `sent`, `cmd-result`, `options` and `preview` pass
-the leak interlock like the stage 6-8 messages; `gitdiff`, `cmd-result` and `preview` text must be
-fully masked and every `file` relative.
+`gitstatus`, `gitdiff`, `workspaces`, `wsresult`, `sent`, `cmd-result`, `options`, `preview`,
+`buffers` and `buffer-saved` pass the leak interlock like the stage 6-8 messages; `gitdiff`,
+`cmd-result` and `preview` text must be fully masked and every `file` relative. A `BufferInfo`
+(in `buffers` and `hello.buffers`) may hold only `name`, `size`, `lines` and `preview`, its preview
+must be fully masked and its name a plain buffer name; `buffer-saved` may hold only `req`, `ok`,
+`name`, `size` and `error`; a `buffer` name in `sent` must be a plain buffer name.
 
 **Output** is a binary frame: `0x01` | pane id (u32, big endian) | raw terminal bytes.
 All clients receive the output of all panes. A client that falls more than 8 MiB behind stops
@@ -306,3 +313,37 @@ keys in the whole read (an `END ... PRIVATE KEY` marker whose `BEGIN` line is no
 data above it too), runs `redactText`, keeps only the screen rows and caps the text at 8 kB (the
 bottom kept). The reply passes the interlock, which refuses any `preview` text that is not fully
 masked.
+
+## Copy mode and paste buffers (stage 11)
+
+Copy mode is the browser's own (`public/copymode.js` moves a copy cursor over the pane's buffer
+rows; nothing goes to the hub while you move). `y` / `Enter`, a mouse selection made in copy mode and
+`Ctrl+Shift+C` copy to the clipboard and send `buffer-set` with the text.
+
+```
+BufferInfo = { name: "buffer3", size: 1234, lines: 12, preview: "first non-blank line, masked, at most 80 characters" }
+```
+
+The hub keeps paste buffers in memory only: never written to disk, gone when the hub stops. At most
+20; when a 21st arrives the oldest automatic buffer goes (a buffer named with `set-buffer -b` stays
+longer). Automatic names are `buffer<N>` from a rising counter, so a name keeps pointing at the same
+text; the same text copied twice in a row stays one buffer. A name is 1-32 of `A-Z a-z 0-9 _ . -`
+and must not look like a secret. Each buffer holds at most 64 kB of UTF-8 (a longer one is refused,
+not cut); control characters other than tab and line breaks are dropped, `\r\n` becomes `\n`.
+
+What a page sees is the `BufferInfo` list only (`hello.buffers`, the `buffers` broadcast): the preview
+is the first non-blank line after `redact.js` and the private-key mask ran over the whole text. The
+raw text never leaves the hub except into a pane. Commands: `list-buffers`, `show-buffer` (masked by
+the command engine like every `cmd-result`), `set-buffer [-a] [-b name] data`, `delete-buffer
+[-b name]`, `paste-buffer [-d] [-b name] [--mask|--raw] [-t pane]` and `choose-buffer` (a
+`cmd-result` with `action: "choose-buffer"`; the browser opens its list, the CLI prints the output).
+`save-buffer` and `load-buffer` are refused.
+
+The `[MAC]` secret rule applies to every paste: `buffer-paste` answers `sent` with `warn: "secret"`
+and `buffer` and writes nothing; the browser shows Send masked / Send as is / Cancel and sends the
+same `buffer-paste` again with `mode` and `name` set to that buffer. `paste-buffer` from the prompt,
+the CLI or `qmux.conf` fails instead unless `--mask` or `--raw` is given; `--raw` is logged by buffer
+name and pane, never with the text.
+
+The browser never keeps a `set-buffer` / `setb` line in the `Ctrl+B :` history (`localStorage`
+`qmux.cmdhist`), and drops any such line it finds there.

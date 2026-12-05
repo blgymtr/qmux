@@ -11,6 +11,7 @@
 //   options, setOption(name, value), bindings, setBinding(key, line | null)
 //   profiles (ids), workspaces ([{ id, type }]), defaults { profile, workspace }
 //   readConf(arg) -> { label, text }  (throws when the path is not an allowed qmux.conf)
+//   buffers (a BufferRing, memory only), bracketedPaste(id) -> bool
 //   log(line)
 // Every reply is passed through redact.js (and the private-key mask) before it leaves.
 import * as L from '../public/layout.js';
@@ -22,6 +23,7 @@ import { unmasked } from './interlock.js';
 import { maskKeyBlocks } from './gitdiff.js';
 import { cleanText, needsWarning, maskForMac } from './sendpane.js';
 import { CAPTURE_LINES } from './capture.js';
+import { BufferError, pastePlan } from './buffers.js';
 
 export const LINE_MAX = 4096;
 export const CONF_MAX_LINES = 1000;
@@ -229,6 +231,11 @@ const keyName = (k) => (k === ' ' ? 'Space' : k);
 
 const REFUSED = ['run-shell', 'run', 'if-shell', 'if', 'pipe-pane', 'pipep', 'respawn-pane', 'respawnp', 'respawn-window', 'respawnw',
   'display-popup', 'popup', 'new-session', 'new', 'kill-server', 'command-prompt', 'confirm-before', 'confirm'];
+// tmux's buffer <-> file commands: qmux paste buffers live in the hub's memory only.
+const REFUSED_DISK = ['save-buffer', 'saveb', 'load-buffer', 'loadb'];
+const refusedWhy = (name) => (REFUSED_DISK.includes(name)
+  ? `${name.slice(0, 40)} is not available in qmux: paste buffers never touch the disk`
+  : REFUSED.includes(name) ? `${name.slice(0, 40)} is not available in qmux: commands never run OS programs` : null);
 
 const COMMANDS = [];
 const BY_NAME = new Map();
@@ -477,6 +484,49 @@ def('capture-pane', 'capturep', '[-p] [-S start] [-t pane]', { bool: 'pJe', valu
   return ctx.capture(id, Math.min(lines, CAPTURE_LINES));
 });
 
+// ---------------------------------------------------------------- paste buffers (stage 11)
+// The hub's memory only (src/buffers.js). Every answer goes through clean(), so show-buffer and
+// the list show masked text; pastes write the raw text, under the [MAC] secret rule.
+
+const bufferCall = (fn) => { try { return fn(); } catch (err) { if (err instanceof BufferError) fail(err.message); throw err; } };
+const bufferList = (ctx) => ctx.buffers.publicList()
+  .map((b) => `${b.name}: ${b.size} byte${b.size === 1 ? '' : 's'}, ${b.lines} line${b.lines === 1 ? '' : 's'}: "${b.preview}"`).join('\n') || 'no paste buffers';
+const bufferOf = (ctx, name) => ctx.buffers.get(name) || fail(name === undefined ? 'no paste buffers' : `no buffer ${String(name).slice(0, 40)}`);
+
+def('list-buffers', 'lsb', '', {}, (ctx) => bufferList(ctx));
+
+def('show-buffer', 'showb', '[-b name]', { value: 'b' }, (ctx, { flags }) => bufferOf(ctx, flags.b).text);
+
+// The data arrives in the command line: the browser never keeps set-buffer lines in its history.
+def('set-buffer', 'setb', '[-a] [-b name] data', { bool: 'a', value: 'b', args: [1, 1] }, (ctx, { flags, args }) => {
+  const r = bufferCall(() => ctx.buffers.set(args[0], { name: flags.b, append: Boolean(flags.a) }));
+  return `${r.name}: ${r.size} byte${r.size === 1 ? '' : 's'}`;
+});
+
+def('delete-buffer', 'deleteb', '[-b name]', { value: 'b' }, (ctx, { flags }) => {
+  const b = bufferOf(ctx, flags.b);
+  ctx.buffers.delete(b.name);
+  return `deleted ${b.name}`;
+});
+
+// Pasted like send-to-pane: control characters dropped, no Enter, bracketed paste when the program
+// asked for it. A buffer redact.js would mask goes into a [MAC] pane only with --mask or --raw.
+def('paste-buffer', 'pasteb', '[-d] [-b name] [--mask|--raw] [-t pane]', { bool: 'dp', value: 'bt', long: ['mask', 'raw'] }, (ctx, { flags }) => {
+  const id = paneTarget(ctx, flags.t);
+  const p = liveInput(ctx, id);
+  const mode = flags.mask ? 'masked' : flags.raw ? 'raw' : undefined;
+  const plan = pastePlan(ctx.buffers, { name: flags.b, host: p.host, mode, bracketed: Boolean(ctx.bracketedPaste?.(id)) });
+  if (plan.warn) fail(`pane ${id} is [MAC] and ${plan.name} holds a secret (redact.js); nothing was pasted. Add --mask to paste it masked or --raw to paste it as is`);
+  if (!plan.ok) fail(plan.error);
+  if (plan.raw) ctx.log(`paste-buffer: unmasked ${plan.name} pasted into [MAC] pane ${id} on request`);
+  if (!ctx.input(id, plan.bytes)) fail(`pane ${id} does not take input`);
+  if (flags.d) ctx.buffers.delete(plan.name);
+  return '';
+});
+
+// choose-buffer: the browser opens its buffer list (Ctrl+B #); the CLI prints the list.
+def('choose-buffer', null, '', { bool: 'Z' }, (ctx) => ({ output: bufferList(ctx), action: 'choose-buffer' }));
+
 def('set-option', 'set', '[-g] [-u] option [value]', { bool: 'gqu', args: [1, 2] }, (ctx, { flags, args }) => {
   const [name, value] = args;
   if (!Object.hasOwn(OPTIONS, name)) fail(`unknown or unsafe option: ${name.slice(0, 40)} (allowed: ${Object.keys(OPTIONS).join(', ')})`);
@@ -501,7 +551,7 @@ def('bind-key', 'bind', '[-T prefix] key command [arguments]', { bool: 'r', valu
   const key = bindKey(args[0]);
   const line = args.slice(1).map(quoteWord).join(' ');
   const c = BY_NAME.get(args[1]);
-  if (!c) fail(REFUSED.includes(args[1]) ? `${args[1]} is not available in qmux` : `unknown command: ${args[1].slice(0, 40)}`);
+  if (!c) fail(refusedWhy(args[1]) || `unknown command: ${args[1].slice(0, 40)}`);
   parseArgs(c, args.slice(2)); // a binding must at least parse
   if (unmasked(line)) fail('bind-key: the command holds a secret (redact.js); not bound');
   ctx.setBinding(key, line);
@@ -547,7 +597,7 @@ export async function execute(ctx, argv, { depth = 0 } = {}) {
     if (!Array.isArray(argv) || !argv.length || argv.some((a) => typeof a !== 'string')) fail('no command');
     if (argv.length > 256 || argv.join(' ').length > LINE_MAX) fail(`command too long (at most ${LINE_MAX} characters)`);
     const [name, ...rest] = argv;
-    if (REFUSED.includes(name)) fail(`${name.slice(0, 40)} is not available in qmux: commands never run OS programs`);
+    if (refusedWhy(name)) fail(refusedWhy(name));
     const c = BY_NAME.get(name);
     if (!c) fail(`unknown command: ${name.slice(0, 40)} (list-commands shows them all)`);
     const parsed = parseArgs(c, rest);

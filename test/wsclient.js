@@ -61,7 +61,8 @@ export function wsConnect({ port, host = '127.0.0.1', path = '/ws', headers = {}
       const payload = Buffer.from(JSON.stringify(obj));
       let header;
       if (payload.length < 126) header = Buffer.from([0x81, (masked ? 0x80 : 0) | payload.length]);
-      else { header = Buffer.alloc(4); header[0] = 0x81; header[1] = (masked ? 0x80 : 0) | 126; header.writeUInt16BE(payload.length, 2); }
+      else if (payload.length < 65536) { header = Buffer.alloc(4); header[0] = 0x81; header[1] = (masked ? 0x80 : 0) | 126; header.writeUInt16BE(payload.length, 2); }
+      else { header = Buffer.alloc(10); header[0] = 0x81; header[1] = (masked ? 0x80 : 0) | 127; header.writeBigUInt64BE(BigInt(payload.length), 2); }
       const mask = crypto.randomBytes(4);
       if (masked) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
       socket.write(Buffer.concat(masked ? [header, mask, payload] : [header, payload]));

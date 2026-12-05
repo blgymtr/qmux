@@ -16,9 +16,14 @@ const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 // their entries take a fixed set of fields and every text field must already be masked.
 // A `file` field anywhere is a relative name, never a full local path.
 // Git Diff (stage 9): gitstatus carries relative file names and a branch, gitdiff masked diff text.
+// Paste buffers (stage 11): `buffers` (and hello.buffers) list names, sizes and a masked first line;
+// `buffer-saved` and `sent` name a buffer only. Buffer text itself never leaves the hub unmasked.
 export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist',
-  'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options', 'preview']);
+  'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options', 'preview', 'buffers', 'buffer-saved']);
 export const SIGNAL_KEYS = ['n', 'pattern', 'label', 'rank', 'line', 'source', 'pane', 'host', 'target', 'ts'];
+export const BUFFER_KEYS = ['name', 'size', 'lines', 'preview'];
+export const BUFFER_SAVED_KEYS = ['t', 'req', 'ok', 'name', 'size', 'error'];
+export const BUFFER_NAME = /^[A-Za-z0-9_.-]{1,32}$/;
 
 const onlyKeys = (obj, allowed) => Object.keys(obj).find((k) => !allowed.includes(k));
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -41,6 +46,23 @@ function checkSignals(entries, where) {
       if (typeof e[f] !== 'string') return `${where}[${i}].${f} is not a string`;
       if (unmasked(e[f])) return `${where}[${i}].${f} carries an unmasked secret`;
     }
+  }
+  return null;
+}
+
+// A buffer name is a short plain word that redact.js leaves alone.
+export const plainBufferName = (s) => typeof s === 'string' && BUFFER_NAME.test(s) && !unmasked(s);
+
+function checkBuffers(list, where) {
+  if (!Array.isArray(list)) return `${where} is not a list`;
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (!isObj(e)) return `${where}[${i}] is not an object`;
+    const k = onlyKeys(e, BUFFER_KEYS);
+    if (k) return `${where}[${i}].${k} is not allowed`;
+    if (!plainBufferName(e.name)) return `${where}[${i}].name is not a plain buffer name`;
+    if (typeof e.preview !== 'string' || unmasked(e.preview)) return `${where}[${i}].preview carries an unmasked secret`;
+    if (!Number.isInteger(e.size) || !Number.isInteger(e.lines)) return `${where}[${i}] sizes are not whole numbers`;
   }
   return null;
 }
@@ -115,6 +137,19 @@ export function interlockCheck(msg) {
       if (typeof msg[f] !== 'string') return { ok: false, why: `msg.${f} is not a string` };
       if (unmasked(msg[f])) return { ok: false, why: `msg.${f} carries an unmasked secret` };
     }
+  }
+  if (isObj(msg) && (msg.t === 'buffers' || msg.buffers !== undefined)) {
+    const b = checkBuffers(msg.buffers, 'msg.buffers');
+    if (b) return { ok: false, why: b };
+  }
+  if (isObj(msg) && msg.t === 'buffer-saved') {
+    const k = onlyKeys(msg, BUFFER_SAVED_KEYS);
+    if (k) return { ok: false, why: `msg.${k} is not allowed` };
+    if (msg.name !== undefined && !plainBufferName(msg.name)) return { ok: false, why: 'msg.name is not a plain buffer name' };
+    if (msg.error !== undefined && (typeof msg.error !== 'string' || unmasked(msg.error))) return { ok: false, why: 'msg.error is not plain text' };
+  }
+  if (isObj(msg) && msg.t === 'sent' && msg.buffer !== undefined && !plainBufferName(msg.buffer)) {
+    return { ok: false, why: 'msg.buffer is not a plain buffer name' };
   }
   if (isObj(msg) && isObj(msg.bindings)) {
     for (const [k, line] of Object.entries(msg.bindings)) {

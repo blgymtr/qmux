@@ -68,16 +68,21 @@ test('resize requests skip equal sizes, exited panes and repeats in flight', () 
 
 test('copy mode keys', () => {
   const k = (key, mods = {}) => copyModeKey({ key, ...mods });
-  assert.deepEqual(k('ArrowUp'), { action: 'scroll', n: -1 });
-  assert.deepEqual(k('j'), { action: 'scroll', n: 1 });
-  assert.deepEqual(k('PageUp'), { action: 'page', n: -1 });
+  assert.deepEqual(k('ArrowUp'), { action: 'up' });
+  assert.deepEqual(k('j'), { action: 'down' });
+  assert.deepEqual(k('PageUp'), { action: 'page-up' });
+  assert.deepEqual(k('PageDown'), { action: 'page-down' });
   assert.deepEqual(k('G'), { action: 'bottom' });
   assert.deepEqual(k('g'), { action: 'top' });
   assert.deepEqual(k('y'), { action: 'copy' });
+  assert.deepEqual(k('Enter'), { action: 'copy' });
   assert.deepEqual(k('Escape'), { action: 'exit' });
-  assert.deepEqual(k('/'), { action: 'search' });
-  assert.deepEqual(k('y', { ctrlKey: true }), { action: 'ignore' });
+  assert.deepEqual(k('q'), { action: 'exit' });
+  assert.deepEqual(k('/'), { action: 'search-forward' });
+  assert.deepEqual(k('?'), { action: 'search-back' });
+  assert.deepEqual(k('y', { ctrlKey: true }), { action: 'scroll-up' });
   assert.deepEqual(k('x'), { action: 'ignore' });
+  assert.deepEqual(k('C', { ctrlKey: true, shiftKey: true }), { action: 'ignore' }, 'Ctrl+Shift+C is not a copy-mode key');
   assert.equal(hostTag('mac'), 'MAC');
   assert.equal(hostTag('pc'), 'PC');
 });
