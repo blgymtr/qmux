@@ -40,6 +40,29 @@ export const KEY_HELP = [
   ['?', 'this help'],
 ];
 
+// Copy mode: the pane stops taking keystrokes and the keys below move through the scrollback.
+const COPY_KEYS = {
+  ArrowUp: ['scroll', -1], k: ['scroll', -1],
+  ArrowDown: ['scroll', 1], j: ['scroll', 1],
+  PageUp: ['page', -1], b: ['page', -1],
+  PageDown: ['page', 1], f: ['page', 1], ' ': ['page', 1],
+  g: ['top'], Home: ['top'],
+  G: ['bottom'], End: ['bottom'],
+  y: ['copy'], Enter: ['copy'],
+  q: ['exit'], Escape: ['exit'],
+  '/': ['search'],
+};
+
+export const COPY_HELP = 'arrows j k line | PgUp PgDn page | g G top bottom | drag to select | y copy | q quit';
+
+// Returns { action, n? } for a key pressed in copy mode, or { action: 'ignore' }.
+export function copyModeKey(ev) {
+  if (ev.ctrlKey || ev.altKey || ev.metaKey) return { action: 'ignore' };
+  const hit = COPY_KEYS[ev.key];
+  if (!hit) return { action: 'ignore' };
+  return hit.length > 1 ? { action: hit[0], n: hit[1] } : { action: hit[0] };
+}
+
 // "C-b" -> { key: 'b', code: 2 }
 export function parsePrefix(spec = 'C-b') {
   const m = /^C-([a-z])$/i.exec(String(spec).trim());

@@ -41,6 +41,7 @@ const STATIC = {
   '/app.js': ['public/app.js', JS],
   '/layout.js': ['public/layout.js', JS],
   '/keys.js': ['public/keys.js', JS],
+  '/ui.js': ['public/ui.js', JS],
   '/theme.css': ['public/theme.css', CSS],
   '/vendor/xterm.js': ['vendor/xterm/xterm/lib/xterm.js', JS],
   '/vendor/xterm.css': ['vendor/xterm/xterm/css/xterm.css', CSS],
