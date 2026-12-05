@@ -159,7 +159,7 @@ test('Ctrl+Shift+S is the capture key, nothing else is', async () => {
   const k = (key, mods = {}) => isCaptureKey({ key, code: mods.code || '', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, ...mods });
   assert.equal(k('S'), true);
   assert.equal(k('s'), true);
-  assert.equal(k('Ş', { code: 'KeyS' }), true, 'layouts where the letter differs still match by code');
+  assert.equal(k(String.fromCharCode(0x15e), { code: 'KeyS' }), true, 'layouts where the letter differs still match by code');
   assert.equal(k('S', { shiftKey: false }), false);
   assert.equal(k('S', { ctrlKey: false }), false);
   assert.equal(k('S', { altKey: true }), false);

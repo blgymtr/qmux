@@ -647,7 +647,7 @@ function scopeView() {
   sl.append(el('h3', '', 'Shortlist'));
   const sync = el('button', '', 'Sync shortlist from the Mac');
   sync.type = 'button';
-  sync.title = `Copies the Mac's targets/${t.name}/recon/shortlist.json here (one way, Mac -> PC)`;
+  sync.title = `Copies ${t.name}/shortlist.json from the Mac's recon folder (macTargetsDir) to targets/${t.name}/recon/shortlist.json here (one way, Mac -> PC)`;
   sync.disabled = !!(state.shortlist && state.shortlist.pending);
   sync.addEventListener('click', () => { state.shortlist = { pending: true, target: t.name }; renderDrawer(); send({ t: 'shortlist-sync' }); });
   const last = state.shortlist && (state.shortlist.pending || state.shortlist.target === t.name) ? state.shortlist : null;
