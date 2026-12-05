@@ -1,7 +1,8 @@
 // Redaction: masks credentials before anything is shown, saved as evidence or sent to the Mac.
 //   - header values: Authorization / Proxy-Authorization (scheme kept), Cookie and Set-Cookie
 //     (cookie names kept), X-Api-Key, X-Auth-Token, X-CSRF-Token and similar
-//   - anywhere in text: JWTs (eyJ...) and well-known key formats (oc_sk_, sk-, AKIA, ghp_, AIza)
+//   - anywhere in text: JWTs (eyJ...) and well-known key formats (oc_sk_, sk-, sk_live_ / rk_live_,
+//     AKIA, ghp_, AIza)
 // The mask is ASCII so it survives every terminal and file.
 export const MASK = '****';
 
@@ -16,6 +17,7 @@ const PATTERNS = [
   /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g, // JWT
   /\boc_sk_[A-Za-z0-9_-]{8,}/g,
   /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}/g,
+  /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{10,}/g, // Stripe secret / restricted keys
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\bgh[pousr]_[A-Za-z0-9]{30,}\b/g,
   /\bAIza[0-9A-Za-z_-]{35}\b/g,
@@ -64,12 +66,22 @@ export function redactHeaders(headers) {
   return out;
 }
 
-// Raw HTTP messages or any text: "Name: value" lines get header masking, all lines token masking.
+// A secret header written inside a line: curl -H "Cookie: sid=...", "Authorization":"Bearer ...".
+// The value runs to the next quote or the end of the line.
+const INLINE_HEADER_RE = new RegExp(
+  `\\b(${[...SECRET_HEADERS].sort((a, b) => b.length - a.length).join('|')})(["']?\\s*:\\s*["']?)([^"'\\r\\n]+)`, 'gi');
+
+export function redactInlineHeaders(text) {
+  return String(text).replace(INLINE_HEADER_RE, (m, name, sep, value) => `${name}${sep}${redactHeaderValue(name, value)}`);
+}
+
+// Raw HTTP messages or any text: "Name: value" lines get header masking, all other lines token
+// masking and inline secret-header masking.
 export function redactText(text) {
   return String(text).split(/(\r?\n)/).map((line) => {
     if (line === '\n' || line === '\r\n') return line;
     const m = /^([A-Za-z0-9-]{1,64})(\s*:\s*)(.*)$/.exec(line);
     if (m && isSecretHeader(m[1])) return `${m[1]}${m[2]}${redactHeaderValue(m[1], m[3])}`;
-    return redactTokens(line);
+    return redactInlineHeaders(redactTokens(line));
   }).join('');
 }
