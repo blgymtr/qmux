@@ -68,7 +68,19 @@ const state = {
   diff: { workspace: null, status: null, sel: null, text: null }, // Git Diff tab (stage 9)
   sendLast: null,         // last send-to-pane target
   sendPending: null,      // { pane, text, execute } until the hub answers (a [MAC] secret asks first)
+  options: { 'base-index': 0, mouse: 'on', 'history-limit': 5000 }, // set-option values from the hub (stage 10)
+  commands: [],           // command names for Tab completion in the Ctrl+B : prompt
+  cmdReq: new Map(),      // req -> the command line, until its cmd-result
+  promptOpen: false,
 };
+
+const HIST_KEY = 'qmux.cmdhist';
+const HIST_MAX = 100;
+const COMPLETE_ARGS = {
+  'select-layout': L.LAYOUTS, selectl: L.LAYOUTS,
+  'set-option': ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time'], set: ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time'],
+};
+const baseIndex = () => Number(state.options['base-index']) || 0;
 
 function loadPreview() {
   // qmux's cookie belongs to the host name it is served on; the other loopback name never gets it.
@@ -154,7 +166,7 @@ function ensurePane(info) {
   $('cards').append(slot);
 
   const term = new Terminal({
-    cols: info.cols, rows: info.rows, scrollback: 5000, allowProposedApi: true, theme: THEME,
+    cols: info.cols, rows: info.rows, scrollback: Number(state.options['history-limit']) || 5000, allowProposedApi: true, theme: THEME,
     fontFamily: '"Cascadia Mono", Consolas, Menlo, "SF Mono", monospace', fontSize: 14, cursorBlink: true,
     ...(state.windowsPty ? { windowsPty: state.windowsPty } : {}), // same resize rules as the hub's screen
   });
@@ -169,7 +181,10 @@ function ensurePane(info) {
   term.onData((data) => { if (state.copy !== id) send({ t: 'input', pane: id, data }); });
 
   // Clicking a pane makes it the active one; a mouse selection is copied as soon as it ends.
-  card.addEventListener('pointerdown', () => { if (!currentWin() || currentWin().active !== id) selectPane(id); }, true);
+  card.addEventListener('pointerdown', () => {
+    if (state.options.mouse === 'off') return; // set mouse off: clicks never change the active pane
+    if (!currentWin() || currentWin().active !== id) selectPane(id);
+  }, true);
   body.addEventListener('mouseup', () => setTimeout(() => {
     if (term.hasSelection()) copyText(term.getSelection());
   }, 0));
@@ -337,7 +352,7 @@ function renderTree() {
       const wr = el('button', 'win-row' + (win.id === layout.current ? ' current' : ''));
       wr.type = 'button';
       if (ids.some((id) => { const p = state.panes.get(id); return p && p.info.state === 'needs_input'; })) wr.classList.add('alert');
-      wr.append(el('span', 'idx', String(index)), el('span', 'label', windowLabel(win, titleOf)));
+      wr.append(el('span', 'idx', String(index + baseIndex())), el('span', 'label', windowLabel(win, titleOf)));
       if (win.zoom) wr.append(el('span', 'zoomed', 'Z'));
       wr.title = 'Click to show, double-click to rename';
       wr.addEventListener('click', () => { commitLayout(L.selectWindow(state.layout, win.id)); focusActive(true); });
@@ -405,7 +420,7 @@ function renderStage() {
 }
 
 function startDrag(ev, div, g, winId) {
-  if (ev.button !== 0) return;
+  if (ev.button !== 0 || state.options.mouse === 'off') return;
   ev.preventDefault();
   div.setPointerCapture(ev.pointerId);
   div.classList.add('drag');
@@ -469,7 +484,7 @@ function toggleWorkspaceForm(open = !$('ws-form-host').hasChildNodes()) {
 }
 
 function renderStatus() {
-  $('windows').textContent = state.layout.windows.length ? statusWindows(state.layout, titleOf) : '-';
+  $('windows').textContent = state.layout.windows.length ? statusWindows(state.layout, titleOf, 24, baseIndex()) : '-';
   $('chip-prefix').hidden = !state.prefix.armed;
   $('chip-copy').hidden = state.copy === null;
   $('chip-search').hidden = state.searching === null;
@@ -1169,8 +1184,10 @@ function command(r) {
     case 'new-window': newWindow(win ? win.workspace : undefined); break;
     case 'next-window': commitLayout(L.cycleWindow(state.layout, 1)); focusActive(true); break;
     case 'prev-window': commitLayout(L.cycleWindow(state.layout, -1)); focusActive(true); break;
+    case 'run': runCommand(r.line); break;          // a default or bind-key key: the hub runs it
+    case 'command-prompt': openPrompt(); break;
     case 'select-window': {
-      const w = state.layout.windows[r.index];
+      const w = state.layout.windows[r.index - baseIndex()];
       if (w) { commitLayout(L.selectWindow(state.layout, w.id)); focusActive(true); } else flash(`no window ${r.index}`);
       break;
     }
@@ -1180,6 +1197,113 @@ function command(r) {
     case 'help': showHelp(); break;
     default: break; // cancel
   }
+}
+
+// ---------------------------------------------------------------- Ctrl+B : command prompt (stage 10)
+// The line goes to the hub, which runs it with the same engine as the qmux CLI and qmux.conf.
+
+function runCommand(line) {
+  const req = ++state.req;
+  state.cmdReq.set(req, line);
+  send({ t: 'cmd', line, req });
+}
+
+function loadHistory() {
+  try { const h = JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); return Array.isArray(h) ? h.filter((x) => typeof x === 'string').slice(-HIST_MAX) : []; } catch { return []; }
+}
+
+function saveHistory(line) {
+  const h = loadHistory().filter((x) => x !== line);
+  h.push(line);
+  localStorage.setItem(HIST_KEY, JSON.stringify(h.slice(-HIST_MAX)));
+}
+
+// Tab: completes the word under the cursor (a command name first, then layout or option names).
+// Several matches: their longest common start, and the list in the hint.
+function completeWord(value) {
+  const words = value.split(/\s+/);
+  const last = words[words.length - 1];
+  const pool = words.length === 1 ? state.commands : (COMPLETE_ARGS[words[0]] || []);
+  const hits = [...new Set(pool.filter((w) => w.startsWith(last)))].sort();
+  if (!hits.length) return { value, hint: 'no match' };
+  let common = hits[0];
+  for (const h of hits) while (!h.startsWith(common)) common = common.slice(0, -1);
+  const done = hits.length === 1 ? `${hits[0]} ` : common;
+  return { value: words.slice(0, -1).concat(done).join(' '), hint: hits.length > 1 ? hits.slice(0, 12).join('  ') + (hits.length > 12 ? '  ...' : '') : '' };
+}
+
+function openPrompt() {
+  if (state.promptOpen) return;
+  state.promptOpen = true;
+  const box = $('prompt');
+  const input = $('prompt-input');
+  const hint = $('prompt-hint');
+  const hist = loadHistory();
+  let pos = hist.length;
+  let draft = '';
+  input.value = '';
+  hint.textContent = 'Tab completes - Up/Down history - Enter runs - Esc cancels';
+  box.hidden = false;
+  input.focus();
+  const close = () => {
+    state.promptOpen = false;
+    box.hidden = true;
+    input.onkeydown = null;
+    focusActive(true);
+  };
+  input.onkeydown = (ev) => {
+    if (ev.isComposing) return;
+    if (ev.key === 'Escape') { ev.preventDefault(); close(); return; }
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      const line = input.value.trim();
+      close();
+      if (line) { saveHistory(line); runCommand(line); }
+      return;
+    }
+    if (ev.key === 'Tab') {
+      ev.preventDefault();
+      const r = completeWord(input.value);
+      input.value = r.value;
+      hint.textContent = r.hint;
+      return;
+    }
+    if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+      ev.preventDefault();
+      if (pos === hist.length) draft = input.value;
+      pos = Math.min(Math.max(pos + (ev.key === 'ArrowUp' ? -1 : 1), 0), hist.length);
+      input.value = pos === hist.length ? draft : hist[pos];
+      input.setSelectionRange(input.value.length, input.value.length);
+    }
+  };
+  input.onblur = () => { if (state.promptOpen) setTimeout(() => { if (state.promptOpen && document.activeElement !== input) close(); }, 0); };
+}
+
+// Short answers go to the status bar; anything with more than one line to a scrollable sheet.
+function showCommandResult(msg) {
+  const line = state.cmdReq.get(msg.req);
+  state.cmdReq.delete(msg.req);
+  const text = msg.ok ? msg.output : msg.error;
+  if (!text) { if (!msg.ok) flash('command failed'); return; }
+  if (!text.includes('\n') && text.length <= 160) { flash(msg.ok ? text : `error: ${text}`); return; }
+  const pre = el('pre', `cmd-out${msg.ok ? '' : ' bad'}`, text);
+  const close = el('button', 'primary', 'Close');
+  close.type = 'button';
+  close.addEventListener('click', hideSheet);
+  const actions = el('div', 'actions');
+  actions.append(close);
+  showSheet([el('h2', '', `:${line || ''}`), pre, actions]);
+}
+
+// set-option / bind-key from any client, or qmux.conf.
+function applyOptions(msg) {
+  const before = state.options.prefix;
+  state.options = { ...state.options, ...(msg.options || {}) };
+  if (state.options.prefix && state.options.prefix !== before) {
+    try { state.prefix = new PrefixHandler(state.options.prefix, msg.bindings || {}); } catch { /* keep the old prefix */ }
+  }
+  state.prefix.setBindings(msg.bindings || {});
+  render();
 }
 
 // Ctrl+Shift+S: the hub saves the active pane as plain, redacted text and answers with 'captured'.
@@ -1202,6 +1326,7 @@ function onKeyDown(ev) {
     if (ev.key === 'Enter') { consume(ev); reattach(); }
     return;
   }
+  if (state.promptOpen) return; // the : prompt's own field takes every key
   if (!$('overlay').hidden) {
     // In a sheet with fields (send-to-pane) only Escape closes it; keys go to the fields.
     const inSheet = ev.target instanceof Element && ev.target.closest('#sheet') && ev.target.matches('input, textarea, select, button');
@@ -1272,7 +1397,9 @@ function onMessage(msg) {
       state.version = msg.version;
       state.windowsPty = msg.windowsPty || null;
       state.catalog = { profiles: msg.profiles, workspaces: msg.workspaces, defaults: msg.defaults };
-      try { state.prefix = new PrefixHandler(msg.prefix || 'C-b'); } catch { state.prefix = new PrefixHandler('C-b'); }
+      state.options = { ...state.options, ...(msg.options || {}) };
+      state.commands = Array.isArray(msg.commands) ? msg.commands : [];
+      try { state.prefix = new PrefixHandler(msg.prefix || 'C-b', msg.bindings || {}); } catch { state.prefix = new PrefixHandler('C-b', msg.bindings || {}); }
       fillProfiles(msg.profiles, msg.defaults.profile);
       for (const info of msg.panes) ensurePane(info);
       const shared = L.sanitizeLayout(msg.layout, new Set(msg.panes.map((p) => p.id)));
@@ -1401,9 +1528,11 @@ function onMessage(msg) {
       state.diff.text = msg;
       renderDrawer();
       break;
+    case 'cmd-result': showCommandResult(msg); break;
+    case 'options': applyOptions(msg); break;
     case 'clients': $('clients').textContent = `${msg.n} client${msg.n === 1 ? '' : 's'}`; break;
     case 'error':
-      if (msg.req !== undefined) state.pending.delete(msg.req);
+      if (msg.req !== undefined) { state.pending.delete(msg.req); state.cmdReq.delete(msg.req); }
       flash(`error: ${msg.message}`);
       break;
     default: break;

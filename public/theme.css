@@ -285,3 +285,14 @@ kbd { font: 11px var(--mono); padding: 1px 5px; border: 1px solid var(--line-2);
 .send-sheet textarea { width: 100%; min-height: 90px; resize: vertical; box-sizing: border-box; }
 .send-sheet label { display: flex; align-items: center; gap: 6px; color: var(--dim); font: 12px var(--mono); }
 .send-sheet .warn { color: var(--warn); font: 12px var(--mono); }
+
+/* Ctrl+B : command prompt (stage 10): a line above the status bar. */
+#prompt { position: fixed; left: 0; right: 0; bottom: 24px; z-index: 40; background: #1c140e; border-top: 1px solid var(--accent); font: 13px var(--mono); }
+#prompt .prompt-row { display: flex; align-items: center; height: 26px; }
+#prompt .prompt-colon { color: var(--accent); padding: 0 6px 0 10px; font-weight: bold; }
+#prompt-input { flex: 1; min-width: 0; background: transparent; border: 0; outline: none; color: var(--fg); font: inherit; padding: 0; }
+#prompt-hint { color: var(--dim); font-size: 11px; padding: 0 10px 4px 24px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#prompt-hint:empty { display: none; }
+.sheet pre.cmd-out { max-width: 80vw; max-height: 60vh; overflow: auto; margin: 8px 0 0; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; font: 12px/1.45 var(--mono); color: var(--fg); white-space: pre; }
+.sheet pre.cmd-out.bad { color: var(--bad, #e5674f); }
+.sheet:has(pre.cmd-out) { max-width: 90vw; }

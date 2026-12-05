@@ -53,12 +53,12 @@ export function windowLabel(win, titleOf) {
   return t || `window ${win.id}`;
 }
 
-// tmux-like window list for the status line: "0:pwsh* 1:bash".
-export function statusWindows(layout, titleOf, max = 24) {
+// tmux-like window list for the status line: "0:pwsh* 1:bash". base: set-option base-index.
+export function statusWindows(layout, titleOf, max = 24, base = 0) {
   return layout.windows.map((w, i) => {
     let label = windowLabel(w, titleOf);
     if (label.length > max) label = label.slice(0, max - 1) + '~';
-    return `${i}:${label}${w.id === layout.current ? '*' : ''}${w.zoom ? 'Z' : ''}`;
+    return `${i + base}:${label}${w.id === layout.current ? '*' : ''}${w.zoom ? 'Z' : ''}`;
   }).join(' ');
 }
 
