@@ -145,9 +145,12 @@ function updateHead(pane) {
   head.host.className = `host ${info.host}`;
   head.host.textContent = hostTag(info.host);
   head.dot.className = `dot ${info.state}`;
-  head.dot.title = info.state + (info.state === 'exited' ? ` (${info.exitCode})` : '');
+  head.dot.title = info.state === 'exited' ? `exited (${info.exitCode})`
+    : info.state === 'reconnecting' ? `link to the Mac lost - reconnecting (attempt ${info.reconnects || 1})`
+      : info.state;
   head.title.textContent = info.title;
-  head.title.title = `${info.title} - ${info.profile} in ${info.workspace} (${info.workspaceType})`;
+  head.title.title = `${info.title} - ${info.profile} in ${info.workspace} (${info.workspaceType})`
+    + (info.session ? ` - tmux session ${info.session} on the Mac` : '');
   head.size.textContent = `${info.cols}x${info.rows}`;
   pane.card.classList.toggle('alert', info.state === 'needs_input');
   if (info.state === 'exited' && !pane.exitNote) {
@@ -727,6 +730,16 @@ function fillProfiles(profiles, value) {
   sel.value = profiles.some((p) => p.id === saved) ? saved : value;
 }
 
+// Reverse tunnel to the Mac (mac.tunnel in config.json); hidden when the hub runs none.
+function showTunnel(t) {
+  const seg = $('tunnel');
+  seg.hidden = !t;
+  if (!t) return;
+  seg.className = `seg tunnel ${t.state}`;
+  seg.textContent = `tunnel ${t.state}`;
+  seg.title = t.lastError ? `last ssh error: ${t.lastError}` : 'reverse tunnel to the Mac';
+}
+
 function onMessage(msg) {
   switch (msg.t) {
     case 'hello': {
@@ -742,7 +755,8 @@ function onMessage(msg) {
       state.layout = adopted;
       state.focused = null;
       if (adopted !== shared) send({ t: 'layout', layout: adopted });
-      $('link').textContent = `qmux ${msg.version}`;
+      $('link').textContent = `qmux ${msg.version}` + (msg.transport === 'tailscale' ? ' - tailscale' : '');
+      showTunnel(msg.tunnel);
       render();
       scheduleFit();
       break;
@@ -779,6 +793,7 @@ function onMessage(msg) {
       scheduleFit();
       break;
     case 'closed': dropPane(msg.pane); render(); break;
+    case 'tunnel': showTunnel(msg.tunnel); break;
     case 'clients': $('clients').textContent = `${msg.n} client${msg.n === 1 ? '' : 's'}`; break;
     case 'error':
       if (msg.req !== undefined) state.pending.delete(msg.req);

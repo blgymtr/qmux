@@ -84,6 +84,9 @@ button.icon:hover { color: var(--accent); }
 .dot.idle { background: var(--faint); }
 .dot.needs_input { background: var(--warn); box-shadow: 0 0 7px var(--warn); animation: pulse 1.4s ease-in-out infinite; }
 .dot.exited { background: var(--bad); }
+/* [MAC] pane whose ssh dropped: hollow ring that blinks until the link is back. */
+.dot.reconnecting { background: transparent; box-shadow: inset 0 0 0 1.5px var(--mac); animation: blink 1s steps(2, start) infinite; }
+@keyframes blink { to { visibility: hidden; } }
 @keyframes pulse { 50% { box-shadow: 0 0 2px var(--warn); opacity: .6; } }
 
 /* ---------- stage and pane cards ---------- */
@@ -152,6 +155,9 @@ body.dragging.col { cursor: row-resize; }
 #status .msg { color: var(--accent); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 #status .msg.ask { color: var(--bg); background: var(--warn); font-weight: bold; }
 #status .spacer { flex: 1; }
+#status .tunnel.up { color: var(--ok); }
+#status .tunnel.connecting { color: var(--warn); }
+#status .tunnel.down { color: var(--bad); }
 #status button.link { border: 0; border-radius: 0; background: transparent; color: var(--dim); font: inherit; }
 #status button.link:hover { color: var(--accent); }
 #status button.link.on { color: var(--fg); }
