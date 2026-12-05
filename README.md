@@ -5,12 +5,14 @@ first-class bug bounty layer (target and scope bar, quiet Burp feed, signals, ev
 See [docs/DESIGN.md](docs/DESIGN.md).
 
 The hub runs on the PC. Both machines attach to the same live session from a browser:
-the PC locally, the Mac through an SSH reverse tunnel. Shells, Burp output and recon
+the PC locally, the Mac through an SSH reverse tunnel or Tailscale. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 4 of 8** - real shells in the browser through xterm.js, panes that outlive the browser,
+> Status: **stage 5 of 8** - real shells in the browser through xterm.js, panes that outlive the browser,
 > windows and splits shared by every client, tmux keys (`Ctrl+B`), search, copy mode and detach
-> ([docs/PROTOCOL.md](docs/PROTOCOL.md)). Mac panes arrive in stage 5. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> ([docs/PROTOCOL.md](docs/PROTOCOL.md)). `[MAC]` panes over ssh that reconnect in place, optional tmux
+> persistence, reverse tunnel or Tailscale for the Mac's browser ([docs/MAC.md](docs/MAC.md)).
+> Next: target and scope bar. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in
 `vendor/xterm/` with their licenses; versions in `vendor/xterm/VERSIONS.txt`.
@@ -39,6 +41,9 @@ Options: `--port N`, `--no-open`, `--run-dir DIR`.
 
 To keep the same token across restarts (handy when the Mac reconnects), set a pre-shared key of at
 least 32 URL-safe characters before starting: `set QMUX_TOKEN=...`.
+
+For the Mac (ssh key, alias, tunnel or Tailscale, tmux, and the after-reset checklist) see
+[docs/MAC.md](docs/MAC.md).
 
 ## Using it
 
@@ -81,20 +86,25 @@ loopback only.
 | `src/server.js` | Hub entry point: HTTP, static files, WebSocket upgrade |
 | `src/security.js` | Token, `Host`/`Origin` checks, security headers |
 | `src/ws.js` | Minimal RFC 6455 WebSocket server |
-| `src/panes.js` | Pane registry: metadata, state rules, title and notification scanning |
+| `src/panes.js` | Pane registry: metadata, state rules, title and notification scanning, `[MAC]` reconnects |
+| `src/remote.js` | ssh command lines for `[MAC]` panes, tmux and the tunnel; transport bind rules |
+| `src/tunnel.js` | Reverse-tunnel supervisor (`mac.tunnel`) |
 | `src/pty.js` | Node side of the ConPTY bridge |
 | `src/screen.js` | Hub-side screen per pane (headless xterm.js): snapshots and query answers |
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
-| `config.json` | Port, prefix, profiles (`pwsh`, `cmd`, `bash`) and workspaces (`general`, `bugbounty`) |
+| `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`) and workspaces (`general`, `bugbounty`, with `macCwd`) |
 | `public/layout.js` | Window and split model shared by the hub and the browser |
 | `public/keys.js` | Prefix and copy-mode keys |
 | `public/ui.js`, `public/app.js` | Browser client: helpers and the page itself |
 | `public/theme.css` | Look and feel |
 | `test/` | Node test runner suites |
-| `docs/` | Roadmap and setup notes |
+| `docs/` | Roadmap, protocol, design and Mac setup ([MAC.md](docs/MAC.md)) |
 
 ## Security notes
 
 - The token lives in `run/hub.json` (git-ignored) and changes on every hub start.
 - Content Security Policy forbids inline scripts, framing and foreign connections.
-- Do not expose the port with `GatewayPorts` or a `0.0.0.0` bind; the tunnel must stay loopback-to-loopback.
+- The hub binds to `127.0.0.1`, plus the PC's Tailscale address in tailscale mode; anything else
+  (`0.0.0.0`, a LAN address) is refused before listening.
+- Do not expose the port with `GatewayPorts`; the tunnel must stay loopback-to-loopback.
+- ssh to the Mac uses keys only and known hosts only, and forwards nothing to the Mac.

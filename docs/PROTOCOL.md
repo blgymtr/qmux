@@ -24,7 +24,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`) |
+| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off) |
 | `snapshot` | `pane`, `cols`, `rows`, `data` - the pane's screen plus up to 5,000 lines of scrollback, serialized by the hub's headless xterm.js. Sent for every pane right after `hello` and when a lagging client catches up; output frames for that pane that arrived meanwhile follow it in order |
 | `clients` | `n` (attached clients) |
 | `panes` | `panes [Pane]` |
@@ -32,6 +32,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `pane` | `pane Pane` - broadcast on every change (state, title, size, pid, exit) |
 | `closed` | `pane` (id) - followed by a `layout` without that pane |
 | `layout` | `layout` - the shared layout after any change |
+| `tunnel` | `tunnel Tunnel` - broadcast when the reverse tunnel changes state |
 | `error` | `message` |
 | `pong` | `id` |
 
@@ -47,13 +48,30 @@ many clients are attached.
 
 ```
 { id, host: "pc" | "mac", workspace, workspaceType: "general" | "bugbounty",
-  profile, title, state: "running" | "idle" | "needs_input" | "exited",
-  cols, rows, pid, exitCode }
+  profile, title, state: "running" | "idle" | "needs_input" | "reconnecting" | "exited",
+  cols, rows, pid, exitCode, reconnects?, session? }
 ```
 
 State rules: output within the last 2 s -> `running`; silence -> `idle`; a bell or an OSC 9 / OSC 777
 notification -> `needs_input` until the next `input`; process gone -> `exited`. OSC 0 / OSC 2 set `title`.
 Panes belong to the hub: they keep running when every client disconnects.
+
+`[MAC]` panes (`host: "mac"`) are `ssh -tt` clients. When ssh exits with 255 (link lost) the pane goes to
+`reconnecting`: `input` is dropped, `resize` is remembered, and a new ssh starts in the same pane after
+1, 2, 4, 8, 15, then 30 s. Output sets it back to `running`. A try that does not stay up for 10 s counts
+as failed; after 12 failed tries in a row the pane is `exited`. `reconnects` counts the drops. A pane of
+a `persist: "tmux"` profile carries `session` (`"qmux-<id>"`), the tmux session it attaches to on the Mac;
+`kill` and `close` end that session, a hub shutdown does not. Setup: [MAC.md](MAC.md).
+
+## Tunnel
+
+```
+{ state: "connecting" | "up" | "down" | "stopped", restarts, lastError }
+```
+
+The reverse tunnel (`mac.tunnel: true`) is `ssh -N -R 127.0.0.1:<port>:127.0.0.1:<port> mac` with
+`ExitOnForwardFailure=yes`. `up` means it has stayed up for 10 s. After an exit it restarts after
+1, 2, 5, 10, then 30 s, without giving up; a run that was `up` starts again from 1 s.
 
 ## Layout
 

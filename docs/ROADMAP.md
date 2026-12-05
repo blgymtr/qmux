@@ -9,8 +9,8 @@ The full feature list is in [DESIGN.md](DESIGN.md).
 | 2 | ConPTY bridge (Python ctypes, stdlib only): real PowerShell / cmd / Git Bash processes owned by the hub; pane model (`host`, `workspace`, `title`, `state`); WebSocket pane protocol with mandatory `resize` ([PROTOCOL.md](PROTOCOL.md)); clean shutdown | done |
 | 3 | xterm.js in the browser (vendored), @xterm/headless + serialize in the hub; snapshot + 5,000-line scrollback on reconnect; terminal queries answered once by the hub; browser client with pane tabs | done |
 | 4 | Core UI: windows, panes, splits, `[PC]`/`[MAC]` labels, zoom, prefix keys, `/` search, copy mode, detach/reattach, look and feel: three-column client (sidebar, split stage with draggable dividers, drawer by workspace type), shared layout in the hub | done |
-| 5 | Mac: shell pane over `ssh -tt`; transport modes `loopback` + SSH tunnel and `tailscale`; auto-reconnect; "after Mac reset" notes | next |
-| 6 | Target and scope bar: `targets/<target>/` working directories, `scope.js` lock, status of Mac / Burp / local AI; redaction module | |
+| 5 | Mac: `[MAC]` panes over `ssh -tt` that reconnect in place; optional tmux persistence; transport modes `loopback` + reverse-tunnel supervisor and `tailscale` (loopback + Tailscale address, never a wildcard); setup and "after Mac reset" notes ([MAC.md](MAC.md)) | done |
+| 6 | Target and scope bar: `targets/<target>/` working directories, `scope.js` lock, status of Mac / Burp / local AI; redaction module | next |
 | 7 | Quiet Burp feed pane with actions: `bola_diff.js`, Repeater, save as evidence | |
 | 8 | Signals pane (`signalListener.js`), `Ctrl+Shift+S` evidence snapshot, Mac -> PC `shortlist.json` hand-off | |
 
