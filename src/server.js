@@ -24,8 +24,8 @@ import { CAPTURE_LINES, captureBody, writeCapture, previewText, PREVIEW_CONTEXT,
 import { syncShortlist } from './handoff.js';
 import { gitStatus, gitDiff, publicStatus, workspaceDir } from './gitdiff.js';
 import { checkNewWorkspace, loadRuntime, saveRuntime, WS_NAME } from './workspaces.js';
-import { SEND_MAX, needsWarning, maskForMac, sendBytes } from './sendpane.js';
-import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
+import { SEND_MAX, maskForMac, sendBytes, sendTargets, secretMacPanes, macPanesText } from './sendpane.js';
+import { emptyLayout, sanitizeLayout, removePane, syncTargets } from '../public/layout.js';
 import { execute, runLine, sourceText, defaultOptions, commandNames } from './commands.js';
 import { BufferRing, BufferError, pastePlan } from './buffers.js';
 
@@ -383,6 +383,17 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     return { label: file === confFile ? path.basename(confFile) : arg, text: fs.readFileSync(file, 'utf8') };
   }
 
+  const infoOf = (id) => { const p = panes.get(id); return p ? p.info : null; };
+
+  // Writes to the panes a send reaches (sendTargets: the aimed pane first). -> how many took it;
+  // 0 when the aimed pane did not, and then nothing else is written.
+  function writeAll(targets, bytesFor) {
+    if (!panes.input(targets[0].id, bytesFor(targets[0]))) return 0;
+    let n = 1;
+    for (const t of targets.slice(1)) if (panes.input(t.id, bytesFor(t))) n++;
+    return n;
+  }
+
   const cmdCtx = {
     layout: () => layout,
     setLayout: (next) => {
@@ -390,7 +401,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       broadcast({ t: 'layout', layout });
     },
     panes: () => panes.list(),
-    pane: (id) => { const p = panes.get(id); return p ? p.info : null; },
+    pane: infoOf,
     spawn: ({ profile, workspace, cols, rows }) => panes.spawn({ profile, workspace, cols, rows, target: spawnTarget(workspace) }),
     closePane: (id) => panes.close(id),
     input: (id, bytes) => panes.input(id, bytes),
@@ -465,7 +476,11 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         reply(r.ok ? { t: 'scope-result', target: name, host, ok: true, via: r.via } : { t: 'scope-result', target: name, host, ok: false, why: r.why });
         return;
       }
-      case 'input': panes.input(msg.pane, msg.data); return;
+      case 'input':
+        // Typed keys (not scanned, like any typing). In a synchronized window (stage 11) they go to
+        // every pane of it, each once; panes.input skips exited and reconnecting panes.
+        for (const id of syncTargets(layout, msg.pane)) panes.input(id, msg.data);
+        return;
       case 'resize':
         try { panes.resize(msg.pane, msg.cols, msg.rows); } catch (err) { reply({ t: 'error', message: err.message }); }
         return;
@@ -564,13 +579,20 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         if (!text) { sent({ ok: false, error: 'nothing to send' }); return; }
         if (text.length > SEND_MAX) { sent({ ok: false, error: `too long (at most ${SEND_MAX} characters)` }); return; }
         const execute = msg.execute === true;
-        if (needsWarning(text, pane.info.host)) {
-          if (msg.mode === 'masked') text = maskForMac(text);
-          else if (msg.mode !== 'raw') { sent({ ok: false, warn: 'secret', host: pane.info.host, execute }); return; }
-          else log(`send-to-pane: unmasked text sent to [MAC] pane ${id} on request`);
+        // A synchronized window (stage 11): every live pane of it gets the text, and the [MAC]
+        // secret rule covers each [MAC] pane reached. 'masked' masks for [MAC] panes only.
+        const targets = sendTargets(layout, id, infoOf);
+        const mac = secretMacPanes(targets, text);
+        if (mac.length) {
+          if (msg.mode !== 'masked' && msg.mode !== 'raw') {
+            sent({ ok: false, warn: 'secret', host: pane.info.host, execute, ...(targets.length > 1 ? { mac, synced: targets.length } : {}) });
+            return;
+          }
+          if (msg.mode === 'raw') log(`send-to-pane: unmasked text sent to ${macPanesText(mac)} on request`);
         }
-        const ok = panes.input(id, sendBytes(text, { execute, bracketed: panes.bracketedPaste(id) }));
-        sent(ok ? { ok: true, chars: text.length, execute, host: pane.info.host } : { ok: false, error: `pane ${id} does not take input` });
+        const textFor = (t) => (msg.mode === 'masked' && mac.includes(t.id) ? maskForMac(text) : text);
+        const n = writeAll(targets, (t) => sendBytes(textFor(t), { execute, bracketed: panes.bracketedPaste(t.id) }));
+        sent(n ? { ok: true, chars: textFor(targets[0]).length, execute, host: pane.info.host, ...(targets.length > 1 ? { synced: n } : {}) } : { ok: false, error: `pane ${id} does not take input` });
         return;
       }
       case 'buffer-set': {
@@ -596,13 +618,19 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         if (st === 'exited' || st === 'reconnecting') { sent({ ok: false, error: `pane ${id} is ${st}` }); return; }
         const name = typeof msg.name === 'string' ? msg.name : undefined;
         const mode = msg.mode === 'masked' || msg.mode === 'raw' ? msg.mode : undefined;
-        const plan = pastePlan(buffers, { name, host: pane.info.host, mode, bracketed: panes.bracketedPaste(id) });
-        if (plan.warn) { sent({ ok: false, warn: 'secret', host: pane.info.host, execute: false, buffer: plan.name }); return; }
-        if (!plan.ok) { sent({ ok: false, error: plan.error }); return; }
-        if (plan.raw) log(`paste-buffer: unmasked ${plan.name} pasted into [MAC] pane ${id} on request`);
-        const ok = panes.input(id, plan.bytes);
-        if (ok && msg.delete === true) buffers.delete(plan.name);
-        sent(ok ? { ok: true, chars: plan.chars, execute: false, host: pane.info.host, buffer: plan.name } : { ok: false, error: `pane ${id} does not take input` });
+        // One plan per pane reached (stage 11: a synchronized window reaches every live pane of it).
+        const targets = sendTargets(layout, id, infoOf);
+        const plans = new Map(targets.map((t) => [t.id, pastePlan(buffers, { name, host: t.host, mode, bracketed: panes.bracketedPaste(t.id) })]));
+        const plan = plans.get(id);
+        const many = targets.length > 1;
+        if (!plan.ok && !plan.warn) { sent({ ok: false, error: plan.error }); return; }
+        const mac = [...plans].filter(([, x]) => x.warn).map(([k]) => k);
+        if (mac.length) { sent({ ok: false, warn: 'secret', host: pane.info.host, execute: false, buffer: plan.name, ...(many ? { mac, synced: targets.length } : {}) }); return; }
+        const raw = [...plans].filter(([, x]) => x.raw).map(([k]) => k);
+        if (raw.length) log(`paste-buffer: unmasked ${plan.name} pasted into ${macPanesText(raw)} on request`);
+        const n = writeAll(targets, (t) => plans.get(t.id).bytes);
+        if (n && msg.delete === true) buffers.delete(plan.name);
+        sent(n ? { ok: true, chars: plan.chars, execute: false, host: pane.info.host, buffer: plan.name, ...(many ? { synced: n } : {}) } : { ok: false, error: `pane ${id} does not take input` });
         return;
       }
       case 'workspace-add': {

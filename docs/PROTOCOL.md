@@ -13,7 +13,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | --- | --- | --- |
 | `list` | `req?` | Reply `panes` |
 | `spawn` | `profile?`, `workspace?`, `cols`, `rows`, `req?` | Start a pane. `cols` and `rows` are **required** so the PTY starts at the client's real size. Reply `spawned` or `error` |
-| `input` | `pane`, `data` (string) | Keystrokes for a pane. Clears `needs_input` |
+| `input` | `pane`, `data` (string) | Keystrokes for a pane. Clears `needs_input`. In a synchronized window (`sync: true`) every live pane of the window gets them |
 | `resize` | `pane`, `cols`, `rows` | **Mandatory** whenever the visible size changes; forwarded to ConPTY / the remote PTY. Clamped to 2..1000 |
 | `kill` | `pane` | Terminate the process; the pane stays listed as `exited` |
 | `close` | `pane` | Remove the pane (kills it first if still running) |
@@ -64,7 +64,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `gitdiff` | `workspace`, `ok`, `file`, `diff` (masked text, at most 256 kB), `truncated`, `note?` (secret file, untracked, binary); or `error` |
 | `workspaces` | `workspaces [{id, type, runtime?}]` - broadcast after an add or remove; never a folder |
 | `wsresult` | `action` (`add` / `remove`), `ok`, `name` or `error` |
-| `sent` | `pane`, `ok`, `chars`, `execute`, `host`; or `warn: "secret"` (a `[MAC]` target, nothing written yet); or `error`. Never echoes the text. A reply to `buffer-paste` adds `buffer` (the buffer's name), also with `warn` |
+| `sent` | `pane`, `ok`, `chars`, `execute`, `host`; or `warn: "secret"` (a `[MAC]` target, nothing written yet); or `error`. Never echoes the text. A reply to `buffer-paste` adds `buffer` (the buffer's name), also with `warn`. When the pane is in a synchronized window and the send reaches more than one pane: `synced` (panes reached; on success, panes that took it) and, with `warn`, `mac [paneId]` (see Synchronized panes) |
 | `buffers` | `buffers [BufferInfo]` - broadcast after any buffer change (set, delete, eviction) |
 | `buffer-saved` | `req`, `ok`, `name`, `size` (bytes); or `error` (empty, too big). Never the text |
 | `cmd-result` | `req`, `ok`, `output` (text, may be several lines) or `error` - redacted, at most 512 kB; `action?`, `mode?` (see choose-tree below) |
@@ -125,9 +125,14 @@ and broadcasts it back. Closing a pane prunes it on the hub, collapsing empty sp
 
 ```
 { windows: [Window], current: windowId | null, nextId }
-Window = { id, name, workspace, root: Node, active: paneId, zoom: bool }
+Window = { id, name, workspace, root: Node, active: paneId, zoom: bool, layout?: string, sync?: true }
 Node   = { pane: id } | { dir: "row" | "col", children: [Node], sizes: [fractions summing to 1] }
 ```
+
+`sync: true` (stage 11) means the window option `synchronize-panes` is on; the field is left out when
+it is off, and the hub's sanitizer keeps it only when it is exactly `true`. It travels with the layout
+like every other window field (`hello`, the `layout` broadcast, a client's `layout` proposal), so every
+client sees it. A window made by `break-pane` starts without it.
 
 `row` places children side by side (tmux `%`), `col` stacks them (tmux `"`). A pane the layout does not
 show yet (for example one started before the layout existed) is given a window of its own by the first
@@ -347,3 +352,38 @@ name and pane, never with the text.
 
 The browser never keeps a `set-buffer` / `setb` line in the `Ctrl+B :` history (`localStorage`
 `qmux.cmdhist`), and drops any such line it finds there.
+
+## Synchronized panes (stage 11)
+
+`set-window-option` / `setw [-u] [-t window] synchronize-panes [on|off]` sets the window's `sync`
+flag in the shared layout (no value toggles it, `-u` turns it off) and answers
+`synchronize-panes on|off for window <index> (<n> panes)`. `show-window-options` / `showw [-t window]
+[option]` prints `synchronize-panes on|off`. Any other window option is refused. `list-windows`
+appends `(synchronized)` to such a window.
+
+Fan-out happens on the hub, so every client agrees:
+
+- `input` for a pane of a synchronized window is written to every pane of that window, each exactly
+  once (the aimed pane first, then the window's other panes in layout order). Exited and reconnecting
+  panes are skipped (`panes.input` refuses them). Typed input is not scanned for secrets, the same as
+  typing into a single pane. A pane in a window without the flag gets its input alone, as before.
+- `send-to-pane`, `buffer-paste` and the commands `send-keys` / `paste-buffer` aimed at a pane of a
+  synchronized window reach the aimed pane (which must be live) and every other live pane of the
+  window. Each pane gets its own bytes: a paste is planned per pane (bracketed paste only where that
+  program asked for it).
+
+The `[MAC]` secret rule covers every pane a send reaches. If any `[MAC]` pane among them would get
+text `redact.js` masks, nothing is written to any pane: `send-to-pane` / `buffer-paste` answer `sent`
+with `warn: "secret"` plus `mac` (the ids of those `[MAC]` panes) and `synced` (how many panes the send
+reaches), and the browser shows the same Send masked / Send as is / Cancel sheet, naming those panes;
+`send-keys` / `paste-buffer` fail with `pane <id> is in a synchronized window with [MAC] pane <ids>
+...` unless `--mask` or `--raw` is given. With `mode: "masked"` / `--mask` the `[MAC]` panes get the
+masked text and the `[PC]` panes the text as is (the single-pane rule: a `[PC]` pane is never asked).
+With `mode: "raw"` / `--raw` the hub logs every `[MAC]` pane that got the unmasked text, never the
+text. A successful `sent` for a send that reached more than one pane adds `synced` (how many panes took
+it); a `cmd-result` says `sent to <n> synchronized panes` / `pasted into <n> synchronized panes`.
+
+The browser shows a `SYNC` chip in the status line for the current window and an `S` next to the
+window in the sidebar; a window that holds both `[PC]` and `[MAC]` panes shows `SYNC [PC+MAC]` (and
+`S!`) in the warning colour (`syncBadge` in `public/ui.js`). There is no default key; `bind S setw
+synchronize-panes` makes one.

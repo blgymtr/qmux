@@ -2,7 +2,8 @@
 // every operation returns a new state and never touches the one it was given.
 //
 // state  = { windows: [Window], current: windowId | null, nextId }
-// Window = { id, name, workspace, root: Node, active: paneId, zoom: bool }
+// Window = { id, name, workspace, root: Node, active: paneId, zoom: bool, layout?, sync? }
+//          sync: true while synchronize-panes is on (input to one pane reaches every pane).
 // Node   = { pane: id } | { dir: 'row' | 'col', children: [Node], sizes: [fractions summing to 1] }
 // 'row' puts children side by side (tmux "%"), 'col' stacks them (tmux '"').
 
@@ -373,6 +374,25 @@ export function joinPane(state, src, dst, dir, frac = 0.5) {
   return splitPane(removePane(state, src), dst, src, dir, frac);
 }
 
+// ---------------------------------------------------------------- stage 11: synchronize-panes
+
+// Window option synchronize-panes: on = true, off = false. The flag is left out when off.
+export function setSync(state, windowId, on) {
+  const s = clone(state);
+  const win = findWindow(s, windowId);
+  if (!win) throw new Error('no such window');
+  if (on) win.sync = true; else delete win.sync;
+  return s;
+}
+
+// The panes an input aimed at `pane` reaches: every pane of its window while the window is
+// synchronized (the aimed pane first, each pane once), else the pane alone.
+export function syncTargets(state, pane) {
+  const win = windowOfPane(state, pane);
+  if (!win || win.sync !== true) return [pane];
+  return [pane, ...leaves(win.root).filter((p) => p !== pane)];
+}
+
 function cleanNode(n, alive, seen, depth) {
   if (!n || typeof n !== 'object' || Array.isArray(n) || depth > MAX_DEPTH) return null;
   if ('pane' in n) {
@@ -418,6 +438,7 @@ export function sanitizeLayout(raw, alive) {
       active: ps.includes(w.active) ? w.active : ps[0],
       zoom: w.zoom === true && ps.length > 1,
       ...(LAYOUTS.includes(w.layout) ? { layout: w.layout } : {}),
+      ...(w.sync === true ? { sync: true } : {}),
     });
     maxId = Math.max(maxId, w.id);
   }

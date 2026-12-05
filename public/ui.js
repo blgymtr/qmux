@@ -108,6 +108,20 @@ export function hostTag(host) {
   return host === 'mac' ? 'MAC' : 'PC';
 }
 
+// synchronize-panes (stage 11): the badge for a window, or null when it is not synchronized.
+// A window that holds both [PC] and [MAC] panes gets a warning: every key reaches both machines.
+// hostOf(paneId) -> 'pc' | 'mac' | undefined. -> { text, short, cls: 'on' | 'warn', title }
+export function syncBadge(win, hostOf) {
+  if (!win || win.sync !== true) return null;
+  const ids = leaves(win.root);
+  const hosts = new Set(ids.map((id) => hostOf(id)).filter(Boolean));
+  const n = `${ids.length} pane${ids.length === 1 ? '' : 's'}`;
+  if (hosts.has('pc') && hosts.has('mac')) {
+    return { text: 'SYNC [PC+MAC]', short: 'S!', cls: 'warn', title: `synchronize-panes on: typing goes to all ${n}, on the PC and the Mac` };
+  }
+  return { text: 'SYNC', short: 'S', cls: 'on', title: `synchronize-panes on: typing goes to all ${n}` };
+}
+
 // ---------------------------------------------------------------- target and scope bar (stage 6)
 
 // MAC state for the top bar: the reverse tunnel when the hub runs one, else the [MAC] panes.

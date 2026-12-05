@@ -21,7 +21,7 @@ import { buildTree, treeText } from '../public/tree.js';
 import { redactText } from './redact.js';
 import { unmasked } from './interlock.js';
 import { maskKeyBlocks } from './gitdiff.js';
-import { cleanText, needsWarning, maskForMac } from './sendpane.js';
+import { cleanText, maskForMac, sendTargets, secretMacPanes, macPanesText } from './sendpane.js';
 import { CAPTURE_LINES } from './capture.js';
 import { BufferError, pastePlan } from './buffers.js';
 
@@ -263,7 +263,7 @@ def('list-windows', 'lsw', '[-t workspace]', { value: 't' }, (ctx, { flags }) =>
     if (flags.t !== undefined && w.workspace !== flags.t) return;
     const n = L.leaves(w.root).length;
     const title = w.name || (ctx.pane(w.active) || {}).title || '';
-    lines.push(`${i + b}: ${title}${w.id === lay.current ? '*' : ''}${w.zoom ? 'Z' : ''} (${n} pane${n === 1 ? '' : 's'}) [${w.workspace}] @${w.id}${w.layout ? ` ${w.layout}` : ''}`);
+    lines.push(`${i + b}: ${title}${w.id === lay.current ? '*' : ''}${w.zoom ? 'Z' : ''} (${n} pane${n === 1 ? '' : 's'}) [${w.workspace}] @${w.id}${w.layout ? ` ${w.layout}` : ''}${w.sync ? ' (synchronized)' : ''}`);
   });
   return lines.join('\n');
 });
@@ -445,24 +445,48 @@ def('join-pane', 'joinp', '[-h|-v] [-d] [-p percent] -s pane -t pane', { bool: '
   return `pane %${src} joined %${dst}`;
 });
 
+// Synchronize-panes (stage 11): a send aimed at a pane of a synchronized window reaches every live
+// pane of it, so the [MAC] secret rule covers every [MAC] pane it reaches: one secret anywhere and
+// the whole send needs --mask or --raw. --mask masks the text for [MAC] panes only; [PC] panes get
+// it as is, like a single [PC] pane always does.
+const reach = (ctx, id) => sendTargets(ctx.layout(), id, ctx.pane);
+
+function secretRefusal(id, mac, what, verb) {
+  const where = mac.length === 1 && mac[0] === id
+    ? `pane ${id} is [MAC]`
+    : `pane ${id} is in a synchronized window with ${macPanesText(mac)}`;
+  const v = verb === 'sent' ? 'send' : 'paste';
+  return `${where} and ${what} holds a secret (redact.js); nothing was ${verb}. Add --mask to ${v} it masked or --raw to ${v} it as is`;
+}
+
+// Writes bytes to every target. The aimed pane (the first) must take them; the others are best effort.
+function writeAll(ctx, targets, bytesFor) {
+  const [first, ...rest] = targets;
+  if (!ctx.input(first.id, bytesFor(first))) fail(`pane ${first.id} does not take input`);
+  let n = 1;
+  for (const t of rest) if (ctx.input(t.id, bytesFor(t))) n++;
+  return n;
+}
+
 def('send-keys', 'send', '[-l] [--mask|--raw] [-t pane] key ...', { bool: 'l', value: 't', long: ['mask', 'raw'], args: [1, Infinity] }, (ctx, { flags, args }) => {
   const id = paneTarget(ctx, flags.t);
-  const p = liveInput(ctx, id);
+  liveInput(ctx, id);
   const parts = args.map((a) => {
     const k = flags.l ? null : keyBytes(a);
     return k === null ? { text: a } : { key: k };
   });
   const text = parts.filter((x) => x.text !== undefined).map((x) => x.text).join(' ');
-  if (needsWarning(text, p.host)) {
-    if (flags.mask) {
-      for (const x of parts) if (x.text !== undefined) x.text = maskForMac(x.text);
-    } else if (flags.raw) ctx.log(`send-keys: unmasked text sent to [MAC] pane ${id} on request`);
-    else fail(`pane ${id} is [MAC] and the text holds a secret (redact.js); nothing was sent. Add --mask to send it masked or --raw to send it as is`);
+  const targets = reach(ctx, id);
+  const mac = secretMacPanes(targets, text);
+  if (mac.length) {
+    if (flags.raw && !flags.mask) ctx.log(`send-keys: unmasked text sent to ${macPanesText(mac)} on request`);
+    else if (!flags.mask) fail(secretRefusal(id, mac, 'the text', 'sent'));
   }
-  const bytes = parts.map((x) => (x.key !== undefined ? x.key : literal(x.text))).join('');
-  if (!bytes) fail('nothing to send');
-  if (!ctx.input(id, bytes)) fail(`pane ${id} does not take input`);
-  return '';
+  const bytesOf = (masked) => parts.map((x) => (x.key !== undefined ? x.key : literal(masked ? maskForMac(x.text) : x.text))).join('');
+  if (!bytesOf(false)) fail('nothing to send');
+  const masking = Boolean(flags.mask) && mac.length > 0;
+  const n = writeAll(ctx, targets, (t) => bytesOf(masking && mac.includes(t.id)));
+  return n > 1 ? `sent to ${n} synchronized panes` : '';
 });
 
 def('capture-pane', 'capturep', '[-p] [-S start] [-t pane]', { bool: 'pJe', value: 'StE' }, async (ctx, { flags }) => {
@@ -513,15 +537,20 @@ def('delete-buffer', 'deleteb', '[-b name]', { value: 'b' }, (ctx, { flags }) =>
 // asked for it. A buffer redact.js would mask goes into a [MAC] pane only with --mask or --raw.
 def('paste-buffer', 'pasteb', '[-d] [-b name] [--mask|--raw] [-t pane]', { bool: 'dp', value: 'bt', long: ['mask', 'raw'] }, (ctx, { flags }) => {
   const id = paneTarget(ctx, flags.t);
-  const p = liveInput(ctx, id);
+  liveInput(ctx, id);
   const mode = flags.mask ? 'masked' : flags.raw ? 'raw' : undefined;
-  const plan = pastePlan(ctx.buffers, { name: flags.b, host: p.host, mode, bracketed: Boolean(ctx.bracketedPaste?.(id)) });
-  if (plan.warn) fail(`pane ${id} is [MAC] and ${plan.name} holds a secret (redact.js); nothing was pasted. Add --mask to paste it masked or --raw to paste it as is`);
-  if (!plan.ok) fail(plan.error);
-  if (plan.raw) ctx.log(`paste-buffer: unmasked ${plan.name} pasted into [MAC] pane ${id} on request`);
-  if (!ctx.input(id, plan.bytes)) fail(`pane ${id} does not take input`);
+  // One plan per pane reached (a synchronized window reaches them all): host and bracketed paste
+  // differ per pane. Any [MAC] pane with a secret holds the whole paste back.
+  const plans = new Map(reach(ctx, id).map((t) => [t.id, pastePlan(ctx.buffers, { name: flags.b, host: t.host, mode, bracketed: Boolean(ctx.bracketedPaste?.(t.id)) })]));
+  const plan = plans.get(id);
+  if (!plan.ok && !plan.warn) fail(plan.error);
+  const warned = [...plans].filter(([, x]) => x.warn).map(([k]) => k);
+  if (warned.length) fail(secretRefusal(id, warned, plan.name, 'pasted'));
+  const raw = [...plans].filter(([, x]) => x.raw).map(([k]) => k);
+  if (raw.length) ctx.log(`paste-buffer: unmasked ${plan.name} pasted into ${macPanesText(raw)} on request`);
+  const n = writeAll(ctx, [...plans.keys()].map((k) => ({ id: k })), (t) => plans.get(t.id).bytes);
   if (flags.d) ctx.buffers.delete(plan.name);
-  return '';
+  return n > 1 ? `pasted into ${n} synchronized panes` : '';
 });
 
 // choose-buffer: the browser opens its buffer list (Ctrl+B #); the CLI prints the list.
@@ -544,6 +573,33 @@ def('show-options', 'show', '[-g] [option]', { bool: 'gv', args: [0, 1] }, (ctx,
   const names = args.length ? args : Object.keys(OPTIONS);
   for (const n of names) if (!Object.hasOwn(OPTIONS, n)) fail(`unknown option: ${n.slice(0, 40)}`);
   return names.map((n) => `${n} ${ctx.options[n]}`).join('\n');
+});
+
+// Window options (stage 11). They live on the window in the shared layout, so every client sees
+// them. synchronize-panes: input to one pane of the window goes to every live pane of it (the hub
+// fans it out); send-keys / paste-buffer / send-to-pane follow the [MAC] secret rule for all of them.
+export const WINDOW_OPTIONS = ['synchronize-panes'];
+const windowOption = (name) => (WINDOW_OPTIONS.includes(name) ? name : fail(`unknown or unsafe window option: ${String(name).slice(0, 40)} (allowed: ${WINDOW_OPTIONS.join(', ')})`));
+const windowIndex = (ctx, w) => ctx.layout().windows.findIndex((x) => x.id === w.id) + baseIndex(ctx);
+
+def('set-window-option', 'setw', '[-u] [-t window] option [on|off]', { bool: 'qu', value: 't', args: [1, 2] }, (ctx, { flags, args }) => {
+  windowOption(args[0]);
+  const w = windowTarget(ctx, flags.t);
+  const v = args[1];
+  let on;
+  if (flags.u) on = false;
+  else if (v === undefined) on = w.sync !== true; // no value: toggle, like tmux for on/off options
+  else if (v === 'on' || v === 'off') on = v === 'on';
+  else fail('synchronize-panes must be on or off');
+  ctx.setLayout(L.setSync(ctx.layout(), w.id, on));
+  const n = L.leaves(w.root).length;
+  return `synchronize-panes ${on ? 'on' : 'off'} for window ${windowIndex(ctx, w)} (${n} pane${n === 1 ? '' : 's'})`;
+});
+
+def('show-window-options', 'showw', '[-t window] [option]', { bool: 'gv', value: 't', args: [0, 1] }, (ctx, { flags, args }) => {
+  const names = args.length ? [windowOption(args[0])] : WINDOW_OPTIONS;
+  const w = windowTarget(ctx, flags.t);
+  return names.map((n) => `${n} ${w.sync === true ? 'on' : 'off'}`).join('\n');
 });
 
 def('bind-key', 'bind', '[-T prefix] key command [arguments]', { bool: 'r', value: 'T', args: [2, Infinity] }, (ctx, { flags, args }) => {

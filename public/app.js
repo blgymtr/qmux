@@ -6,7 +6,7 @@ import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_KEY_HELP, COPY_HELP, TREE_HE
 import * as T from './tree.js';
 import * as CM from './copymode.js';
 import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState, showTargetBar,
-  sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel } from './ui.js';
+  sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel, syncBadge } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -118,6 +118,7 @@ const el = (tag, cls, text) => {
 };
 const titleOf = (id) => { const p = state.panes.get(id); return p ? p.info.title : ''; };
 const currentWin = () => L.currentWindow(state.layout);
+const hostOfPane = (id) => { const p = state.panes.get(id); return p ? p.info.host : undefined; };
 const activePane = () => { const w = currentWin(); return w ? state.panes.get(w.active) : null; };
 
 // ---------------------------------------------------------------- terminals
@@ -371,6 +372,8 @@ function renderTree() {
       if (ids.some((id) => { const p = state.panes.get(id); return p && p.info.state === 'needs_input'; })) wr.classList.add('alert');
       wr.append(el('span', 'idx', String(index + baseIndex())), el('span', 'label', windowLabel(win, titleOf)));
       if (win.zoom) wr.append(el('span', 'zoomed', 'Z'));
+      const sync = syncBadge(win, hostOfPane);
+      if (sync) { const s = el('span', `synced ${sync.cls}`, sync.short); s.title = sync.title; wr.append(s); }
       wr.title = 'Click to show, double-click to rename';
       wr.addEventListener('click', () => { commitLayout(L.selectWindow(state.layout, win.id)); focusActive(true); });
       wr.addEventListener('dblclick', () => {
@@ -502,6 +505,11 @@ function toggleWorkspaceForm(open = !$('ws-form-host').hasChildNodes()) {
 
 function renderStatus() {
   $('windows').textContent = state.layout.windows.length ? statusWindows(state.layout, titleOf, 24, baseIndex()) : '-';
+  // synchronize-panes (stage 11): the current window's badge; a [PC]+[MAC] window warns.
+  const sync = syncBadge(currentWin(), hostOfPane);
+  const chip = $('chip-sync');
+  chip.hidden = !sync;
+  if (sync) { chip.textContent = sync.text; chip.className = `chip ${sync.cls}`; chip.title = sync.title; }
   $('chip-prefix').hidden = !state.prefix.armed;
   $('chip-copy').hidden = state.copy === null;
   $('chip-search').hidden = state.searching === null;
@@ -1456,9 +1464,14 @@ function confirmSecretSend(msg) {
   cancel.addEventListener('click', () => { state.sendPending = null; hideSheet(); });
   const actions = el('div', 'actions');
   actions.append(masked, raw, cancel);
+  // A synchronized window (stage 11): the send reaches every pane of it; name each [MAC] pane.
+  const mac = Array.isArray(msg.mac) ? msg.mac.filter(Number.isInteger) : [];
+  const where = msg.synced > 1
+    ? `pane ${msg.pane} and the other panes of its synchronized window (${msg.synced} panes; [MAC]: ${mac.map((id) => `pane ${id}`).join(', ') || '-'})`
+    : `pane ${msg.pane} [MAC]`;
   showSheet([el('h2', '', 'secret in the text'),
-    el('p', 'warn', `${p.t === 'buffer-paste' ? `Paste buffer ${msg.buffer || ''}` : 'The text'} for pane ${msg.pane} [MAC] holds something redact.js masks (a token, key or secret header).`),
-    el('p', '', 'Secrets stay on the PC by default. "Send masked" replaces them with ****.'), actions]);
+    el('p', 'warn', `${p.t === 'buffer-paste' ? `Paste buffer ${msg.buffer || ''}` : 'The text'} for ${where} holds something redact.js masks (a token, key or secret header).`),
+    el('p', '', `Secrets stay on the PC by default. "Send masked" replaces them with ****${msg.synced > 1 ? ' in the [MAC] panes; [PC] panes get the text as is' : ''}.`), actions]);
   masked.focus();
 }
 
@@ -1893,9 +1906,12 @@ function onMessage(msg) {
     case 'sent':
       if (msg.warn === 'secret') { confirmSecretSend(msg); break; }
       if (msg.ok) state.sendPending = null;
-      if (msg.buffer) flash(`pasted ${msg.buffer} (${msg.chars} char${msg.chars === 1 ? '' : 's'}) into pane ${msg.pane} (no Enter)`);
-      else if (!msg.ok && state.sendPending && state.sendPending.t === 'buffer-paste') { state.sendPending = null; flash(`paste failed: ${msg.error}`); }
-      else flash(msg.ok ? `sent ${msg.chars} char${msg.chars === 1 ? '' : 's'} to pane ${msg.pane}${msg.execute ? ' and pressed Enter' : ' (no Enter)'}` : `send failed: ${msg.error}`);
+      {
+        const also = msg.synced > 1 ? ` and ${msg.synced - 1} synchronized pane${msg.synced === 2 ? '' : 's'}` : '';
+        if (msg.buffer) flash(`pasted ${msg.buffer} (${msg.chars} char${msg.chars === 1 ? '' : 's'}) into pane ${msg.pane}${also} (no Enter)`);
+        else if (!msg.ok && state.sendPending && state.sendPending.t === 'buffer-paste') { state.sendPending = null; flash(`paste failed: ${msg.error}`); }
+        else flash(msg.ok ? `sent ${msg.chars} char${msg.chars === 1 ? '' : 's'} to pane ${msg.pane}${also}${msg.execute ? ' and pressed Enter' : ' (no Enter)'}` : `send failed: ${msg.error}`);
+      }
       break;
     case 'buffers':
       state.buffers = Array.isArray(msg.buffers) ? msg.buffers : [];

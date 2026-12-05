@@ -6,6 +6,7 @@
 import { redactText } from './redact.js';
 import { unmasked } from './interlock.js';
 import { maskKeyBlocks } from './gitdiff.js';
+import { syncTargets } from '../public/layout.js';
 
 export const SEND_MAX = 16 * 1024;
 const PASTE_START = '\x1b[200~';
@@ -23,6 +24,29 @@ export function needsWarning(text, host) {
 
 export function maskForMac(text) {
   return redactText(maskKeyBlocks(text));
+}
+
+// Synchronize-panes (stage 11): the panes a send aimed at pane `id` reaches, as [{ id, host }].
+// The aimed pane first (the caller has checked it); while its window is synchronized, every other
+// live pane of the window too (exited and reconnecting panes are skipped). infoOf(id) -> info | null.
+export function sendTargets(layout, id, infoOf) {
+  const out = [];
+  for (const p of syncTargets(layout, id)) {
+    const info = infoOf(p);
+    if (p !== id && (!info || info.state === 'exited' || info.state === 'reconnecting')) continue;
+    out.push({ id: p, host: info ? info.host : undefined });
+  }
+  return out;
+}
+
+// The [MAC] panes among `targets` that would get text redact.js masks.
+export function secretMacPanes(targets, text) {
+  return targets.filter((t) => needsWarning(text, t.host)).map((t) => t.id);
+}
+
+// "[MAC] pane 3" / "[MAC] panes 3, 5", for messages and log lines.
+export function macPanesText(ids) {
+  return ids.length === 1 ? `[MAC] pane ${ids[0]}` : `[MAC] panes ${ids.join(', ')}`;
 }
 
 // The bytes written to the target pane.

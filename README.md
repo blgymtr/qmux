@@ -197,6 +197,28 @@ paste when the program asked for it (else its lines are joined with spaces). A b
 secret goes into a `[MAC]` pane only after you pick **Send masked** or **Send as is** (or `Cancel`),
 the same sheet as send-to-pane; the CLI and the prompt need `--mask` or `--raw`.
 
+#### Synchronized panes (`synchronize-panes`)
+
+`Ctrl+B :` `setw synchronize-panes` (or `qmux setw synchronize-panes on`) turns tmux's window option
+on for the current window: whatever you type into one of its panes goes to every live pane of that
+window (exited and reconnecting panes are skipped). Run it again (no value) to toggle it off, or give
+`on` / `off`; `-t` names another window. The flag lives on the window in the shared layout, so every
+page sees it. The status line shows a green **SYNC** chip for the current window, and the sidebar an
+`S` next to the window. A window that holds both `[PC]` and `[MAC]` panes shows **SYNC [PC+MAC]** in
+the warning colour (and `S!` in the sidebar): every key then reaches both machines.
+
+There is no default key (tmux has none either); bind one if you like, for example
+`bind S setw synchronize-panes`.
+
+Typed keys are not scanned for secrets, the same as typing into a single pane. Text that qmux writes
+for you is: `send-keys`, `paste-buffer` (`Ctrl+B ]`, `Ctrl+B #` and the commands) and send-to-pane
+aimed at a pane of a synchronized window reach every live pane of it, and if any `[MAC]` pane among
+them would get text that `redact.js` masks, the whole send waits for one choice: **Send masked**,
+**Send as is** or **Cancel** in the page, `--mask` or `--raw` in the CLI and the prompt. Nothing is
+written to any pane before that choice. **Send masked** / `--mask` masks the text for the `[MAC]`
+panes only; the `[PC]` panes get it as is, the same as a single `[PC]` pane always does. **Send as is**
+/ `--raw` is logged on the hub with every `[MAC]` pane that got the unmasked text (never the text).
+
 ### Commands: `Ctrl+B :`, the `qmux` CLI and `qmux.conf`
 
 One engine (`src/commands.js`) runs tmux-style commands from three places, with the same rules:
@@ -217,6 +239,8 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
   qmux set-buffer "ls -la"
   qmux list-buffers
   qmux paste-buffer -t 3
+  qmux setw synchronize-panes on
+  qmux show-window-options
   ```
 
   `qmux` without arguments (or with `--port` / `--no-open` / `--run-dir`) still starts the hub. The CLI
@@ -242,7 +266,9 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
 `show-options`, `bind-key`, `unbind-key`, `source-file`, `choose-tree`, and the paste-buffer commands
 `list-buffers` (`lsb`), `show-buffer` (`showb`) `[-b name]`, `set-buffer` (`setb`) `[-a] [-b name] data`,
 `paste-buffer` (`pasteb`) `[-d] [-b name] [--mask|--raw] [-t pane]`, `delete-buffer` (`deleteb`)
-`[-b name]` and `choose-buffer`. Panes are named by id (`3` or `%3`), windows by index (`1`, `:1`) or
+`[-b name]` and `choose-buffer`, and the window options `set-window-option` (`setw`)
+`[-u] [-t window] synchronize-panes [on|off]` and `show-window-options` (`showw`) `[-t window] [option]`.
+`list-windows` marks a synchronized window with `(synchronized)`. Panes are named by id (`3` or `%3`), windows by index (`1`, `:1`) or
 `@id`. `choose-tree [-s|-w]` opens the tree of `Ctrl+B s` / `w` from the prompt or a bound key; from
 the CLI (`qmux choose-tree`) it prints the tree as text. `choose-buffer` likewise opens the list of
 `Ctrl+B #` in the page and prints the list in the CLI. Without `-b` a buffer command takes the newest
@@ -263,6 +289,10 @@ Safety rules:
   buffer `redact.js` would mask unless `--mask` or `--raw` (logged, without the text) is given.
   `set-buffer` lines are never saved in the prompt's history (`localStorage`), however the command
   word is quoted.
+- **Window options:** `synchronize-panes` is the only one; anything else is refused. In a synchronized
+  window `send-keys`, `paste-buffer` and send-to-pane apply the `[MAC]` rule above to every `[MAC]` pane
+  they reach: one secret for any of them refuses the whole send unless `--mask` (masked for `[MAC]`
+  panes, as is for `[PC]` panes) or `--raw` (logged with every `[MAC]` pane it reached) is given.
 - **The choose-tree preview** is built on the hub from the pane's screen rows only, masked
   (`redact.js` plus private keys, even one whose first line scrolled off), at most 8 kB, and at most one
   request per page every 150 ms. Unmasked text never reaches the page.
