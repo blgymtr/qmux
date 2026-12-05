@@ -1,7 +1,11 @@
-// qmux browser client (stage 3): xterm.js panes fed by the hub.
-// The hub owns every pane; this page only renders, sends keystrokes and asks for sizes.
-// Authentication rides on the HttpOnly cookie set by the hub.
-const { Terminal, FitAddon, Unicode11Addon } = window;
+// qmux browser client (stage 4): sidebar, split stage, drawer, tmux keys.
+// The hub owns every pane and the shared window layout; this page renders them, sends keystrokes,
+// asks for sizes and proposes layout changes. Authentication rides on the HttpOnly cookie set by the hub.
+import * as L from './layout.js';
+import { PrefixHandler, KEY_HELP, COPY_HELP, copyModeKey } from './keys.js';
+import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag } from './ui.js';
+
+const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
 
 const THEME = {
@@ -12,12 +16,51 @@ const THEME = {
   brightBlack: '#6b5d52', brightRed: '#ff8a70', brightGreen: '#b8dc85', brightYellow: '#ffd77a',
   brightBlue: '#92c1ec', brightMagenta: '#dba8ea', brightCyan: '#86dcd2', brightWhite: '#fff5e8',
 };
+const SEARCH_DECOR = {
+  matchBackground: '#5a3d1f', matchBorder: '#8a5a2a', matchOverviewRuler: '#f2a65a',
+  activeMatchBackground: '#f2a65a', activeMatchBorder: '#ffd77a', activeMatchColorOverviewRuler: '#ffd77a',
+};
+const ICONS = {
+  zoom: '<svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>',
+  row: '<svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 2.5v11"/></svg>',
+  col: '<svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 8h12"/></svg>',
+  close: '<svg viewBox="0 0 16 16"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>',
+};
 
-const state = { ws: null, retry: 0, panes: new Map(), active: null, req: 0, wantFocus: new Set() };
+const state = {
+  ws: null, retry: 0, detached: false, version: '',
+  panes: new Map(),            // id -> pane view
+  layout: L.emptyLayout(),     // shared with every client through the hub
+  catalog: { profiles: [], workspaces: [], defaults: {} },
+  req: 0, pending: new Map(),  // spawn req -> what to do with the new pane
+  sizeReq: new Map(),          // pane id -> size asked for and not yet confirmed
+  prefix: new PrefixHandler('C-b'),
+  copy: null,                  // pane id in copy mode
+  searching: null,             // pane id whose search bar is open
+  ask: null,                   // { text, yes } waiting for y / n
+  drag: null,                  // gutter drag in progress
+  queued: null,                // layout from the hub that arrived during a drag
+  drawerOpen: localStorage.getItem('qmux.drawer') !== '0',
+  drawerTab: {},
+  focused: null,
+  msgTimer: null,
+};
 
 function send(obj) {
   if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(obj));
 }
+
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const titleOf = (id) => { const p = state.panes.get(id); return p ? p.info.title : ''; };
+const currentWin = () => L.currentWindow(state.layout);
+const activePane = () => { const w = currentWin(); return w ? state.panes.get(w.active) : null; };
+
+// ---------------------------------------------------------------- terminals
 
 // Terminal queries are answered once, by the hub. The browser copy stays silent,
 // otherwise every attached client would send its own answer as keystrokes.
@@ -35,40 +78,92 @@ function muteQueries(term) {
   for (const n of [4, 10, 11, 12]) p.registerOscHandler(n, (data) => data.includes('?')); // colour queries
 }
 
+function toolButton(icon, title, onClick, extra = '') {
+  const b = el('button', extra);
+  b.type = 'button';
+  b.title = title;
+  b.innerHTML = ICONS[icon];
+  b.addEventListener('click', (ev) => { ev.stopPropagation(); onClick(); });
+  return b;
+}
+
 function ensurePane(info) {
   let pane = state.panes.get(info.id);
-  if (pane) { pane.info = info; return pane; }
-  const el = document.createElement('div');
-  el.className = 'pane';
-  $('panes').appendChild(el);
+  if (pane) { pane.info = info; updateHead(pane); return pane; }
+  const id = info.id;
+  const slot = el('div', 'slot off');
+  const card = el('div', 'card');
+  const head = el('div', 'card-head');
+  const host = el('span', `host ${info.host}`, hostTag(info.host));
+  const dot = el('span', 'dot');
+  const title = el('span', 'title');
+  const size = el('span', 'size');
+  const tools = el('span', 'tools');
+  tools.append(
+    toolButton('zoom', 'Zoom in / out (prefix z)', () => { selectPane(id); command({ cmd: 'zoom' }); }),
+    toolButton('row', 'Split left / right (prefix %)', () => splitFrom(id, 'row')),
+    toolButton('col', 'Split top / bottom (prefix ")', () => splitFrom(id, 'col')),
+    toolButton('close', 'Close the pane (prefix x)', () => askClose(id), 'danger'),
+  );
+  head.append(host, dot, title, size, tools);
+  const body = el('div', 'card-body');
+  const termHost = el('div', 'term-host');
+  body.append(termHost);
+  card.append(head, body);
+  slot.append(card);
+  $('cards').append(slot);
+
   const term = new Terminal({
     cols: info.cols, rows: info.rows, scrollback: 5000, allowProposedApi: true, theme: THEME,
     fontFamily: '"Cascadia Mono", Consolas, Menlo, "SF Mono", monospace', fontSize: 14, cursorBlink: true,
   });
   const fit = new FitAddon.FitAddon();
+  const search = new SearchAddon.SearchAddon();
   term.loadAddon(fit);
+  term.loadAddon(search);
   term.loadAddon(new Unicode11Addon.Unicode11Addon());
   term.unicode.activeVersion = '11';
   muteQueries(term);
-  term.open(el);
-  term.onData((data) => send({ t: 'input', pane: info.id, data }));
-  pane = { info, term, fit, el };
-  state.panes.set(info.id, pane);
-  if (state.active === null) activate(info.id);
+  term.open(termHost);
+  term.onData((data) => { if (state.copy !== id) send({ t: 'input', pane: id, data }); });
+
+  // Clicking a pane makes it the active one; a mouse selection is copied as soon as it ends.
+  card.addEventListener('pointerdown', () => { if (!currentWin() || currentWin().active !== id) selectPane(id); }, true);
+  body.addEventListener('mouseup', () => setTimeout(() => {
+    if (term.hasSelection()) copyText(term.getSelection());
+  }, 0));
+
+  pane = { id, info, term, fit, search, slot, card, head: { host, dot, title, size }, body, bar: null, exitNote: null };
+  state.panes.set(id, pane);
+  updateHead(pane);
   return pane;
+}
+
+function updateHead(pane) {
+  const { info, head } = pane;
+  head.host.className = `host ${info.host}`;
+  head.host.textContent = hostTag(info.host);
+  head.dot.className = `dot ${info.state}`;
+  head.dot.title = info.state + (info.state === 'exited' ? ` (${info.exitCode})` : '');
+  head.title.textContent = info.title;
+  head.title.title = `${info.title} - ${info.profile} in ${info.workspace} (${info.workspaceType})`;
+  head.size.textContent = `${info.cols}x${info.rows}`;
+  pane.card.classList.toggle('alert', info.state === 'needs_input');
+  if (info.state === 'exited' && !pane.exitNote) {
+    pane.exitNote = el('div', 'exit-note', `exited (${info.exitCode}) - prefix x closes`);
+    pane.body.append(pane.exitNote);
+  }
 }
 
 function dropPane(id) {
   const pane = state.panes.get(id);
   if (!pane) return;
+  if (state.copy === id) state.copy = null;
+  if (state.searching === id) state.searching = null;
   pane.term.dispose();
-  pane.el.remove();
+  pane.slot.remove();
   state.panes.delete(id);
-  if (state.active === id) {
-    state.active = null;
-    const next = [...state.panes.keys()].pop();
-    if (next !== undefined) activate(next);
-  }
+  state.sizeReq.delete(id);
 }
 
 function applySize(pane, cols, rows) {
@@ -77,93 +172,579 @@ function applySize(pane, cols, rows) {
   }
 }
 
-// Asks the hub to size the active pane to this window. The hub decides; every client follows.
-function fitActive() {
-  const pane = state.panes.get(state.active);
-  if (!pane || pane.info.state === 'exited') return;
-  const dims = pane.fit.proposeDimensions();
-  if (!dims || !dims.cols || !dims.rows) return;
-  if (dims.cols !== pane.info.cols || dims.rows !== pane.info.rows) {
-    send({ t: 'resize', pane: pane.info.id, cols: dims.cols, rows: dims.rows });
+// ---------------------------------------------------------------- sizing
+// Fit runs only after something local changed the space a pane has: layout, window size,
+// drawer, gutter drag, zoom, hello. Never in reply to a 'pane' size update, or two clients
+// of different sizes would resize each other forever.
+
+let fitFrame = 0;
+function scheduleFit() {
+  cancelAnimationFrame(fitFrame);
+  fitFrame = requestAnimationFrame(fitVisible);
+}
+
+function fitVisible() {
+  const win = currentWin();
+  if (!win) return;
+  for (const r of stageRects(win).panes) {
+    const pane = state.panes.get(r.pane);
+    if (!pane) continue;
+    const want = resizeRequest(pane.fit.proposeDimensions(), pane.info, state.sizeReq.get(r.pane));
+    if (!want) continue;
+    state.sizeReq.set(r.pane, want);
+    send({ t: 'resize', pane: r.pane, ...want });
   }
 }
 
-function activate(id) {
-  state.active = id;
-  for (const [pid, p] of state.panes) p.el.classList.toggle('active', pid === id);
-  const pane = state.panes.get(id);
-  if (pane) { pane.term.focus(); requestAnimationFrame(fitActive); }
-  render();
+// Rough size of the whole stage in cells, for a pane that gets a new window.
+function stageCells() {
+  const box = $('cards').getBoundingClientRect();
+  for (const pane of state.panes.values()) {
+    const w = pane.term.element && pane.term.element.parentElement;
+    if (!w || !w.clientWidth || !pane.term.cols) continue;
+    const cw = w.clientWidth / pane.term.cols;
+    const ch = w.clientHeight / pane.term.rows;
+    if (!cw || !ch) continue;
+    return { cols: Math.max(20, Math.floor((box.width - 24) / cw)), rows: Math.max(5, Math.floor((box.height - 40) / ch)) };
+  }
+  return { cols: Math.max(40, Math.floor((box.width - 24) / 8.4)), rows: Math.max(10, Math.floor((box.height - 40) / 17)) };
 }
+
+// ---------------------------------------------------------------- layout changes
+
+function commitLayout(next) {
+  state.layout = next;
+  render();
+  scheduleFit();
+  send({ t: 'layout', layout: next });
+}
+
+function selectPane(id) {
+  if (!L.windowOfPane(state.layout, id)) return;
+  commitLayout(L.selectPane(state.layout, id));
+  focusActive(true);
+}
+
+function newWindow(workspace) {
+  const req = ++state.req;
+  const ws = workspace || state.catalog.defaults.workspace;
+  state.pending.set(req, { kind: 'window', workspace: ws });
+  send({ t: 'spawn', req, profile: $('profile').value || state.catalog.defaults.profile, workspace: ws, ...stageCells() });
+}
+
+function splitFrom(id, dir) {
+  const target = state.panes.get(id);
+  if (!target) return;
+  const req = ++state.req;
+  state.pending.set(req, { kind: 'split', target: id, dir });
+  send({ t: 'spawn', req, profile: target.info.profile, workspace: target.info.workspace, ...splitSize(target.info.cols, target.info.rows, dir) });
+}
+
+function placeSpawned(entry, info) {
+  if (entry && entry.kind === 'split' && L.windowOfPane(state.layout, entry.target)) {
+    return L.splitPane(state.layout, entry.target, info.id, entry.dir);
+  }
+  return L.addWindow(state.layout, { pane: info.id, workspace: info.workspace });
+}
+
+function askClose(id) {
+  const pane = state.panes.get(id);
+  if (!pane) return;
+  if (pane.info.state === 'exited') { send({ t: 'close', pane: id }); return; }
+  ask(`close pane ${id} (${pane.info.title})? y/n`, () => send({ t: 'close', pane: id }));
+}
+
+// ---------------------------------------------------------------- rendering
 
 function render() {
-  const tabs = $('tabs');
-  tabs.replaceChildren();
-  for (const { info } of state.panes.values()) {
-    const tab = document.createElement('button');
-    tab.className = 'tab' + (info.id === state.active ? ' active' : '');
-    tab.title = `${info.profile} in ${info.workspace} (${info.workspaceType})`;
-    const host = document.createElement('span');
-    host.className = `host ${info.host}`;
-    host.textContent = info.host === 'mac' ? 'MAC' : 'PC';
-    const dot = document.createElement('span');
-    dot.className = `dot ${info.state}`;
-    dot.title = info.state + (info.state === 'exited' ? ` (${info.exitCode})` : '');
-    const title = document.createElement('span');
-    title.className = 'title';
-    title.textContent = info.title;
-    const close = document.createElement('span');
-    close.className = 'close';
-    close.textContent = 'x';
-    close.title = 'Close pane';
-    close.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      if (info.state === 'exited' || confirm(`Close "${info.title}"? The process will be stopped.`)) {
-        send({ t: 'close', pane: info.id });
+  renderTree();
+  renderStage();
+  renderStatus();
+  renderDrawer();
+}
+
+function renderTree() {
+  const tree = $('tree');
+  tree.replaceChildren();
+  const { layout, catalog } = state;
+  const wsIds = catalog.workspaces.map((w) => w.id);
+  for (const w of layout.windows) if (w.workspace && !wsIds.includes(w.workspace)) wsIds.push(w.workspace);
+  for (const wsId of wsIds) {
+    const meta = catalog.workspaces.find((w) => w.id === wsId) || { id: wsId, type: 'general' };
+    const box = el('div', 'ws');
+    const row = el('div', 'ws-row');
+    const add = el('button', 'icon add', '+');
+    add.title = `New window in ${wsId}`;
+    add.addEventListener('click', () => newWindow(wsId));
+    row.append(el('span', 'ws-name', wsId), el('span', `ws-type ${meta.type}`, meta.type), el('span', 'grow'), add);
+    box.append(row);
+    layout.windows.forEach((win, index) => {
+      if (win.workspace !== wsId) return;
+      const ids = L.leaves(win.root);
+      const wr = el('button', 'win-row' + (win.id === layout.current ? ' current' : ''));
+      wr.type = 'button';
+      if (ids.some((id) => { const p = state.panes.get(id); return p && p.info.state === 'needs_input'; })) wr.classList.add('alert');
+      wr.append(el('span', 'idx', String(index)), el('span', 'label', windowLabel(win, titleOf)));
+      if (win.zoom) wr.append(el('span', 'zoomed', 'Z'));
+      wr.title = 'Click to show, double-click to rename';
+      wr.addEventListener('click', () => { commitLayout(L.selectWindow(state.layout, win.id)); focusActive(true); });
+      wr.addEventListener('dblclick', () => {
+        const name = prompt('Window name (empty = follow the pane title)', win.name || '');
+        if (name !== null) commitLayout(L.renameWindow(state.layout, win.id, name.trim()));
+      });
+      box.append(wr);
+      if (ids.length > 1) {
+        for (const id of ids) {
+          const p = state.panes.get(id);
+          if (!p) continue;
+          const pr = el('button', 'pane-row' + (id === win.active ? ' active' : ''));
+          pr.type = 'button';
+          pr.append(el('span', `host ${p.info.host}`, hostTag(p.info.host)), el('span', `dot ${p.info.state}`), el('span', 'label', p.info.title));
+          pr.addEventListener('click', () => selectPane(id));
+          box.append(pr);
+        }
       }
     });
-    tab.append(host, dot, title, close);
-    tab.addEventListener('click', () => activate(info.id));
-    tabs.appendChild(tab);
+    tree.append(box);
   }
-  $('empty').hidden = state.panes.size > 0;
-  const cur = state.panes.get(state.active);
-  $('current').textContent = cur
-    ? `${cur.info.host === 'mac' ? '[MAC]' : '[PC]'} ${cur.info.title} - ${cur.info.state} - ${cur.info.cols}x${cur.info.rows}`
-    : '-';
+  $('side-sub').textContent = `${state.panes.size} pane${state.panes.size === 1 ? '' : 's'}`;
 }
 
-function spawn() {
-  const req = ++state.req;
-  state.wantFocus.add(req);
-  const probe = state.panes.get(state.active);
-  const dims = probe && probe.fit.proposeDimensions();
-  send({
-    t: 'spawn', req, profile: $('profile').value, workspace: $('workspace').value,
-    cols: (dims && dims.cols) || 100, rows: (dims && dims.rows) || 30,
-  });
+const pct = (f) => `${(f * 100).toFixed(4)}%`;
+
+function placeSlots(win) {
+  const rects = stageRects(win);
+  const shown = new Set();
+  for (const r of rects.panes) {
+    const pane = state.panes.get(r.pane);
+    if (!pane) continue;
+    shown.add(r.pane);
+    const s = pane.slot.style;
+    pane.slot.classList.remove('off');
+    s.left = pct(r.x); s.top = pct(r.y); s.width = pct(r.w); s.height = pct(r.h);
+  }
+  for (const [id, pane] of state.panes) {
+    if (!shown.has(id)) { pane.slot.classList.add('off'); pane.slot.removeAttribute('style'); }
+    pane.card.classList.toggle('active', !!win && win.active === id);
+  }
+  return rects;
 }
 
-function fillSelect(sel, items, value, label) {
-  sel.replaceChildren(...items.map((it) => {
-    const o = document.createElement('option');
-    o.value = it.id;
-    o.textContent = label(it);
+function placeGutter(div, g) {
+  const s = div.style;
+  if (g.dir === 'row') { s.left = pct(g.at); s.top = pct(g.y); s.height = pct(g.h); s.width = ''; }
+  else { s.top = pct(g.at); s.left = pct(g.x); s.width = pct(g.w); s.height = ''; }
+}
+
+function renderStage() {
+  if (state.drag) return; // the drag moves things itself
+  const win = currentWin();
+  const rects = placeSlots(win);
+  for (const g of $('cards').querySelectorAll('.gutter')) g.remove();
+  for (const g of rects.gutters) {
+    const div = el('div', `gutter ${g.dir}`);
+    placeGutter(div, g);
+    div.addEventListener('pointerdown', (ev) => startDrag(ev, div, g, win.id));
+    $('cards').append(div);
+  }
+  $('empty').hidden = state.layout.windows.length > 0;
+  if (win && win.active !== state.focused) focusActive(false);
+}
+
+function startDrag(ev, div, g, winId) {
+  if (ev.button !== 0) return;
+  ev.preventDefault();
+  div.setPointerCapture(ev.pointerId);
+  div.classList.add('drag');
+  document.body.classList.add('dragging', g.dir);
+  const box = $('cards').getBoundingClientRect();
+  const base = state.layout;
+  const key = g.path.join('.') + ':' + g.index;
+  state.drag = { winId };
+  const move = (e) => {
+    const f = g.dir === 'row' ? (e.clientX - box.left) / box.width : (e.clientY - box.top) / box.height;
+    const frac = g.dir === 'row' ? (f - g.x) / g.w : (f - g.y) / g.h;
+    state.layout = L.setBoundary(base, winId, g.path, g.index, frac);
+    const rects = placeSlots(L.findWindow(state.layout, winId));
+    const now = rects.gutters.find((x) => x.path.join('.') + ':' + x.index === key);
+    if (now) placeGutter(div, now);
+  };
+  const up = () => {
+    div.removeEventListener('pointermove', move);
+    div.removeEventListener('pointerup', up);
+    div.removeEventListener('pointercancel', up);
+    document.body.classList.remove('dragging', 'row', 'col');
+    state.drag = null;
+    state.queued = null; // our drop replaces whatever arrived meanwhile
+    commitLayout(state.layout);
+    focusActive(true);
+  };
+  div.addEventListener('pointermove', move);
+  div.addEventListener('pointerup', up);
+  div.addEventListener('pointercancel', up);
+}
+
+function renderStatus() {
+  $('windows').textContent = state.layout.windows.length ? statusWindows(state.layout, titleOf) : '-';
+  $('chip-prefix').hidden = !state.prefix.armed;
+  $('chip-copy').hidden = state.copy === null;
+  $('chip-search').hidden = state.searching === null;
+  const msg = $('msg');
+  if (state.ask) { msg.textContent = state.ask.text; msg.className = 'seg msg ask'; }
+  else if (state.copy !== null && !state.msgTimer) { msg.textContent = COPY_HELP; msg.className = 'seg msg'; }
+  else if (!state.msgTimer) { msg.textContent = ''; msg.className = 'seg msg'; }
+}
+
+function flash(text) {
+  clearTimeout(state.msgTimer);
+  $('msg').className = 'seg msg';
+  $('msg').textContent = text;
+  state.msgTimer = setTimeout(() => { state.msgTimer = null; renderStatus(); }, 2500);
+}
+
+function ask(text, yes) {
+  state.ask = { text, yes };
+  clearTimeout(state.msgTimer);
+  state.msgTimer = null;
+  renderStatus();
+}
+
+function renderDrawer() {
+  $('app').classList.toggle('drawer-closed', !state.drawerOpen);
+  $('drawer-toggle').classList.toggle('on', state.drawerOpen);
+  const win = currentWin();
+  const wsId = win ? win.workspace : state.catalog.defaults.workspace;
+  const meta = state.catalog.workspaces.find((w) => w.id === wsId);
+  const type = meta ? meta.type : 'general';
+  const tabs = drawerTabs(type);
+  const sel = tabs.find((t) => t.id === state.drawerTab[type]) || tabs[0];
+  const nav = $('drawer-tabs');
+  nav.replaceChildren(...tabs.map((t) => {
+    const b = el('button', t.id === sel.id ? 'on' : '', t.label);
+    b.type = 'button';
+    b.addEventListener('click', () => { state.drawerTab[type] = t.id; renderDrawer(); });
+    return b;
+  }));
+  const ph = el('div', 'placeholder');
+  ph.append(el('h3', '', sel.label), el('p', '', sel.note));
+  $('drawer-body').replaceChildren(ph, el('div', 'ws-note', `workspace: ${wsId || '-'} (${type})`));
+}
+
+function setDrawer(open) {
+  state.drawerOpen = open;
+  localStorage.setItem('qmux.drawer', open ? '1' : '0');
+  renderDrawer();
+  scheduleFit();
+}
+
+function focusActive(force) {
+  const pane = activePane();
+  if (!pane || state.searching !== null || state.detached || !$('overlay').hidden) return;
+  const tag = document.activeElement && document.activeElement.tagName;
+  if (!force && (tag === 'INPUT' || tag === 'SELECT')) return;
+  state.focused = pane.id;
+  pane.term.focus();
+}
+
+// ---------------------------------------------------------------- search and copy
+
+function openSearch(id) {
+  const pane = state.panes.get(id);
+  if (!pane) return;
+  if (state.searching !== null && state.searching !== id) closeSearch();
+  if (!pane.bar) {
+    const bar = el('div', 'searchbar');
+    const input = el('input');
+    input.type = 'text';
+    input.placeholder = 'search';
+    input.spellcheck = false;
+    const count = el('span', 'count');
+    const prev = el('button', '', 'prev');
+    const next = el('button', '', 'next');
+    const close = el('button', 'icon', 'x');
+    prev.type = next.type = close.type = 'button';
+    const opts = (incremental) => ({ incremental, decorations: SEARCH_DECOR });
+    input.addEventListener('input', () => pane.search.findNext(input.value, opts(true)));
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); if (ev.shiftKey) pane.search.findPrevious(input.value, opts(false)); else pane.search.findNext(input.value, opts(false)); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); closeSearch(); }
+    });
+    prev.addEventListener('click', () => pane.search.findPrevious(input.value, opts(false)));
+    next.addEventListener('click', () => pane.search.findNext(input.value, opts(false)));
+    close.addEventListener('click', () => closeSearch());
+    pane.search.onDidChangeResults(({ resultIndex, resultCount }) => {
+      count.textContent = resultCount ? `${resultIndex + 1}/${resultCount}` : (input.value ? '0' : '');
+    });
+    bar.append(input, count, prev, next, close);
+    pane.bar = { bar, input, count };
+  }
+  pane.body.append(pane.bar.bar);
+  state.searching = id;
+  pane.bar.input.focus();
+  pane.bar.input.select();
+  renderStatus();
+}
+
+function closeSearch() {
+  const pane = state.panes.get(state.searching);
+  state.searching = null;
+  if (pane && pane.bar) {
+    pane.search.clearDecorations();
+    pane.term.clearSelection(); // the last match is selected; copy mode should not pick it up
+    pane.bar.bar.remove();
+  }
+  renderStatus();
+  if (pane) { state.focused = pane.id; pane.term.focus(); }
+}
+
+function enterCopy(id) {
+  const pane = state.panes.get(id);
+  if (!pane) return;
+  if (state.copy !== null) leaveCopy();
+  state.copy = id;
+  pane.card.classList.add('copy');
+  renderStatus();
+}
+
+function leaveCopy() {
+  const pane = state.panes.get(state.copy);
+  state.copy = null;
+  if (pane) {
+    pane.card.classList.remove('copy');
+    pane.term.clearSelection();
+    pane.term.scrollToBottom();
+  }
+  renderStatus();
+}
+
+function visibleText(term) {
+  const buf = term.buffer.active;
+  const lines = [];
+  for (let i = 0; i < term.rows; i++) {
+    const line = buf.getLine(buf.viewportY + i);
+    lines.push(line ? line.translateToString(true) : '');
+  }
+  while (lines.length && !lines[lines.length - 1]) lines.pop();
+  return lines.join('\n');
+}
+
+function copyModeAction(act) {
+  const pane = state.panes.get(state.copy);
+  if (!pane) { state.copy = null; renderStatus(); return; }
+  const { term } = pane;
+  switch (act.action) {
+    case 'scroll': term.scrollLines(act.n); break;
+    case 'page': term.scrollPages(act.n); break;
+    case 'top': term.scrollToTop(); break;
+    case 'bottom': term.scrollToBottom(); break;
+    case 'copy': copyText(term.hasSelection() ? term.getSelection() : visibleText(term)); leaveCopy(); break;
+    case 'exit': leaveCopy(); break;
+    case 'search': openSearch(pane.id); break;
+    default: break;
+  }
+}
+
+function copyText(text) {
+  if (!text) return;
+  const done = () => flash(`copied ${text.length} char${text.length === 1 ? '' : 's'}`);
+  const fallback = () => {
+    const ta = el('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (ok) done(); else flash('copy failed: the browser blocked the clipboard');
+    focusActive(true);
+  };
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, fallback);
+  else fallback();
+}
+
+function pasteClipboard() {
+  const pane = activePane();
+  if (!pane || !navigator.clipboard) return;
+  navigator.clipboard.readText().then((t) => { if (t) pane.term.paste(t); }, () => flash('paste blocked by the browser'));
+}
+
+// ---------------------------------------------------------------- overlays
+
+function showSheet(nodes) {
+  $('sheet').replaceChildren(...nodes);
+  $('overlay').hidden = false;
+}
+
+function hideSheet() {
+  $('overlay').hidden = true;
+  focusActive(true);
+}
+
+function showHelp() {
+  const table = el('table');
+  for (const [k, what] of KEY_HELP) {
+    const tr = el('tr');
+    tr.append(el('td', '', k), el('td', '', what));
+    table.append(tr);
+  }
+  const p = el('p');
+  p.append('Prefix: ', el('kbd', '', 'Ctrl'), ' + ', el('kbd', '', 'B'), ', then one key. Copy with ',
+    el('kbd', '', 'Ctrl+Shift+C'), ', paste with ', el('kbd', '', 'Ctrl+Shift+V'), '; a mouse selection is copied at once.');
+  const close = el('button', 'primary', 'Close');
+  close.addEventListener('click', hideSheet);
+  const actions = el('div', 'actions');
+  actions.append(close);
+  showSheet([el('h2', '', 'keys'), p, table, actions]);
+}
+
+function detach() {
+  state.detached = true;
+  if (state.copy !== null) leaveCopy();
+  if (state.searching !== null) closeSearch();
+  if (state.ws) state.ws.close(1000, 'detached');
+  const again = el('button', 'primary', 'Reattach');
+  again.addEventListener('click', reattach);
+  const actions = el('div', 'actions');
+  actions.append(again);
+  const p2 = el('p');
+  p2.append('Press ', el('kbd', '', 'Enter'), ' or the button to attach again.');
+  showSheet([el('h2', '', '[detached]'), el('p', '', 'This page left the qmux session. Every pane keeps running in the hub.'), p2, actions]);
+  $('link').textContent = 'detached';
+  $('clients').textContent = '-';
+}
+
+function reattach() {
+  if (!state.detached) return;
+  state.detached = false;
+  $('overlay').hidden = true;
+  state.retry = 0;
+  connect();
+}
+
+// ---------------------------------------------------------------- keys
+
+function command(r) {
+  if (r.cmd === 'prefix' || r.cmd === 'wait') { renderStatus(); return; }
+  renderStatus();
+  const win = currentWin();
+  const active = win ? win.active : null;
+  switch (r.cmd) {
+    case 'send-prefix': if (active !== null) send({ t: 'input', pane: active, data: r.data }); break;
+    case 'split-row': case 'split-col':
+      if (active !== null) splitFrom(active, r.cmd === 'split-row' ? 'row' : 'col'); else newWindow();
+      break;
+    case 'select-left': case 'select-right': case 'select-up': case 'select-down': {
+      if (!win) break;
+      const n = L.neighbor(state.layout, win.id, active, r.cmd.slice(7));
+      if (n !== null) selectPane(n);
+      break;
+    }
+    case 'next-pane': {
+      if (!win) break;
+      const ids = L.leaves(win.root);
+      if (ids.length > 1) selectPane(ids[(ids.indexOf(active) + 1) % ids.length]);
+      break;
+    }
+    case 'zoom':
+      if (!win) break;
+      if (L.leaves(win.root).length < 2) { flash('zoom needs two panes in the window'); break; }
+      commitLayout(L.toggleZoom(state.layout, win.id));
+      break;
+    case 'kill-pane': if (active !== null) askClose(active); break;
+    case 'new-window': newWindow(win ? win.workspace : undefined); break;
+    case 'next-window': commitLayout(L.cycleWindow(state.layout, 1)); focusActive(true); break;
+    case 'prev-window': commitLayout(L.cycleWindow(state.layout, -1)); focusActive(true); break;
+    case 'select-window': {
+      const w = state.layout.windows[r.index];
+      if (w) { commitLayout(L.selectWindow(state.layout, w.id)); focusActive(true); } else flash(`no window ${r.index}`);
+      break;
+    }
+    case 'detach': detach(); break;
+    case 'search': if (active !== null) openSearch(active); break;
+    case 'copy-mode': if (active !== null) enterCopy(active); break;
+    case 'help': showHelp(); break;
+    default: break; // cancel
+  }
+}
+
+function consume(ev) {
+  ev.preventDefault();
+  ev.stopPropagation();
+}
+
+// One capture-phase listener sees every key before xterm.js does.
+function onKeyDown(ev) {
+  if (ev.isComposing) return;
+  if (state.detached) {
+    if (ev.key === 'Enter') { consume(ev); reattach(); }
+    return;
+  }
+  if (!$('overlay').hidden) {
+    if (['Escape', 'q', 'Enter'].includes(ev.key)) { consume(ev); hideSheet(); }
+    return;
+  }
+  if (state.ask) {
+    if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(ev.key)) return;
+    consume(ev);
+    const { yes } = state.ask;
+    state.ask = null;
+    renderStatus();
+    if (ev.key === 'y' || ev.key === 'Y') yes();
+    return;
+  }
+  const r = state.prefix.keydown(ev);
+  if (r) { consume(ev); command(r); return; }
+  const inField = ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement;
+  if (state.copy !== null && !inField) {
+    const act = copyModeKey(ev);
+    if (act.action !== 'ignore' || !['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) consume(ev);
+    if (act.action !== 'ignore') copyModeAction(act);
+    return;
+  }
+  if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey && !inField) {
+    if (ev.key === 'C' || ev.key === 'c') {
+      consume(ev);
+      const pane = activePane();
+      if (pane && pane.term.hasSelection()) copyText(pane.term.getSelection());
+    } else if (ev.key === 'V' || ev.key === 'v') {
+      consume(ev);
+      pasteClipboard();
+    }
+  }
+}
+
+// ---------------------------------------------------------------- hub link
+
+function fillProfiles(profiles, value) {
+  const sel = $('profile');
+  sel.replaceChildren(...profiles.map((p) => {
+    const o = el('option', '', `[${hostTag(p.host)}] ${p.label}`);
+    o.value = p.id;
     return o;
   }));
-  if (value) sel.value = value;
+  const saved = localStorage.getItem('qmux.profile');
+  sel.value = profiles.some((p) => p.id === saved) ? saved : value;
 }
 
 function onMessage(msg) {
   switch (msg.t) {
-    case 'hello':
+    case 'hello': {
       for (const id of [...state.panes.keys()]) dropPane(id); // a fresh snapshot follows
-      fillSelect($('profile'), msg.profiles, msg.defaults.profile, (p) => `${p.host === 'mac' ? '[MAC]' : '[PC]'} ${p.label}`);
-      fillSelect($('workspace'), msg.workspaces, msg.defaults.workspace, (w) => `${w.id} (${w.type})`);
+      state.version = msg.version;
+      state.catalog = { profiles: msg.profiles, workspaces: msg.workspaces, defaults: msg.defaults };
+      try { state.prefix = new PrefixHandler(msg.prefix || 'C-b'); } catch { state.prefix = new PrefixHandler('C-b'); }
+      fillProfiles(msg.profiles, msg.defaults.profile);
       for (const info of msg.panes) ensurePane(info);
+      const shared = L.sanitizeLayout(msg.layout, new Set(msg.panes.map((p) => p.id)));
+      const adopted = adoptOrphans(shared, msg.panes);
+      state.layout = adopted;
+      state.focused = null;
+      if (adopted !== shared) send({ t: 'layout', layout: adopted });
       $('link').textContent = `qmux ${msg.version}`;
       render();
+      scheduleFit();
       break;
+    }
     case 'snapshot': {
       const pane = state.panes.get(msg.pane);
       if (!pane) break;
@@ -173,18 +754,34 @@ function onMessage(msg) {
       break;
     }
     case 'pane': {
+      const before = state.panes.get(msg.pane.id);
+      const old = before ? { cols: before.info.cols, rows: before.info.rows } : null;
       const pane = ensurePane(msg.pane);
+      if (old && (old.cols !== msg.pane.cols || old.rows !== msg.pane.rows)) state.sizeReq.delete(pane.id);
       applySize(pane, msg.pane.cols, msg.pane.rows);
-      render();
+      renderTree();
+      renderStatus();
       break;
     }
-    case 'spawned':
+    case 'spawned': {
+      const entry = state.pending.get(msg.req);
+      state.pending.delete(msg.req);
       ensurePane(msg.pane);
-      if (state.wantFocus.delete(msg.req)) activate(msg.pane.id);
+      if (entry) { commitLayout(placeSpawned(entry, msg.pane)); focusActive(true); }
+      break;
+    }
+    case 'layout':
+      if (state.drag) { state.queued = msg.layout; break; }
+      state.layout = msg.layout;
+      render();
+      scheduleFit();
       break;
     case 'closed': dropPane(msg.pane); render(); break;
     case 'clients': $('clients').textContent = `${msg.n} client${msg.n === 1 ? '' : 's'}`; break;
-    case 'error': $('link').textContent = `error: ${msg.message}`; break;
+    case 'error':
+      if (msg.req !== undefined) state.pending.delete(msg.req);
+      flash(`error: ${msg.message}`);
+      break;
     default: break;
   }
 }
@@ -200,6 +797,7 @@ function connect() {
   const ws = new WebSocket(`ws://${location.host}/ws`);
   ws.binaryType = 'arraybuffer';
   state.ws = ws;
+  $('link').textContent = 'connecting';
   ws.onopen = () => { state.retry = 0; };
   ws.onmessage = (ev) => {
     if (typeof ev.data === 'string') {
@@ -211,9 +809,13 @@ function connect() {
     }
   };
   ws.onclose = () => {
+    if (state.ws !== ws) return;
+    state.prefix.armed = false;
+    renderStatus();
+    if (state.detached) return; // the user left on purpose: no retry
     $('link').textContent = 'disconnected, retrying';
     $('clients').textContent = '-';
-    setTimeout(connect, Math.min(10000, 500 * 2 ** state.retry++));
+    setTimeout(() => { if (!state.detached && state.ws === ws) connect(); }, Math.min(10000, 500 * 2 ** state.retry++));
   };
 }
 
@@ -222,13 +824,19 @@ function tick() {
   $('clock').textContent = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
-let resizeTimer = null;
-window.addEventListener('resize', () => {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(fitActive, 120);
-});
-$('new').addEventListener('click', spawn);
-$('new-empty').addEventListener('click', spawn);
+// ---------------------------------------------------------------- start
+
+window.addEventListener('keydown', onKeyDown, true);
+new ResizeObserver(() => scheduleFit()).observe($('cards'));
+// A client that comes back to the front claims the pane sizes again, like tmux's latest client.
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleFit(); });
+$('new-empty').addEventListener('click', () => newWindow());
+$('drawer-toggle').addEventListener('click', () => setDrawer(!state.drawerOpen));
+$('drawer-close').addEventListener('click', () => setDrawer(false));
+$('help-btn').addEventListener('click', showHelp);
+$('overlay').addEventListener('click', (ev) => { if (ev.target === $('overlay') && !state.detached) hideSheet(); });
+$('profile').addEventListener('change', () => { localStorage.setItem('qmux.profile', $('profile').value); focusActive(true); });
+renderDrawer();
 tick();
 setInterval(tick, 10000);
 connect();

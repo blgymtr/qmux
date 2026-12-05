@@ -8,32 +8,61 @@
 <link rel="stylesheet" href="/theme.css">
 </head>
 <body>
-<header id="bar">
-  <span class="brand">qmux</span>
-  <nav id="tabs"></nav>
-  <span class="spacer"></span>
-  <select id="profile" title="Profile"></select>
-  <select id="workspace" title="Workspace"></select>
-  <button id="new" title="New pane">+ New</button>
-</header>
-<main id="stage">
-  <div id="panes"></div>
-  <div id="empty" hidden>
-    <h1>qmux</h1>
-    <p>No panes yet.</p>
-    <button id="new-empty">Open a pane</button>
-  </div>
-</main>
-<footer id="status">
-  <span class="seg name">[qmux]</span>
-  <span class="seg" id="current">-</span>
-  <span class="seg" id="link">connecting</span>
-  <span class="spacer"></span>
-  <span class="seg" id="clients">-</span>
-  <span class="seg" id="clock">--:--</span>
-</footer>
+<div id="app">
+  <aside id="side">
+    <div class="side-head">
+      <span class="brand">qmux</span>
+      <span class="side-sub" id="side-sub">-</span>
+    </div>
+    <div class="side-label">Workspaces</div>
+    <nav id="tree" aria-label="Workspaces, windows and panes"></nav>
+    <div class="side-foot">
+      <label class="side-label" for="profile">New window profile</label>
+      <select id="profile" title="Profile for new windows"></select>
+      <button id="help-btn" class="ghost" title="Keys (prefix ?)">Keys</button>
+    </div>
+  </aside>
+
+  <main id="stage">
+    <div id="cards"></div>
+    <div id="empty" hidden>
+      <h1>qmux</h1>
+      <p>No panes yet.</p>
+      <button id="new-empty" class="primary">Open a pane</button>
+      <p class="hint">Ctrl+B then c opens a window, % and " split it.</p>
+    </div>
+  </main>
+
+  <aside id="drawer" aria-label="Workspace drawer">
+    <div class="drawer-head">
+      <nav id="drawer-tabs"></nav>
+      <button id="drawer-close" class="icon" title="Hide the drawer">&times;</button>
+    </div>
+    <div id="drawer-body"></div>
+  </aside>
+
+  <footer id="status">
+    <span class="seg name">[qmux]</span>
+    <span class="seg windows" id="windows">-</span>
+    <span class="chip" id="chip-prefix" hidden>PREFIX</span>
+    <span class="chip" id="chip-copy" hidden>COPY</span>
+    <span class="chip" id="chip-search" hidden>SEARCH</span>
+    <span class="seg msg" id="msg"></span>
+    <span class="spacer"></span>
+    <button class="seg link" id="drawer-toggle" title="Show or hide the drawer">drawer</button>
+    <span class="seg" id="link">connecting</span>
+    <span class="seg" id="clients">-</span>
+    <span class="seg" id="clock">--:--</span>
+  </footer>
+</div>
+
+<div id="overlay" hidden>
+  <div class="sheet" id="sheet"></div>
+</div>
+
 <script src="/vendor/xterm.js"></script>
 <script src="/vendor/addon-fit.js"></script>
+<script src="/vendor/addon-search.js"></script>
 <script src="/vendor/addon-unicode11.js"></script>
 <script type="module" src="/app.js"></script>
 </body>
