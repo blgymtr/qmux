@@ -8,7 +8,7 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel or Tailscale. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 9 of 12** - real shells in the browser through xterm.js, panes that outlive the browser,
+> Status: **stage 10 of 12** - real shells in the browser through xterm.js, panes that outlive the browser,
 > windows and splits shared by every client, tmux keys (`Ctrl+B`), search, copy mode and detach
 > ([docs/PROTOCOL.md](docs/PROTOCOL.md)). `[MAC]` panes over ssh that reconnect in place, optional tmux
 > persistence, reverse tunnel or Tailscale for the Mac's browser ([docs/MAC.md](docs/MAC.md)).
@@ -16,7 +16,9 @@ output sit side by side in panes, and either machine can type into them.
 > `Ctrl+Shift+S` pane captures and a Mac -> PC shortlist hand-off for bugbounty workspaces.
 > For every workspace: a Preview tab for local dev servers, a read-only Git Diff tab, `+ Workspace`
 > from the sidebar and send-to-pane between `[PC]` and `[MAC]` panes.
-> Next: tmux command engine (`Ctrl+B :`, `qmux` CLI, `qmux.conf`). See [docs/ROADMAP.md](docs/ROADMAP.md).
+> One tmux command engine behind the `Ctrl+B :` prompt, the `qmux` CLI and `run/qmux.conf`.
+> Next: tmux power features (`choose-tree`, vi copy mode, paste buffers, `synchronize-panes`, popups).
+> See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in
 `vendor/xterm/` with their licenses; versions in `vendor/xterm/VERSIONS.txt`.
@@ -146,7 +148,10 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 | arrows, `o` | Move to the pane in that direction / the next pane |
 | `z` | Zoom the pane in and out |
 | `x` | Close the pane (answer `y`) |
-| `c`, `n`, `p`, `0`-`9` | New window, next, previous, go to window |
+| `c`, `n`, `p`, `0`-`9` | New window, next, previous, go to window (`base-index` applies) |
+| `Space` | Next layout (`even-horizontal`, `even-vertical`, `main-horizontal`, `main-vertical`, `tiled`) |
+| `{` / `}` | Swap the pane with the previous / next one |
+| `:` | Command prompt (see below) |
 | `/` | Search the pane: `Enter` next, `Shift+Enter` previous, `Esc` closes |
 | `[` | Copy mode: arrows or `j`/`k`, `PgUp`/`PgDn`, `g`/`G`, drag to select, `y` copies, `q` leaves |
 | `d` | Detach this page; panes keep running, `Enter` attaches again |
@@ -155,6 +160,61 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 
 Selecting text with the mouse copies it at once. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste;
 `Ctrl+Shift+S` captures the active pane.
+
+### Commands: `Ctrl+B :`, the `qmux` CLI and `qmux.conf`
+
+One engine (`src/commands.js`) runs tmux-style commands from three places, with the same rules:
+
+- **`Ctrl+B :`** opens a prompt at the bottom of the page. `Tab` completes a command name (then layout
+  and option names), `Up` / `Down` walk the history (kept in this browser), `Enter` runs, `Esc` cancels.
+  A one-line answer shows in the status line; longer output (`ls`, `list-keys`, `list-commands`)
+  opens in a scrollable sheet.
+- **`qmux <command>`** from a PC terminal talks to the running hub:
+
+  ```
+  qmux ls
+  qmux list-panes -a
+  qmux split-window -h -p 30
+  qmux send-keys -t 3 "dir" Enter
+  qmux capture-pane -p -t 3
+  qmux select-layout tiled
+  ```
+
+  `qmux` without arguments (or with `--port` / `--no-open` / `--run-dir`) still starts the hub. The CLI
+  reads the token from `QMUX_TOKEN` or `run/hub.json` (`QMUX_RUN_DIR` for another run folder,
+  `QMUX_PORT` for another port), never from an argument, and sends it in a header to `127.0.0.1` only.
+- **`run/qmux.conf`** (or the file in `QMUX_CONF`) runs once when the hub starts: one command per line,
+  `#` comments, `'single'` and `"double"` quotes. A bad line is logged with its number and the rest
+  still runs. `source-file extra.conf` reads another bare `*.conf` name from the run folder; any other
+  path is refused.
+
+  ```
+  # run/qmux.conf
+  set -g base-index 1
+  set -g history-limit 10000
+  bind m select-layout main-vertical
+  bind T split-window -h pwsh
+  ```
+
+`list-commands` prints every command. The main ones: `list-sessions` (`ls`), `list-windows`,
+`list-panes`, `list-keys`, `new-window`, `split-window`, `rename-window`, `kill-pane`, `kill-window`,
+`select-window`, `select-pane`, `select-layout`, `next-layout`, `previous-layout`, `swap-pane`,
+`rotate-window`, `resize-pane`, `break-pane`, `join-pane`, `send-keys`, `capture-pane`, `set-option`,
+`show-options`, `bind-key`, `unbind-key`, `source-file`. Panes are named by id (`3` or `%3`), windows
+by index (`1`, `:1`) or `@id`.
+
+Safety rules:
+
+- **No OS programs.** There is no `run-shell`, `if-shell` or `respawn-pane`; new panes start only
+  `config.json` profiles, picked by name.
+- **Safe options only:** `prefix` (`C-<letter>`), `history-limit` (100-50000), `mouse` (`on` / `off`),
+  `base-index` (0-9) and `escape-time` (0-5000). Anything else is refused.
+- **Bindings** use the prefix table only and must parse; a binding that holds a secret is refused.
+- **`send-keys`** to a `[MAC]` pane refuses text that `redact.js` would mask unless `--mask` (send it
+  masked) or `--raw` (send it as is, logged) is given.
+- **`capture-pane`** without `-p` saves to disk like `Ctrl+Shift+S`; every answer is redacted.
+- **The CLI endpoint** (`POST /api/cmd`) answers loopback peers only and takes the token from the
+  `X-Qmux-Token` header only, never a cookie or the URL.
 
 ## Tests
 
@@ -188,11 +248,13 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 | `src/handoff.js` | One-way Mac -> PC `shortlist.json` hand-off: read-only ssh, size and JSON checks, atomic write |
 | `src/burp.js` | Burp MCP client (loopback JSON-RPC) and the quiet-feed filter: in-scope, non-static, de-duplicated, masked |
 | `src/bola.js` | BOLA runner: cyber-base's `bola_diff.auditEndpoint` with the target's A/B tokens, kept on the hub |
+| `src/commands.js` | tmux command engine shared by `Ctrl+B :`, the CLI and `qmux.conf`: tokenizer, getopt, commands, safe options, bindings |
+| `src/cli.js` | `qmux <command>`: sends the words to the running hub (`POST /api/cmd`) and prints the answer |
 | `src/redact.js` | Masks secret headers, cookies, JWTs and key formats in text that leaves a pane |
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
 | `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`), workspaces (`general`, `bugbounty`, with `macCwd`), `cyberBaseDir`, `targetsDir`, `macTargetsDir`, `probes`, `burp`, `shortlist` |
 | `public/layout.js` | Window and split model shared by the hub and the browser |
-| `public/keys.js` | Prefix, copy-mode and `Ctrl+Shift+S` keys |
+| `public/keys.js` | Prefix, default key commands, copy-mode and `Ctrl+Shift+S` keys |
 | `public/ui.js`, `public/app.js` | Browser client: helpers and the page itself |
 | `public/theme.css` | Look and feel |
 | `test/` | Node test runner suites |
