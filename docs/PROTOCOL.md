@@ -32,13 +32,14 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `workspace-add` | `name` (`[a-z0-9_-]{1,32}`), `type` (`general` / `bugbounty`), `cwd` (existing PC folder: full path or `~`, no UNC), `macCwd?` (`~`, `~/...` or `/...`), `req?` | Save to `run/workspaces.json` (never `config.json`). Reply `wsresult`; broadcast `workspaces` |
 | `workspace-remove` | `name`, `req?` | Only a runtime workspace that is not the default and has no panes. Reply `wsresult`; broadcast `workspaces` |
 | `send-to-pane` | `pane`, `text` (at most 16 kB), `execute?` (only `true` presses Enter), `mode?` (`masked` / `raw`), `req?` | Write the text to another pane. Control characters are dropped; without `execute` line breaks never run a line (bracketed paste when the program asked for it, else spaces). A `[MAC]` target whose text `redact.js` would mask gets nothing until `mode` is given. Reply `sent` |
+| `cmd` | `line` (one command line, at most 4,096 characters) or `argv [string]`, `req?` | Stage 10: run a tmux-style command with the shared engine (`src/commands.js`), as `Ctrl+B :` does. Reply `cmd-result`; changes it makes go out as the usual broadcasts (`layout`, `options`, `pane`, ...) |
 | `ping` | `id` | Reply `pong` |
 
 ## Hub -> client
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`), `signals [SignalEntry]` (most severe first), `signalLib` (`"cyber-base"` or `"built-in"`) |
+| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`), `signals [SignalEntry]` (most severe first), `signalLib` (`"cyber-base"` or `"built-in"`), `options` (Options), `bindings` (Bindings), `commands [string]` (command names and aliases, for `Tab` completion) |
 | `snapshot` | `pane`, `cols`, `rows`, `data` - the pane's screen plus up to 5,000 lines of scrollback, serialized by the hub's headless xterm.js. Sent for every pane right after `hello` and when a lagging client catches up; output frames for that pane that arrived meanwhile follow it in order |
 | `clients` | `n` (attached clients) |
 | `panes` | `panes [Pane]` |
@@ -61,11 +62,13 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `workspaces` | `workspaces [{id, type, runtime?}]` - broadcast after an add or remove; never a folder |
 | `wsresult` | `action` (`add` / `remove`), `ok`, `name` or `error` |
 | `sent` | `pane`, `ok`, `chars`, `execute`, `host`; or `warn: "secret"` (a `[MAC]` target, nothing written yet); or `error`. Never echoes the text |
+| `cmd-result` | `req`, `ok`, `output` (text, may be several lines) or `error` - redacted, at most 512 kB |
+| `options` | `options` (Options), `bindings` (Bindings) - broadcast after `set-option`, `bind-key`, `unbind-key` or `qmux.conf` |
 | `error` | `message` |
 | `pong` | `id` |
 
-`gitstatus`, `gitdiff`, `workspaces`, `wsresult` and `sent` pass the leak interlock like the stage 6-8
-messages; `gitdiff` text must be fully masked and every `file` relative.
+`gitstatus`, `gitdiff`, `workspaces`, `wsresult`, `sent`, `cmd-result` and `options` pass the leak
+interlock like the stage 6-8 messages; `gitdiff` text must be fully masked and every `file` relative.
 
 **Output** is a binary frame: `0x01` | pane id (u32, big endian) | raw terminal bytes.
 All clients receive the output of all panes. A client that falls more than 8 MiB behind stops
@@ -233,3 +236,46 @@ then the active one) exists, and to `<run dir>/snapshots/` otherwise. Files are 
 most 2 MB and valid JSON; they are written atomically to `targets/<t>/recon/shortlist.json`, and only
 when they changed. `config.shortlist.pollMs` (0 = off, else at least 60000) syncs on a timer while a
 target is active and a client is attached.
+
+## Command engine (stage 10)
+
+`Ctrl+B :` (the `cmd` message), the `qmux` CLI (`POST /api/cmd`) and `qmux.conf` all go through
+`src/commands.js`. A line is split tmux-style: `'single quotes'` are literal, `"double quotes"` take
+`\"` and `\`, a backslash escapes the next character, `#` at the start of a word ends the line.
+Flags come before the first plain word (`-hd`, `-t 3`, `-t3`, `--` ends them). Commands never start an
+OS program: `run-shell`, `if-shell`, `respawn-*`, `new-session`, `kill-server` and the like are refused,
+and new panes start only `config.json` profiles named in the command.
+
+```
+Options  = { prefix: "C-b", "history-limit": 5000, mouse: "on" | "off", "base-index": 0, "escape-time": 500 }
+Bindings = { "<KeyboardEvent.key>": "command line" | null }   // null: an unbound default key
+```
+
+Only those five options exist. `base-index` changes the window numbers in the status line, the
+sidebar, the digit keys and window targets; `mouse off` stops clicks from selecting panes and divider drags from resizing them;
+`history-limit` sets the browser scrollback. A binding key is one printable character or `Space`
+(stored as `" "`); the browser checks bindings before its own keys, and `Space`, `{`, `}` run
+`next-layout`, `swap-pane -U`, `swap-pane -D` by default.
+
+Every `cmd-result` is redacted (`redact.js` plus a private-key mask). `send-keys` to a `[MAC]` pane
+refuses text `redact.js` would mask unless `--mask` or `--raw` is given. `capture-pane -p` returns
+plain text (up to 2,000 lines with `-S -`); without `-p` it saves like `capture`.
+
+### POST /api/cmd
+
+The CLI's endpoint, for this PC only:
+
+- `POST` only (`405` otherwise), `Content-Type: application/json` (`415`), body at most 32 kB (`413`):
+  `{ "argv": ["split-window", "-h"] }` or `{ "line": "split-window -h" }`.
+- The token must be in the `X-Qmux-Token` header (`401` for a cookie or `?t=` token, so a browser page
+  cannot drive it), and the peer must be a loopback address (`403`). `Host` and `Origin` are checked as
+  for every request.
+- The answer is `200` with the same `cmd-result` object as over the WebSocket, through the same
+  interlock.
+
+### qmux.conf
+
+At start the hub runs `run/qmux.conf`, or the file in `QMUX_CONF`, if it exists: a regular file (no
+link), at most 64 kB and 1,000 lines. Bad lines are logged as `qmux.conf:<line>: <error>` and the rest
+still runs. `source-file` reads the startup file again, or a bare `*.conf` name in the run folder;
+nested at most 4 deep. Any other path is refused.
