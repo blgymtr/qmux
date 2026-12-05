@@ -316,7 +316,16 @@ function renderTree() {
     const add = el('button', 'icon add', '+');
     add.title = `New window in ${wsId}`;
     add.addEventListener('click', () => newWindow(wsId));
-    row.append(el('span', 'ws-name', wsId), el('span', `ws-type ${meta.type}`, meta.type), el('span', 'grow'), add);
+    row.append(el('span', 'ws-name', wsId), el('span', `ws-type ${meta.type}`, meta.type), el('span', 'grow'));
+    if (meta.runtime) {
+      // Added from the sidebar (run/workspaces.json): it can be removed here too.
+      const del = el('button', 'icon del', '×');
+      del.type = 'button';
+      del.title = `Remove workspace ${wsId} (its panes must be closed)`;
+      del.addEventListener('click', () => ask(`remove workspace ${wsId}? y/n`, () => send({ t: 'workspace-remove', name: wsId })));
+      row.append(del);
+    }
+    row.append(add);
     box.append(row);
     layout.windows.forEach((win, index) => {
       if (win.workspace !== wsId) return;
@@ -422,6 +431,37 @@ function startDrag(ev, div, g, winId) {
   div.addEventListener('pointermove', move);
   div.addEventListener('pointerup', up);
   div.addEventListener('pointercancel', up);
+}
+
+// + Workspace form in the sidebar (stage 9). The hub checks everything again and keeps the
+// folders to itself; the page only ever learns the name and the type.
+function toggleWorkspaceForm(open = !$('ws-form-host').hasChildNodes()) {
+  const host = $('ws-form-host');
+  if (!open) { host.replaceChildren(); return; }
+  const form = el('form', 'ws-form');
+  const input = (id, ph, title) => { const i = el('input'); i.id = id; i.placeholder = ph; i.title = title; i.autocomplete = 'off'; i.spellcheck = false; return i; };
+  const name = input('ws-name', 'name (a-z 0-9 _ -)', '1-32 characters: a-z 0-9 _ -');
+  name.maxLength = 32;
+  const type = el('select');
+  type.id = 'ws-type';
+  for (const t of ['general', 'bugbounty']) { const o = el('option', '', t); o.value = t; type.append(o); }
+  const cwd = input('ws-cwd', 'PC folder (C:\\... or ~)', 'Must exist on the PC');
+  const mac = input('ws-mac', 'Mac folder (optional, ~/...)', '~, ~/... or /...; empty = the Mac home');
+  const err = el('div', 'bad');
+  const ok = el('button', '', 'Add'); ok.type = 'submit';
+  const cancel = el('button', '', 'Cancel'); cancel.type = 'button';
+  cancel.addEventListener('click', () => toggleWorkspaceForm(false));
+  const row1 = el('div', 'row'); row1.append(name, type);
+  const row2 = el('div', 'row'); row2.append(ok, cancel);
+  form.append(row1, cwd, mac, err, row2);
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (!/^[a-z0-9_-]{1,32}$/.test(name.value.trim())) { err.textContent = 'name: 1-32 of a-z 0-9 _ -'; return; }
+    err.textContent = '';
+    send({ t: 'workspace-add', name: name.value.trim(), type: type.value, cwd: cwd.value.trim(), ...(mac.value.trim() ? { macCwd: mac.value.trim() } : {}) });
+  });
+  host.replaceChildren(form);
+  name.focus();
 }
 
 function renderStatus() {
@@ -1254,6 +1294,18 @@ function onMessage(msg) {
       else flash(msg.missing ? 'no shortlist.json on the Mac yet' : `shortlist sync failed: ${msg.error}`);
       renderDrawer();
       break;
+    case 'workspaces':
+      state.catalog.workspaces = msg.workspaces || [];
+      render();
+      break;
+    case 'wsresult':
+      if (msg.ok) {
+        flash(msg.action === 'add' ? `workspace ${msg.name} added` : `workspace ${msg.name} removed`);
+        if (msg.action === 'add') toggleWorkspaceForm(false);
+      } else if (msg.action === 'add' && $('ws-form-host').querySelector('.bad')) {
+        $('ws-form-host').querySelector('.bad').textContent = msg.error;
+      } else flash(`workspace ${msg.action} failed: ${msg.error}`);
+      break;
     case 'gitstatus':
       if (msg.workspace !== state.diff.workspace) break;
       state.diff.status = msg;
@@ -1325,6 +1377,7 @@ $('drawer-toggle').addEventListener('click', () => setDrawer(!state.drawerOpen))
 $('target').addEventListener('change', (ev) => send({ t: 'target', name: ev.target.value }));
 $('drawer-close').addEventListener('click', () => setDrawer(false));
 $('help-btn').addEventListener('click', showHelp);
+$('ws-add-btn').addEventListener('click', () => toggleWorkspaceForm());
 $('overlay').addEventListener('click', (ev) => { if (ev.target === $('overlay') && !state.detached) hideSheet(); });
 $('profile').addEventListener('change', () => { localStorage.setItem('qmux.profile', $('profile').value); focusActive(true); });
 renderDrawer();

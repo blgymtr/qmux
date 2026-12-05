@@ -39,7 +39,7 @@ export function bindAddresses(config = {}, ifaces) {
 
 const SAFE_TARGET = /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9_][A-Za-z0-9._-]*$/;
 const SAFE_REMOTE = /^[A-Za-z0-9 _./=:,+-]+$/;
-const SAFE_CWD = /^(~|~\/[A-Za-z0-9 _./-]*|\/[A-Za-z0-9 _./-]*)$/;
+export const SAFE_CWD = /^(~|~\/[A-Za-z0-9 _./-]*|\/[A-Za-z0-9 _./-]*)$/; // also checks runtime workspaces (stage 9)
 
 // Options every qmux ssh carries: keys only, no prompts, known hosts only, nothing forwarded,
 // and keepalives so a dead link is noticed in about 45 s instead of hanging forever.

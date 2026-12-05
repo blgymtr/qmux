@@ -23,6 +23,7 @@ import { SignalBoard, loadSignalLib } from './signals.js';
 import { CAPTURE_LINES, captureBody, writeCapture } from './capture.js';
 import { syncShortlist } from './handoff.js';
 import { gitStatus, gitDiff, publicStatus, workspaceDir } from './gitdiff.js';
+import { checkNewWorkspace, loadRuntime, saveRuntime, WS_NAME } from './workspaces.js';
 import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
 
 const MAX_LAYOUT_BYTES = 100_000;
@@ -106,7 +107,12 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   const tunnel = config.mac && config.mac.tunnel === true
     ? new TunnelSupervisor({ mac: config.mac, port, ...(tunnelSpawn ? { spawn: tunnelSpawn } : {}) })
     : null;
-  const workspaces = { ...(config.workspaces || {}) };
+  // config.json's workspaces plus the runtime ones from run/workspaces.json (stage 9). One object,
+  // shared with the PaneManager, so a workspace added at run time can open panes at once.
+  const configWs = config.workspaces || {};
+  const runtimeWs = loadRuntime(runDir, configWs, log);
+  const workspaces = { ...configWs, ...runtimeWs };
+  const wsCatalog = () => Object.entries(workspaces).map(([id, w]) => ({ id, type: w.type, ...(Object.hasOwn(runtimeWs, id) ? { runtime: true } : {}) }));
   const panes = new PaneManager({ profiles: config.profiles || {}, workspaces, mac: config.mac || null, ...(spawnPty ? { spawnPty } : {}) });
 
   // Targets (stage 6): cyber-base's targets folder, its scope matcher, the active target kept in
@@ -459,6 +465,41 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       case 'shortlist-sync':
         runShortlistSync().then((m) => { if (!(m.ok && m.changed)) reply(m); });
         return;
+      case 'workspace-add': {
+        // + Workspace (stage 9): saved to run/workspaces.json, never config.json. Folders stay here.
+        const r = checkNewWorkspace(msg, workspaces);
+        if (!r.ok) { reply({ t: 'wsresult', action: 'add', ok: false, error: r.why }); return; }
+        runtimeWs[r.name] = r.ws;
+        try { saveRuntime(runDir, runtimeWs); } catch (err) {
+          delete runtimeWs[r.name];
+          reply({ t: 'wsresult', action: 'add', ok: false, error: `could not save run/workspaces.json (${err.code || 'write error'})` });
+          return;
+        }
+        workspaces[r.name] = r.ws;
+        reply({ t: 'wsresult', action: 'add', ok: true, name: r.name });
+        broadcast({ t: 'workspaces', workspaces: wsCatalog() });
+        return;
+      }
+      case 'workspace-remove': {
+        const name = typeof msg.name === 'string' && WS_NAME.test(msg.name) ? msg.name : null;
+        const fail = (error) => reply({ t: 'wsresult', action: 'remove', ok: false, error });
+        if (!name || !Object.hasOwn(workspaces, name)) { fail('unknown workspace'); return; }
+        if (!Object.hasOwn(runtimeWs, name)) { fail(`${name} comes from config.json; edit config.json to remove it`); return; }
+        if (name === config.defaultWorkspace) { fail(`${name} is the default workspace`); return; }
+        const open = panes.list().filter((p) => p.workspace === name).length;
+        if (open) { fail(`close the ${open} pane${open === 1 ? '' : 's'} of ${name} first`); return; }
+        const saved = runtimeWs[name];
+        delete runtimeWs[name];
+        try { saveRuntime(runDir, runtimeWs); } catch (err) {
+          runtimeWs[name] = saved;
+          fail(`could not save run/workspaces.json (${err.code || 'write error'})`);
+          return;
+        }
+        delete workspaces[name];
+        reply({ t: 'wsresult', action: 'remove', ok: true, name });
+        broadcast({ t: 'workspaces', workspaces: wsCatalog() });
+        return;
+      }
       case 'git-status':
       case 'git-diff': {
         // Git Diff tab (stage 9): general workspaces only, read-only, in the workspace's PC folder.
@@ -528,7 +569,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       t: 'hello', name: 'qmux', version: VERSION, prefix: config.prefix,
       defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
       windowsPty: windowsPtyInfo(), transport, tunnel: tunnel ? tunnel.status() : null,
-      ...panes.catalog(), panes: panes.list(), layout,
+      ...panes.catalog(), workspaces: wsCatalog(), panes: panes.list(), layout,
       ...targetState(), status: monitor ? monitor.status() : null, scopeLib: scope.source,
       signals: signals.list(), signalLib: signalLib.source,
     }));

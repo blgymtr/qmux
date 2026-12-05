@@ -17,7 +17,7 @@ const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 // A `file` field anywhere is a relative name, never a full local path.
 // Git Diff (stage 9): gitstatus carries relative file names and a branch, gitdiff masked diff text.
 export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist',
-  'gitstatus', 'gitdiff', 'workspaces', 'sent']);
+  'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent']);
 export const SIGNAL_KEYS = ['n', 'pattern', 'label', 'rank', 'line', 'source', 'pane', 'host', 'target', 'ts'];
 
 const onlyKeys = (obj, allowed) => Object.keys(obj).find((k) => !allowed.includes(k));
