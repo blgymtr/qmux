@@ -11,6 +11,7 @@ import { acceptUpgrade, rejectUpgrade } from './ws.js';
 import { PaneManager } from './panes.js';
 import { windowsPtyInfo } from './screen.js';
 import { bindAddresses } from './remote.js';
+import { TunnelSupervisor } from './tunnel.js';
 import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
 
 const MAX_LAYOUT_BYTES = 100_000;
@@ -76,9 +77,10 @@ export function resolveToken(value) {
   return value;
 }
 
-// listenOn is for tests only: it replaces the addresses the servers listen on, while the guard
-// still allows exactly the addresses bindAddresses(config) returns.
-export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn }) {
+// listenOn and tunnelSpawn are for tests only: listenOn replaces the addresses the servers listen
+// on (the guard still allows exactly what bindAddresses(config) returns); tunnelSpawn replaces
+// child_process.spawn for the reverse tunnel.
+export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, log = () => {} }) {
   const token = resolveToken(presetToken);
   const addresses = bindAddresses(config, ifaces);
   const transport = addresses.length > 1 ? 'tailscale' : 'loopback';
@@ -87,6 +89,10 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   const clients = new Set();
   const url = `http://${BIND}:${port}/?t=${token}`;
   const tailscaleUrl = tailscale ? `http://${tailscale}:${port}/?t=${token}` : null;
+  // Reverse tunnel to the Mac (mac.tunnel: true), so the Mac's own 127.0.0.1:<port> reaches the hub.
+  const tunnel = config.mac && config.mac.tunnel === true
+    ? new TunnelSupervisor({ mac: config.mac, port, ...(tunnelSpawn ? { spawn: tunnelSpawn } : {}) })
+    : null;
   const panes = new PaneManager({ profiles: config.profiles || {}, workspaces: config.workspaces || {}, mac: config.mac || null });
 
   function broadcast(obj) {
@@ -95,6 +101,11 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   }
 
   function broadcastClients() { broadcast({ t: 'clients', n: clients.size }); }
+
+  if (tunnel) {
+    tunnel.on('state', (st) => broadcast({ t: 'tunnel', tunnel: st }));
+    tunnel.on('retry', ({ delay, message }) => log(`tunnel to the Mac down (${message}); retrying in ${Math.round(delay / 1000)} s`));
+  }
 
   // Windows and splits, shared by every client like a tmux session. Clients send whole layouts;
   // the hub keeps only well-formed parts that point at live panes and broadcasts the result.
@@ -217,7 +228,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     ws.sendJSON({
       t: 'hello', name: 'qmux', version: VERSION, prefix: config.prefix,
       defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
-      windowsPty: windowsPtyInfo(), transport,
+      windowsPty: windowsPtyInfo(), transport, tunnel: tunnel ? tunnel.status() : null,
       ...panes.catalog(), panes: panes.list(), layout,
     });
     syncClient(ws);
@@ -257,18 +268,21 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     fs.mkdirSync(runDir, { recursive: true });
     const info = { name: 'qmux', version: VERSION, pid: process.pid, host: BIND, port, token, url, transport, addresses, tailscaleUrl };
     fs.writeFileSync(path.join(runDir, 'hub.json'), JSON.stringify(info, null, 2));
+    if (tunnel) tunnel.start();
     const close = () => {
+      if (tunnel) tunnel.stop();
       panes.killAll();
       for (const c of clients) c.close(1001, 'hub shutting down');
       stopServers(servers);
     };
-    return { server: servers[0], servers, info, panes, close };
+    return { server: servers[0], servers, info, panes, tunnel, close };
   })();
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   args.token = process.env.QMUX_TOKEN;
+  args.log = (line) => console.log(line);
   try {
     const { info, close } = await startHub(args);
     const shutdown = () => { close(); setTimeout(() => process.exit(0), 500).unref(); };
