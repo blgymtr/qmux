@@ -37,11 +37,22 @@ button.icon:hover { color: var(--accent); }
 #app {
   display: grid; height: 100%;
   grid-template-columns: var(--side-w) minmax(0, 1fr) var(--drawer-w);
-  grid-template-rows: minmax(0, 1fr) 24px;
-  grid-template-areas: "side stage drawer" "status status status";
+  grid-template-rows: 26px minmax(0, 1fr) 24px;
+  grid-template-areas: "tbar tbar tbar" "side stage drawer" "status status status";
 }
 #app.drawer-closed { grid-template-columns: var(--side-w) minmax(0, 1fr) 0; }
 #app.drawer-closed #drawer { visibility: hidden; border: 0; }
+
+/* ---------- target and scope bar ---------- */
+#tbar { grid-area: tbar; display: flex; align-items: center; height: 26px; background: #1c140e; border-bottom: 1px solid var(--line); color: var(--dim); white-space: nowrap; font: 12px var(--mono); overflow: hidden; }
+#tbar .tname { padding: 0 8px 0 10px; color: var(--accent); font-weight: bold; }
+#tbar select { font: inherit; height: 20px; max-width: 240px; margin-right: 6px; background: var(--panel-2); color: var(--fg); border: 1px solid var(--line-2); border-radius: 4px; }
+#tbar-segs { display: flex; min-width: 0; overflow: hidden; }
+#tbar-segs .seg { padding: 0 10px; border-left: 1px solid var(--line); }
+#tbar-segs .ok, .scope-view .ok { color: var(--ok); }
+#tbar-segs .warn { color: var(--warn); }
+#tbar-segs .bad, .scope-view .bad { color: var(--bad); font-weight: bold; }
+#tbar-segs .off { color: var(--faint); }
 
 /* ---------- sidebar ---------- */
 #side { grid-area: side; display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-right: 1px solid var(--line); }
@@ -145,6 +156,14 @@ body.dragging.col { cursor: row-resize; }
 #drawer-body { flex: 1; overflow: auto; padding: 14px; color: var(--dim); }
 #drawer-body h3 { margin: 0 0 6px; color: var(--fg); font-size: 13px; }
 #drawer-body .placeholder { border: 1px dashed var(--line-2); border-radius: var(--radius); padding: 14px; }
+.scope-view h3 { margin: 0 0 8px; font: bold 13px var(--mono); color: var(--fg); }
+.scope-view dl { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0 0 14px; font: 12px var(--mono); }
+.scope-view dt { color: var(--dim); }
+.scope-view dd { margin: 0; color: var(--fg); }
+.scope-view form { display: flex; gap: 6px; }
+.scope-view input { flex: 1; min-width: 0; font: 12px var(--mono); padding: 4px 6px; background: var(--bg); color: var(--fg); border: 1px solid var(--line-2); border-radius: 4px; }
+.scope-view .result { margin-top: 8px; font: 12px var(--mono); word-break: break-word; }
+.scope-view .muted { color: var(--faint); font: 11px var(--mono); }
 #drawer-body .ws-note { margin-top: 12px; font: 11px var(--mono); color: var(--faint); }
 
 /* ---------- status line ---------- */

@@ -80,3 +80,37 @@ test('copy mode keys', () => {
   assert.equal(hostTag('mac'), 'MAC');
   assert.equal(hostTag('pc'), 'PC');
 });
+
+test('target bar: mac state from the tunnel or the [MAC] panes', async () => {
+  const { macState } = await import('../public/ui.js');
+  assert.equal(macState([], { state: 'up' }), 'UP');
+  assert.equal(macState([], { state: 'down' }), 'DOWN');
+  assert.equal(macState([{ host: 'pc', state: 'running' }], null), null);
+  assert.equal(macState([{ host: 'mac', state: 'reconnecting' }], null), 'DOWN');
+  assert.equal(macState([{ host: 'mac', state: 'reconnecting' }, { host: 'mac', state: 'idle' }], null), 'UP');
+  assert.equal(macState([{ host: 'mac', state: 'exited' }], null), null);
+});
+
+test('target bar: segments for a locked target, rules, probes', async () => {
+  const { barSegments } = await import('../public/ui.js');
+  const target = { name: 'acme', hasScope: true, hasRules: true,
+    scope: { hosts: 2, wildcards: 1, outOfScope: 1, pathOnly: 0, ignored: 0 },
+    rules: { hasRules: true, automatedAllowed: false, limit: 10, maxRPS: 9 } };
+  const status = { burp: { port: 8080, up: true }, burpMcp: { port: 9876, up: false }, cyberBase: { port: 8787, up: false },
+    localAi: { url: 'http://127.0.0.1:11434', up: true, api: 'ollama' } };
+  const seg = Object.fromEntries(barSegments({ target, status, mac: 'UP' }).map((s) => [s.key, s]));
+  assert.equal(seg.scope.text, 'SCOPE: LOCKED');
+  assert.equal(seg.rps.text, 'RPS: 9/s');
+  assert.match(seg.rps.title, /allows 10\/s/);
+  assert.deepEqual([seg.auto.text, seg.auto.cls], ['AUTO: MANUAL ONLY', 'bad']);
+  assert.deepEqual([seg.burp.text, seg.burp.cls], ['BURP 8080: UP', 'ok']);
+  assert.deepEqual([seg.mcp.text, seg.mcp.cls], ['MCP 9876: DOWN', 'bad']);
+  assert.deepEqual([seg.cb.text, seg.cb.cls], ['CB 8787: DOWN', 'off']);
+  assert.equal(seg.ai.text, 'LOCAL-AI: UP (ollama)');
+  assert.equal(seg.mac.cls, 'ok');
+  const none = Object.fromEntries(barSegments({ target: { ...target, hasScope: false, rules: { hasRules: false, automatedAllowed: true, limit: null, maxRPS: 1 } }, status: null, mac: null }).map((s) => [s.key, s]));
+  assert.deepEqual([none.scope.text, none.scope.cls], ['SCOPE: NONE', 'bad']);
+  assert.match(none.rps.title, /1 RPS default/);
+  assert.equal(none.burp, undefined);
+  assert.equal(barSegments({ target: null, status: null, mac: null })[0].text, 'SCOPE: -');
+});

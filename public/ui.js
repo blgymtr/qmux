@@ -10,7 +10,7 @@ const DRAWER_TABS = {
   bugbounty: [
     { id: 'burp', label: 'Burp', note: 'Quiet in-scope feed. Arrives in stage 7.' },
     { id: 'signals', label: 'Signals', note: 'Pinned hits from every pane. Arrives in stage 8.' },
-    { id: 'scope', label: 'Scope', note: 'Target and scope lock. Arrives in stage 6.' },
+    { id: 'scope', label: 'Scope', note: 'Target and scope lock.' },
   ],
 };
 
@@ -79,4 +79,51 @@ export function resizeRequest(proposed, info, pending) {
 
 export function hostTag(host) {
   return host === 'mac' ? 'MAC' : 'PC';
+}
+
+// ---------------------------------------------------------------- target and scope bar (stage 6)
+
+// MAC state for the top bar: the reverse tunnel when the hub runs one, else the [MAC] panes.
+export function macState(panes, tunnel) {
+  if (tunnel) return { up: 'UP', connecting: 'CONNECTING', down: 'DOWN' }[tunnel.state] || null;
+  const mac = (panes || []).filter((p) => p.host === 'mac' && p.state !== 'exited');
+  if (mac.some((p) => p.state !== 'reconnecting')) return 'UP';
+  return mac.length ? 'DOWN' : null;
+}
+
+const upDown = (up, optional) => (up === true ? ['UP', 'ok'] : up === false ? ['DOWN', optional ? 'off' : 'bad'] : ['?', 'off']);
+
+// Segments of the top bar, left to right: { key, text, cls (ok | warn | bad | off), title }.
+export function barSegments({ target, status, mac }) {
+  const out = [];
+  if (!target) {
+    out.push({ key: 'scope', text: 'SCOPE: -', cls: 'off', title: 'no target selected' });
+  } else {
+    const s = target.scope;
+    out.push(target.hasScope
+      ? { key: 'scope', text: 'SCOPE: LOCKED', cls: 'ok', title: `${s.hosts} hosts, ${s.wildcards} wildcards, ${s.outOfScope} out of scope, ${s.pathOnly} path-only` }
+      : { key: 'scope', text: 'SCOPE: NONE', cls: 'bad', title: 'scope.txt missing: every host is out of scope' });
+    const r = target.rules;
+    out.push({ key: 'rps', text: `RPS: ${r.maxRPS}/s`, cls: 'ok',
+      title: r.limit ? `rules.md allows ${r.limit}/s; tools throttle to ${r.maxRPS}/s` : 'no limit in rules.md: 1 RPS default' });
+    out.push(r.automatedAllowed
+      ? { key: 'auto', text: 'AUTO: OK', cls: 'ok', title: 'rules.md does not forbid automated tooling' }
+      : { key: 'auto', text: 'AUTO: MANUAL ONLY', cls: 'bad', title: 'rules.md forbids automated tooling' });
+  }
+  const m = mac || null;
+  out.push({ key: 'mac', text: `MAC: ${m || '-'}`, cls: m === 'UP' ? 'ok' : m === 'CONNECTING' ? 'warn' : m ? 'bad' : 'off', title: 'link to the Mac' });
+  if (status) {
+    const seg = (key, label, entry, optional, what) => {
+      const [v, cls] = upDown(entry.up, optional);
+      out.push({ key, text: `${label} ${entry.port}: ${v}`, cls, title: `${what} on 127.0.0.1:${entry.port}` });
+    };
+    seg('burp', 'BURP', status.burp, false, 'Burp proxy');
+    seg('mcp', 'MCP', status.burpMcp, false, 'Burp MCP server');
+    seg('cb', 'CB', status.cyberBase, true, 'cyber-base server (may be offline)');
+    if (status.localAi) {
+      const [v, cls] = upDown(status.localAi.up, false);
+      out.push({ key: 'ai', text: `LOCAL-AI: ${v}${status.localAi.api ? ` (${status.localAi.api})` : ''}`, cls, title: status.localAi.url });
+    }
+  }
+  return out;
 }

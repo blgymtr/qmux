@@ -33,6 +33,6 @@ test('config: every profile and workspace builds a valid command', () => {
 
 test('config: ASCII only, no addresses, users or keys', () => {
   assert.match(raw, /^[\x09\x0a\x0d\x20-\x7e]*$/);
-  assert.doesNotMatch(raw, /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/);
+  assert.doesNotMatch(raw.replaceAll('127.0.0.1', ''), /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/, 'loopback only');
   assert.doesNotMatch(raw, /@|\/Users\/|identityFile|BEGIN|token/i);
 });

@@ -18,13 +18,15 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `kill` | `pane` | Terminate the process; the pane stays listed as `exited` |
 | `close` | `pane` | Remove the pane (kills it first if still running) |
 | `layout` | `layout` (see below) | Propose a new window / split layout. The hub keeps only well-formed parts that point at live panes (first occurrence of each pane wins, at most 100 kB) and broadcasts the result as `layout` to every client, the sender included |
+| `target` | `name` (`""` clears) | Make a folder under the targets folder the active target. Unknown names are refused with `error`. Broadcast `target` |
+| `scope-check` | `target`, `host` (host or URL, at most 300 characters), `req?` | Reply `scope-result` |
 | `ping` | `id` | Reply `pong` |
 
 ## Hub -> client
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off) |
+| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`) |
 | `snapshot` | `pane`, `cols`, `rows`, `data` - the pane's screen plus up to 5,000 lines of scrollback, serialized by the hub's headless xterm.js. Sent for every pane right after `hello` and when a lagging client catches up; output frames for that pane that arrived meanwhile follow it in order |
 | `clients` | `n` (attached clients) |
 | `panes` | `panes [Pane]` |
@@ -33,6 +35,9 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `closed` | `pane` (id) - followed by a `layout` without that pane |
 | `layout` | `layout` - the shared layout after any change |
 | `tunnel` | `tunnel Tunnel` - broadcast when the reverse tunnel changes state |
+| `target` | `target Target | null`, `targets [{name, hasScope, hasRules}]` - broadcast when the active target changes |
+| `status` | `status Status` - broadcast when a probe result changes |
+| `scope-result` | `target`, `host`, `ok`, `via` (when ok) or `why` |
 | `error` | `message` |
 | `pong` | `id` |
 
@@ -104,3 +109,27 @@ A terminal that pulled scrollback lines into the view while growing (the xterm.j
 overwritten: zooming 23 -> 48 -> 23 rows lost 25 lines. The hub's headless screens and every browser
 terminal therefore run with xterm.js `windowsPty` set from `hello`, so growing adds blank rows at the
 bottom instead. Regression: `test/zoom-scrollback.test.js` (a recorded repaint everywhere, real ConPTY on Windows).
+
+## Target and Status
+
+```
+Target = { name, hasScope, hasRules,
+           scope: { hosts, wildcards, outOfScope, pathOnly, ignored },   // counts from scope.txt
+           rules: { hasRules, automatedAllowed, limit, maxRPS } }        // from rules.md
+Status = { burp: {port, up}, burpMcp: {port, up}, cyberBase: {port, up},
+           localAi: {url, up, api: "ollama" | "openai" | null} | null }   // up is null before the first probe
+```
+
+A target is a folder `<targetsDir>/<name>/`; `scope.txt` and `rules.md` are read, nothing else
+(`headers.json` and `tokens.json` never leave the PC). Scope rules are cyber-base's `app/lib/scope.js`,
+loaded from `cyberBaseDir` (a built-in copy of the same rules when it is missing). Rules follow cyber-base
+`interlock.js`: `N requests/sec` in `rules.md` gives `maxRPS = max(1, N - 1)`, no `rules.md` gives 1, and
+"automated tooling ... not allowed" or "manual-only" sets `automatedAllowed: false`.
+
+New panes in a `bugbounty` workspace open in the active target: PC panes in `<targetsDir>/<name>`, `[MAC]`
+panes in `<macTargetsDir>/<name>` (created, session-less), both with `QMUX_TARGET` and `QMUX_MAX_RPS` set.
+qmux only shows and passes the limit; cyber-base and the tools enforce it. Pane gets `target`.
+
+Probes run every 15 s against 127.0.0.1 only: Burp proxy and Burp MCP by TCP connect, the cyber-base
+server likewise (it may be offline), and the local AI by `GET /api/tags` (Ollama) then `GET /v1/models`
+(OpenAI-compatible: llama.cpp, LM Studio). The local AI URL must be loopback and never a Burp port.

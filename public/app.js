@@ -1,9 +1,9 @@
-// qmux browser client (stage 4): sidebar, split stage, drawer, tmux keys.
+// qmux browser client: target bar, sidebar, split stage, drawer, tmux keys.
 // The hub owns every pane and the shared window layout; this page renders them, sends keystrokes,
 // asks for sizes and proposes layout changes. Authentication rides on the HttpOnly cookie set by the hub.
 import * as L from './layout.js';
 import { PrefixHandler, KEY_HELP, COPY_HELP, copyModeKey } from './keys.js';
-import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag } from './ui.js';
+import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -44,6 +44,13 @@ const state = {
   drawerTab: {},
   focused: null,
   msgTimer: null,
+  target: null,      // active target (stage 6): { name, hasScope, hasRules, scope, rules }
+  targets: [],       // [{ name, hasScope, hasRules }]
+  status: null,      // probes: burp, burpMcp, cyberBase, localAi
+  tunnel: null,
+  scopeLib: null,    // 'cyber-base' | 'built-in'
+  scopeInput: '',
+  scopeResult: null,
 };
 
 function send(obj) {
@@ -429,9 +436,86 @@ function renderDrawer() {
     b.addEventListener('click', () => { state.drawerTab[type] = t.id; renderDrawer(); });
     return b;
   }));
+  const note = el('div', 'ws-note', `workspace: ${wsId || '-'} (${type})`);
+  if (sel.id === 'scope') {
+    const hadFocus = document.activeElement && document.activeElement.id === 'scope-host';
+    $('drawer-body').replaceChildren(scopeView(), note);
+    if (hadFocus) $('scope-host').focus();
+    return;
+  }
   const ph = el('div', 'placeholder');
   ph.append(el('h3', '', sel.label), el('p', '', sel.note));
-  $('drawer-body').replaceChildren(ph, el('div', 'ws-note', `workspace: ${wsId || '-'} (${type})`));
+  $('drawer-body').replaceChildren(ph, note);
+}
+
+// Scope tab: the active target's scope.txt and rules.md in numbers, and a host check.
+function scopeView() {
+  const box = el('div', 'scope-view');
+  const t = state.target;
+  if (!t) {
+    box.append(el('h3', '', 'No target'), el('p', 'muted', 'Pick a target in the top bar. Its scope.txt and rules.md are read from the targets folder.'));
+    return box;
+  }
+  const dl = el('dl');
+  const row = (k, v, cls) => dl.append(el('dt', '', k), el('dd', cls || '', String(v)));
+  box.append(el('h3', '', t.name));
+  if (t.hasScope) {
+    row('in scope', `${t.scope.hosts} hosts, ${t.scope.wildcards} wildcards`, 'ok');
+    row('!out of scope', t.scope.outOfScope);
+    row('path-only', t.scope.pathOnly);
+    if (t.scope.ignored) row('ignored lines', t.scope.ignored);
+  } else {
+    row('scope.txt', 'missing: every host is out of scope', 'bad');
+  }
+  row('rules.md', t.rules.hasRules ? 'present' : 'missing (1 RPS default)', t.rules.hasRules ? '' : 'bad');
+  row('automation', t.rules.automatedAllowed ? 'allowed' : 'forbidden (manual only)', t.rules.automatedAllowed ? 'ok' : 'bad');
+  row('rps', t.rules.limit ? `${t.rules.maxRPS}/s (limit ${t.rules.limit}/s)` : `${t.rules.maxRPS}/s`);
+  row('matcher', state.scopeLib || '-');
+  box.append(dl);
+  const form = el('form');
+  const input = el('input');
+  input.id = 'scope-host';
+  input.placeholder = 'host or URL to check';
+  input.spellcheck = false;
+  input.autocomplete = 'off';
+  input.value = state.scopeInput;
+  input.addEventListener('input', () => { state.scopeInput = input.value; });
+  const btn = el('button', '', 'check');
+  btn.type = 'submit';
+  form.append(input, btn);
+  form.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const host = input.value.trim();
+    if (host) send({ t: 'scope-check', target: t.name, host });
+  });
+  box.append(form);
+  const r = state.scopeResult;
+  if (r && r.target === t.name) {
+    box.append(el('div', `result ${r.ok ? 'ok' : 'bad'}`, r.ok ? `IN SCOPE: ${r.host} (via ${r.via})` : `OUT: ${r.why}`));
+  }
+  return box;
+}
+
+function fillTargets() {
+  const sel = $('target');
+  const opts = [el('option', '', '(none)')];
+  opts[0].value = '';
+  for (const t of state.targets) {
+    const o = el('option', '', t.hasScope ? t.name : `${t.name} (no scope.txt)`);
+    o.value = t.name;
+    opts.push(o);
+  }
+  sel.replaceChildren(...opts);
+  sel.value = state.target ? state.target.name : '';
+}
+
+function renderBar() {
+  const mac = macState([...state.panes.values()].map((p) => p.info), state.tunnel);
+  $('tbar-segs').replaceChildren(...barSegments({ target: state.target, status: state.status, mac }).map((s) => {
+    const e = el('span', `seg ${s.cls}`, s.text);
+    e.title = s.title;
+    return e;
+  }));
 }
 
 function setDrawer(open) {
@@ -732,6 +816,8 @@ function fillProfiles(profiles, value) {
 
 // Reverse tunnel to the Mac (mac.tunnel in config.json); hidden when the hub runs none.
 function showTunnel(t) {
+  state.tunnel = t || null;
+  renderBar();
   const seg = $('tunnel');
   seg.hidden = !t;
   if (!t) return;
@@ -756,6 +842,11 @@ function onMessage(msg) {
       state.focused = null;
       if (adopted !== shared) send({ t: 'layout', layout: adopted });
       $('link').textContent = `qmux ${msg.version}` + (msg.transport === 'tailscale' ? ' - tailscale' : '');
+      state.targets = msg.targets || [];
+      state.target = msg.target || null;
+      state.status = msg.status || null;
+      state.scopeLib = msg.scopeLib || null;
+      fillTargets();
       showTunnel(msg.tunnel);
       render();
       scheduleFit();
@@ -777,6 +868,7 @@ function onMessage(msg) {
       applySize(pane, msg.pane.cols, msg.pane.rows);
       renderTree();
       renderStatus();
+      renderBar();
       break;
     }
     case 'spawned': {
@@ -794,6 +886,16 @@ function onMessage(msg) {
       break;
     case 'closed': dropPane(msg.pane); render(); break;
     case 'tunnel': showTunnel(msg.tunnel); break;
+    case 'target':
+      state.target = msg.target || null;
+      state.targets = msg.targets || state.targets;
+      state.scopeResult = null;
+      fillTargets();
+      renderBar();
+      renderDrawer();
+      break;
+    case 'status': state.status = msg.status; renderBar(); break;
+    case 'scope-result': state.scopeResult = msg; renderDrawer(); break;
     case 'clients': $('clients').textContent = `${msg.n} client${msg.n === 1 ? '' : 's'}`; break;
     case 'error':
       if (msg.req !== undefined) state.pending.delete(msg.req);
@@ -849,6 +951,7 @@ new ResizeObserver(() => scheduleFit()).observe($('cards'));
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleFit(); });
 $('new-empty').addEventListener('click', () => newWindow());
 $('drawer-toggle').addEventListener('click', () => setDrawer(!state.drawerOpen));
+$('target').addEventListener('change', (ev) => send({ t: 'target', name: ev.target.value }));
 $('drawer-close').addEventListener('click', () => setDrawer(false));
 $('help-btn').addEventListener('click', showHelp);
 $('overlay').addEventListener('click', (ev) => { if (ev.target === $('overlay') && !state.detached) hideSheet(); });
