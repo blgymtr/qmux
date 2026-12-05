@@ -47,7 +47,7 @@ after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retr
 test('shape: name, type, PC folder and Mac folder rules', () => {
   const ok = { type: 'general', cwd: process.platform === 'win32' ? 'C:\\x' : '/x' };
   assert.equal(checkShape('web-1_a', ok), null);
-  for (const n of ['', 'A', 'a b', 'a.b', 'x'.repeat(33), '../x', '00e9']) assert.ok(checkShape(n, ok), n);
+  for (const n of ['', 'A', 'a b', 'a.b', 'x'.repeat(33), '../x', '\u00e9']) assert.ok(checkShape(n, ok), n);
   assert.match(checkShape('a', { ...ok, type: 'admin' }), /type/);
   assert.equal(checkShape('a', { ...ok, macCwd: '~/proj' }), null);
   for (const m of ['~/a;rm -rf', 'C:\\x', '$HOME', '~/a`b`', 'rel/path']) assert.ok(checkShape('a', { ...ok, macCwd: m }), m);
