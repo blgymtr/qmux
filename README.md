@@ -8,13 +8,15 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel or Tailscale. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 8 of 9** - real shells in the browser through xterm.js, panes that outlive the browser,
+> Status: **stage 9 of 12** - real shells in the browser through xterm.js, panes that outlive the browser,
 > windows and splits shared by every client, tmux keys (`Ctrl+B`), search, copy mode and detach
 > ([docs/PROTOCOL.md](docs/PROTOCOL.md)). `[MAC]` panes over ssh that reconnect in place, optional tmux
 > persistence, reverse tunnel or Tailscale for the Mac's browser ([docs/MAC.md](docs/MAC.md)).
 > Target and scope bar, a quiet Burp feed (Repeater, evidence, BOLA diff), a Signals tab,
 > `Ctrl+Shift+S` pane captures and a Mac -> PC shortlist hand-off for bugbounty workspaces.
-> Next: general workspace and BridgeMind core (Preview, Git Diff, Send-to-Pane). See [docs/ROADMAP.md](docs/ROADMAP.md).
+> For every workspace: a Preview tab for local dev servers, a read-only Git Diff tab, `+ Workspace`
+> from the sidebar and send-to-pane between `[PC]` and `[MAC]` panes.
+> Next: tmux command engine (`Ctrl+B :`, `qmux` CLI, `qmux.conf`). See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in
 `vendor/xterm/` with their licenses; versions in `vendor/xterm/VERSIONS.txt`.
@@ -53,6 +55,22 @@ The page has three columns: workspaces, windows and panes on the left; the panes
 as cards in the middle; a drawer on the right whose tabs follow the workspace type (`general`: Preview,
 Git Diff; `bugbounty`: Burp, Signals, Scope). Drag the line between two cards to resize them.
 Windows and splits are shared: a split made on the PC shows up on the Mac.
+
+### General workspaces: Preview, Git Diff, + Workspace, send-to-pane
+
+- **Preview** frames a local dev server: pick `127.0.0.1` or `localhost`, a port (1024-65535; qmux's
+  own port and Burp's 8080 / 9876 are refused) and a path, then Reload; Open shows it in a new tab.
+  The default host is the loopback name qmux is not served on, so qmux's cookie never reaches the dev
+  server. Seen from the Mac, `127.0.0.1` is the Mac's own loopback.
+- **Git Diff** lists the changes of the workspace's PC folder (`git status`, read only) and shows the
+  coloured diff of the file you click. Diff text is masked by `redact.js`; secret files (`.env`,
+  `tokens.json`, `headers.json`, keys) never show their diff. A folder that is not a repository says so.
+- **+ Workspace** (under the workspace list) adds a `general` or `bugbounty` workspace with a PC
+  folder that must exist and an optional Mac folder. It is saved in `run/workspaces.json`, never in
+  `config.json`; `x` next to it removes it once its panes are closed.
+- **Send to pane** (arrow button in a pane head) sends the selection or typed text to another pane.
+  `Execute` is off by default: the text waits at the prompt and no line runs. Text for a `[MAC]` pane
+  that holds a token or secret header asks first: Send masked, Send as is, or Cancel.
 
 ### Bugbounty workspaces: target and scope bar
 
@@ -183,7 +201,8 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 ## Security notes
 
 - The token lives in `run/hub.json` (git-ignored) and changes on every hub start.
-- Content Security Policy forbids inline scripts, framing and foreign connections.
+- Content Security Policy forbids inline scripts, framing qmux and foreign connections; it may frame
+  only `http://127.0.0.1:*` and `http://localhost:*` (the Preview tab).
 - The hub binds to `127.0.0.1`, plus the PC's Tailscale address in tailscale mode; anything else
   (`0.0.0.0`, a LAN address) is refused before listening.
 - Do not expose the port with `GatewayPorts`; the tunnel must stay loopback-to-loopback.

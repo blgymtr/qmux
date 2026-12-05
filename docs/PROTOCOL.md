@@ -27,6 +27,11 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `signals-clear` | - | Empty the signals board. Broadcast `signals` with `reset: true` |
 | `capture` | `pane` | Save the pane (screen plus up to 2,000 lines of scrollback, plain text, redacted) to disk. Reply `captured`. The browser sends it on `Ctrl+Shift+S` for the active pane |
 | `shortlist-sync` | - | Copy the active target's `shortlist.json` from the Mac (one way). Reply `shortlist`, or a broadcast `shortlist` when the file changed |
+| `git-status` | `workspace`, `req?` | Stage 9, `general` workspaces only: read-only `git status` in the workspace's PC folder. Reply `gitstatus` |
+| `git-diff` | `workspace`, `file` (a name from `gitstatus`), `req?` | Staged and unstaged diff of that file, masked. Reply `gitdiff` |
+| `workspace-add` | `name` (`[a-z0-9_-]{1,32}`), `type` (`general` / `bugbounty`), `cwd` (existing PC folder: full path or `~`, no UNC), `macCwd?` (`~`, `~/...` or `/...`), `req?` | Save to `run/workspaces.json` (never `config.json`). Reply `wsresult`; broadcast `workspaces` |
+| `workspace-remove` | `name`, `req?` | Only a runtime workspace that is not the default and has no panes. Reply `wsresult`; broadcast `workspaces` |
+| `send-to-pane` | `pane`, `text` (at most 16 kB), `execute?` (only `true` presses Enter), `mode?` (`masked` / `raw`), `req?` | Write the text to another pane. Control characters are dropped; without `execute` line breaks never run a line (bracketed paste when the program asked for it, else spaces). A `[MAC]` target whose text `redact.js` would mask gets nothing until `mode` is given. Reply `sent` |
 | `ping` | `id` | Reply `pong` |
 
 ## Hub -> client
@@ -51,8 +56,16 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `signals` | `entries [SignalEntry]` - a broadcast batch of new hits (about every 250 ms at most); or `reset: true`, `entries` (the whole board), `lib` - after a target change or `signals-clear` |
 | `captured` | `ok`, `pane`, `file` (relative: `targets/<t>/findings/evidence/pane-<time>-<id>.txt` or `run/snapshots/...`) or `error` |
 | `shortlist` | `target`, `ok`, `at` (ISO time) and `changed`, `items`, `bytes` when ok, or `error` and `missing` (no file on the Mac) |
+| `gitstatus` | `workspace`, `ok`, and `repo: false` (not a repository), or `repo: true`, `branch`, `files [{file, x, y, from?}]` (repo-relative names, two status letters), `truncated`; or `error`. Never a folder path |
+| `gitdiff` | `workspace`, `ok`, `file`, `diff` (masked text, at most 256 kB), `truncated`, `note?` (secret file, untracked, binary); or `error` |
+| `workspaces` | `workspaces [{id, type, runtime?}]` - broadcast after an add or remove; never a folder |
+| `wsresult` | `action` (`add` / `remove`), `ok`, `name` or `error` |
+| `sent` | `pane`, `ok`, `chars`, `execute`, `host`; or `warn: "secret"` (a `[MAC]` target, nothing written yet); or `error`. Never echoes the text |
 | `error` | `message` |
 | `pong` | `id` |
+
+`gitstatus`, `gitdiff`, `workspaces`, `wsresult` and `sent` pass the leak interlock like the stage 6-8
+messages; `gitdiff` text must be fully masked and every `file` relative.
 
 **Output** is a binary frame: `0x01` | pane id (u32, big endian) | raw terminal bytes.
 All clients receive the output of all panes. A client that falls more than 8 MiB behind stops
