@@ -1,0 +1,339 @@
+// Stage 10 command engine: the parser, every command against a fake hub context, qmux.conf
+// sourcing and the security rules (no OS commands, no secrets in replies, OPSEC for [MAC]).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as L from '../public/layout.js';
+import { tokenize, parseArgs, execute, runLine, sourceText, keyBytes, findCommand, commandNames, quoteWord, defaultOptions } from '../src/commands.js';
+import { PrefixHandler } from '../public/keys.js';
+
+const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvbWVyIn0.c2lnbmF0dXJlLXZhbHVl';
+
+// A hub context with panes 1..n in one window of workspace home.
+function fakeCtx({ n = 2, hosts = {} } = {}) {
+  const panes = new Map();
+  let lay = L.emptyLayout();
+  let next = 1;
+  const ctx = {
+    logs: [], inputs: [], closed: [], spawned: [], conf: {},
+    options: defaultOptions({ prefix: 'C-b' }),
+    bindings: {},
+    profiles: ['sh', 'zsh'],
+    workspaces: [{ id: 'home', type: 'general' }, { id: 'bb', type: 'bugbounty' }],
+    defaults: { profile: 'sh', workspace: 'home' },
+    layout: () => lay,
+    setLayout: (l) => { lay = L.sanitizeLayout(l, new Set(panes.keys())); },
+    panes: () => [...panes.values()],
+    pane: (id) => panes.get(id) || null,
+    spawn: ({ profile, workspace, cols, rows }) => {
+      if (!ctx.profiles.includes(profile)) throw new Error('unknown profile');
+      const id = next++;
+      const info = { id, host: hosts[id] || (profile === 'zsh' ? 'mac' : 'pc'), profile, workspace, title: profile, cols, rows, state: 'running' };
+      panes.set(id, info);
+      ctx.spawned.push(info);
+      return info;
+    },
+    closePane: (id) => { panes.delete(id); ctx.closed.push(id); lay = L.removePane(lay, id); },
+    input: (id, bytes) => { ctx.inputs.push([id, bytes]); return true; },
+    capture: async (id) => `screen of ${id}\nAuthorization: Bearer abc.def\n${JWT}`,
+    saveCapture: async (id) => ({ ok: true, file: `run/snapshots/pane-${id}.txt` }),
+    setOption: (k, v) => { ctx.options[k] = v; },
+    setBinding: (k, v) => { if (v === undefined) delete ctx.bindings[k]; else ctx.bindings[k] = v; },
+    readConf: (arg) => {
+      const name = arg ?? 'qmux.conf';
+      if (!/^[A-Za-z0-9_-]+\.conf$/.test(name)) throw Object.assign(new Error('refused'), { code: 'EREFUSED' });
+      if (!Object.hasOwn(ctx.conf, name)) throw Object.assign(new Error('missing'), { code: 'ENOENT' });
+      return { label: name, text: ctx.conf[name] };
+    },
+    log: (l) => ctx.logs.push(l),
+  };
+  for (let i = 0; i < n; i++) {
+    const info = ctx.spawn({ profile: 'sh', workspace: 'home', cols: 100, rows: 30 });
+    lay = i === 0 ? L.addWindow(lay, { pane: info.id, workspace: 'home' }) : L.splitPane(lay, info.id - 1, info.id, 'row');
+  }
+  return ctx;
+}
+const run = (ctx, line) => runLine(ctx, line);
+
+test('tokenize: quotes, escapes and comments', () => {
+  assert.deepEqual(tokenize('send-keys -t 1 "dir /b" Enter'), ['send-keys', '-t', '1', 'dir /b', 'Enter']);
+  assert.deepEqual(tokenize(`bind K send-keys 'echo "hi"' Enter # note`), ['bind', 'K', 'send-keys', 'echo "hi"', 'Enter']);
+  assert.deepEqual(tokenize('a "x \\" y" b\\ c'), ['a', 'x " y', 'b c']);
+  assert.deepEqual(tokenize('rename-window a#b'), ['rename-window', 'a#b'], '# inside a word is text');
+  assert.deepEqual(tokenize('set "#"'), ['set', '#']);
+  assert.deepEqual(tokenize('   # only a comment'), []);
+  assert.deepEqual(tokenize(''), []);
+  assert.deepEqual(tokenize("''"), ['']);
+  assert.throws(() => tokenize('say "open'), /missing closing quote/);
+  assert.throws(() => tokenize("say 'open"), /missing closing quote/);
+  assert.throws(() => tokenize('x'.repeat(5000)), /too long/);
+  for (const w of ['plain', 'two words', "it's", 'a"b', '#x', '']) assert.deepEqual(tokenize(`cmd ${quoteWord(w)}`), ['cmd', w]);
+});
+
+test('parseArgs: tmux getopt rules', () => {
+  const spec = findCommand('split-window');
+  assert.deepEqual(parseArgs(spec, ['-hd', '-p30', 'sh']), { flags: { h: true, d: true, p: '30' }, args: ['sh'] });
+  assert.deepEqual(parseArgs(spec, ['-p', '40', '--', '-weird']).args, ['-weird']);
+  assert.throws(() => parseArgs(spec, ['-x']), /unknown flag -x/);
+  assert.throws(() => parseArgs(spec, ['-p']), /needs a value/);
+  assert.throws(() => parseArgs(spec, ['a', 'b']), /too many arguments/);
+  assert.deepEqual(parseArgs(findCommand('resize-pane'), ['-L', '5']).args, ['5']);
+  assert.equal(parseArgs(findCommand('capture-pane'), ['-S', '-100', '-p']).flags.S, '-100');
+  assert.throws(() => parseArgs(findCommand('send-keys'), ['--evil', 'x']), /unknown option/);
+});
+
+test('every tmux short name resolves to its command', () => {
+  const short = { ls: 'list-sessions', lsw: 'list-windows', lsp: 'list-panes', neww: 'new-window', splitw: 'split-window',
+    renamew: 'rename-window', killp: 'kill-pane', killw: 'kill-window', swapp: 'swap-pane', rotatew: 'rotate-window',
+    breakp: 'break-pane', joinp: 'join-pane', resizep: 'resize-pane', selectl: 'select-layout', send: 'send-keys',
+    capturep: 'capture-pane', set: 'set-option', bind: 'bind-key', unbind: 'unbind-key', source: 'source-file' };
+  for (const [a, name] of Object.entries(short)) assert.equal(findCommand(a)?.name, name, a);
+  for (const name of ['list-commands', 'list-keys']) assert.ok(findCommand(name));
+  assert.ok(commandNames().includes('capturep'));
+});
+
+test('no command runs an OS program', async () => {
+  const ctx = fakeCtx();
+  for (const line of ['run-shell "calc.exe"', 'run calc', 'if-shell true "kill-server"', 'pipe-pane "cat > x"', 'respawn-pane cmd', 'new-session', 'kill-server']) {
+    const r = await run(ctx, line);
+    assert.equal(r.ok, false, line);
+    assert.match(r.error, /not available in qmux/);
+  }
+  const r = await run(ctx, 'new-window "powershell -c calc"');
+  assert.equal(r.ok, false);
+  assert.match(r.error, /not a profile/);
+  assert.match((await run(ctx, 'split-window cmd.exe')).error, /not a profile/);
+  assert.match((await run(ctx, 'bind X run-shell calc')).error, /not available/);
+  assert.match((await run(ctx, 'frobnicate')).error, /unknown command/);
+  assert.equal(ctx.spawned.length, 2, 'nothing new was started');
+});
+
+test('listing commands', async () => {
+  const ctx = fakeCtx();
+  const ls = await run(ctx, 'ls');
+  assert.equal(ls.ok, true);
+  assert.match(ls.output, /^home: 1 window \(general\) \(current\)$/m);
+  assert.match(ls.output, /^bb: 0 windows \(bugbounty\)$/m);
+  assert.match((await run(ctx, 'lsw')).output, /^0: sh\* \(2 panes\) \[home\]/);
+  ctx.options['base-index'] = 1;
+  assert.match((await run(ctx, 'list-windows')).output, /^1: /);
+  const lsp = (await run(ctx, 'lsp')).output.split('\n');
+  assert.equal(lsp.length, 2);
+  assert.match(lsp[1], /^1: %2 \[PC\] sh 100x30 running \[home\] \(active\)$/);
+  assert.match((await run(ctx, 'list-panes -a')).output, /^1\.0: %1/m);
+  assert.match((await run(ctx, 'list-commands')).output, /^send-keys \(send\) /m);
+  ctx.bindings.K = 'kill-window';
+  ctx.bindings.x = null;
+  const keys = (await run(ctx, 'list-keys')).output;
+  assert.match(keys, /^prefix Space +next layout/m);
+  assert.match(keys, /^prefix K +kill-window$/m);
+  assert.match(keys, /^prefix x +\(unbound\)$/m);
+  assert.doesNotMatch(keys, /close the pane/, 'an unbound default is not listed twice');
+});
+
+test('windows and panes: new, split, rename, kill', async () => {
+  const ctx = fakeCtx({ n: 1 });
+  let r = await run(ctx, 'new-window -n logs -t bb');
+  assert.equal(r.ok, true, r.error);
+  let lay = ctx.layout();
+  assert.equal(lay.windows.length, 2);
+  assert.equal(lay.windows[1].name, 'logs');
+  assert.equal(lay.windows[1].workspace, 'bb');
+  assert.equal(lay.current, lay.windows[1].id);
+  assert.match((await run(ctx, 'neww -t nowhere')).error, /unknown workspace/);
+  r = await run(ctx, 'splitw -h -p 30 -t 1 zsh');
+  assert.equal(r.ok, true, r.error);
+  lay = ctx.layout();
+  assert.equal(lay.windows[0].root.dir, 'row');
+  assert.equal(Math.round(lay.windows[0].root.sizes[1] * 100), 30);
+  assert.equal(ctx.spawned.at(-1).profile, 'zsh');
+  assert.equal(ctx.spawned.at(-1).cols, 49, 'the new pane gets half the width');
+  assert.match((await run(ctx, 'split-window -p 5')).error, /percent/);
+  assert.equal((await run(ctx, 'rename-window -t 0 "my work"')).ok, true);
+  assert.equal(ctx.layout().windows[0].name, 'my work');
+  assert.equal((await run(ctx, 'kill-pane -t %3')).ok, true);
+  assert.deepEqual(ctx.closed, [3]);
+  assert.equal((await run(ctx, 'killw -t 1')).ok, true);
+  assert.equal(ctx.layout().windows.length, 1);
+  assert.match((await run(ctx, 'kill-pane -t 99')).error, /no pane 99/);
+  assert.match((await run(ctx, 'kill-pane -t "1;x"')).error, /bad pane target/);
+});
+
+test('layout commands: select-layout, next-layout, swap, rotate, resize, break, join', async () => {
+  const ctx = fakeCtx({ n: 3 });
+  const leaves = () => L.leaves(L.currentWindow(ctx.layout()).root);
+  assert.equal((await run(ctx, 'selectl main-vertical')).output, 'main-vertical');
+  assert.equal(L.currentWindow(ctx.layout()).root.dir, 'row');
+  assert.match((await run(ctx, 'select-layout spiral')).error, /unknown layout/);
+  assert.equal((await run(ctx, 'next-layout')).output, 'tiled');
+  assert.equal((await run(ctx, 'select-layout -n')).output, 'even-horizontal');
+  assert.equal((await run(ctx, 'previous-layout')).output, 'tiled');
+  await run(ctx, 'select-layout even-horizontal');
+  assert.deepEqual(leaves(), [1, 2, 3]);
+  await run(ctx, 'swap-pane -U');            // active is 3: swaps with 2
+  assert.deepEqual(leaves(), [1, 3, 2]);
+  await run(ctx, 'swapp -s 1 -t 2');
+  assert.deepEqual(leaves(), [2, 3, 1]);
+  await run(ctx, 'rotate-window');
+  assert.deepEqual(leaves(), [3, 1, 2]);
+  await run(ctx, 'rotatew -D');
+  assert.deepEqual(leaves(), [2, 3, 1]);
+  const before = L.currentWindow(ctx.layout()).root.sizes[0];
+  assert.equal((await run(ctx, 'resize-pane -t 2 -R 10')).ok, true);
+  assert.ok(L.currentWindow(ctx.layout()).root.sizes[0] > before);
+  assert.match((await run(ctx, 'resizep -t 2')).error, /give a direction/);
+  assert.equal((await run(ctx, 'resize-pane -Z -t 2')).ok, true);
+  assert.equal(L.currentWindow(ctx.layout()).zoom, true);
+  assert.equal((await run(ctx, 'break-pane -s 3 -n solo')).ok, true);
+  assert.equal(ctx.layout().windows.length, 2);
+  assert.equal(L.currentWindow(ctx.layout()).name, 'solo');
+  assert.equal((await run(ctx, 'join-pane -h -s 3 -t 1')).ok, true);
+  assert.equal(ctx.layout().windows.length, 1);
+  assert.deepEqual(leaves(), [2, 1, 3]);
+  assert.match((await run(ctx, 'join-pane -s 1 -t 1')).error, /same pane/);
+  assert.match((await run(ctx, 'joinp')).error, /usage/);
+  assert.equal((await run(ctx, 'select-pane -t 1')).ok, true);
+  assert.equal(L.currentWindow(ctx.layout()).active, 1);
+});
+
+test('send-keys: key names, literal text, no control characters', async () => {
+  const ctx = fakeCtx();
+  assert.equal((await run(ctx, 'send-keys -t 1 "dir" Enter')).ok, true);
+  assert.deepEqual(ctx.inputs.at(-1), [1, 'dir\r']);
+  await run(ctx, 'send -t 2 C-c C-d Escape Tab Up Down Left Right');
+  assert.equal(ctx.inputs.at(-1)[1], '\x03\x04\x1b\t\x1b[A\x1b[B\x1b[D\x1b[C');
+  await run(ctx, 'send -l -t 1 Enter');
+  assert.deepEqual(ctx.inputs.at(-1), [1, 'Enter'], '-l sends key names as text');
+  await run(ctx, 'send -t 1 "a\x1b[31mb\x07"');
+  assert.deepEqual(ctx.inputs.at(-1), [1, 'a[31mb'], 'control characters in text are dropped');
+  assert.equal(keyBytes('C-a'), '\x01');
+  assert.equal(keyBytes('M-x'), '\x1bx');
+  assert.equal(keyBytes('hello'), null);
+  assert.match((await run(ctx, 'send-keys -t 1')).error, /usage/);
+});
+
+test('send-keys to a [MAC] pane: secrets stay on the PC unless asked', async () => {
+  const ctx = fakeCtx({ n: 2, hosts: { 2: 'mac' } });
+  const r = await run(ctx, `send-keys -t 2 "curl -H 'Authorization: Bearer ${JWT}'" Enter`);
+  assert.equal(r.ok, false);
+  assert.match(r.error, /\[MAC\].*secret/);
+  assert.ok(!r.error.includes(JWT));
+  assert.equal(ctx.inputs.length, 0, 'nothing was sent');
+  assert.equal((await run(ctx, `send-keys --mask -t 2 "token ${JWT}" Enter`)).ok, true);
+  assert.equal(ctx.inputs.at(-1)[1], 'token ****\r');
+  assert.equal((await run(ctx, `send-keys --raw -t 2 "${JWT}"`)).ok, true);
+  assert.equal(ctx.inputs.at(-1)[1], JWT);
+  assert.match(ctx.logs.at(-1), /unmasked text sent to \[MAC\] pane 2/);
+  assert.equal((await run(ctx, `send-keys -t 1 "${JWT}"`)).ok, true, 'a [PC] pane takes it as is');
+  ctx.pane(2).state = 'reconnecting';
+  assert.match((await run(ctx, 'send -t 2 ls')).error, /reconnecting/);
+});
+
+test('capture-pane is redacted; without -p it saves a file', async () => {
+  const ctx = fakeCtx();
+  const r = await run(ctx, 'capture-pane -p -t 1');
+  assert.equal(r.ok, true);
+  assert.match(r.output, /^screen of 1/);
+  assert.match(r.output, /Authorization: Bearer \*\*\*\*/);
+  assert.ok(!r.output.includes(JWT));
+  assert.equal((await run(ctx, 'capturep -t 2')).output, 'saved: run/snapshots/pane-2.txt');
+  let asked = 0;
+  ctx.capture = async (id, lines) => { asked = lines; return ''; };
+  await run(ctx, 'capture-pane -p -S -100');
+  assert.equal(asked, 130);
+  await run(ctx, 'capture-pane -p -S -');
+  assert.equal(asked, 2000);
+  await run(ctx, 'capture-pane -p');
+  assert.equal(asked, 30);
+});
+
+test('set-option accepts only the safe options', async () => {
+  const ctx = fakeCtx();
+  assert.equal((await run(ctx, 'set -g prefix C-a')).ok, true);
+  assert.equal(ctx.options.prefix, 'C-a');
+  assert.match((await run(ctx, 'set prefix M-x')).error, /unsupported prefix/);
+  assert.equal((await run(ctx, 'set-option history-limit 20000')).ok, true);
+  assert.equal(ctx.options['history-limit'], 20000);
+  assert.match((await run(ctx, 'set history-limit 9999999')).error, /100 to 50000/);
+  await run(ctx, 'set mouse');
+  assert.equal(ctx.options.mouse, 'off', 'mouse without a value toggles');
+  await run(ctx, 'set base-index 1');
+  await run(ctx, 'set escape-time 0');
+  assert.equal(ctx.options['escape-time'], 0);
+  await run(ctx, 'set -u escape-time');
+  assert.equal(ctx.options['escape-time'], 500);
+  for (const bad of ['default-shell /bin/sh', 'default-command calc', 'status-right "#(calc)"', '@x 1']) {
+    assert.match((await run(ctx, `set ${bad}`)).error, /unknown or unsafe option/, bad);
+  }
+  assert.match((await run(ctx, 'show-options')).output, /^base-index 1$/m);
+});
+
+test('bind-key / unbind-key and the browser prefix handler', async () => {
+  const ctx = fakeCtx();
+  assert.equal((await run(ctx, 'bind K kill-window')).ok, true);
+  assert.equal((await run(ctx, "bind-key -T prefix S send-keys 'git status' Enter")).ok, true);
+  assert.equal(ctx.bindings.S, "send-keys 'git status' Enter");
+  assert.equal((await run(ctx, 'bind Space select-layout tiled')).ok, true);
+  assert.equal(ctx.bindings[' '], 'select-layout tiled');
+  assert.equal((await run(ctx, 'unbind x')).ok, true);
+  assert.equal(ctx.bindings.x, null);
+  assert.match((await run(ctx, 'bind -T root a kill-pane')).error, /only the prefix table/);
+  assert.match((await run(ctx, 'bind F1 kill-pane')).error, /bad key/);
+  assert.match((await run(ctx, 'bind q split-window -z')).error, /unknown flag/);
+  assert.match((await run(ctx, `bind q send-keys ${JWT}`)).error, /secret/);
+  const h = new PrefixHandler('C-b', ctx.bindings);
+  const key = (k) => { h.keydown({ key: 'b', ctrlKey: true }); return h.keydown({ key: k }); };
+  assert.deepEqual(key('S'), { cmd: 'run', line: "send-keys 'git status' Enter" });
+  assert.deepEqual(key('x'), { cmd: 'cancel' });
+  assert.deepEqual(key(' '), { cmd: 'run', line: 'select-layout tiled' });
+  assert.deepEqual(key('{'), { cmd: 'run', line: 'swap-pane -U' });
+  assert.deepEqual(key(':'), { cmd: 'command-prompt' });
+  await run(ctx, 'unbind -a');
+  assert.deepEqual(ctx.bindings, {});
+});
+
+test('qmux.conf: bad lines are reported with their number, the rest still runs', async () => {
+  const ctx = fakeCtx();
+  const text = ['# qmux.conf', 'set -g base-index 1', 'set default-shell /bin/sh', '', 'bind K kill-window', 'run-shell "calc"',
+    'rename-window "unterminated', 'select-layout even-vertical  # trailing comment'].join('\r\n');
+  const r = await sourceText(ctx, text, 'qmux.conf');
+  assert.equal(r.ran, 3);
+  assert.deepEqual(r.errors.map((e) => e.split(': ')[0]), ['qmux.conf:3', 'qmux.conf:6', 'qmux.conf:7']);
+  assert.equal(ctx.options['base-index'], 1);
+  assert.equal(ctx.bindings.K, 'kill-window');
+  assert.equal(L.currentWindow(ctx.layout()).layout, 'even-vertical');
+});
+
+test('source-file reads only allowed conf files and limits nesting', async () => {
+  const ctx = fakeCtx();
+  ctx.conf['extra.conf'] = 'set mouse off\nbogus\n';
+  let r = await run(ctx, 'source-file extra.conf');
+  assert.equal(r.ok, false);
+  assert.match(r.error, /^extra\.conf:2: unknown command: bogus \(/);
+  assert.equal(ctx.options.mouse, 'off');
+  for (const bad of ['../config.json', 'C:\\Windows\\win.ini', '/etc/passwd', '..\\run\\tokens.json', 'tokens.json']) {
+    r = await run(ctx, `source-file ${quoteWord(bad)}`);
+    assert.equal(r.ok, false, bad);
+    assert.match(r.error, /cannot read the file|refused/, bad);
+  }
+  assert.equal((await run(ctx, 'source -q missing.conf')).ok, true, '-q: a missing file is fine');
+  assert.match((await run(ctx, 'source missing.conf')).error, /no such file/);
+  ctx.conf['loop.conf'] = 'source-file loop.conf';
+  r = await run(ctx, 'source loop.conf');
+  assert.equal(r.ok, false);
+  assert.match(r.error, /nested more than 4 deep/);
+});
+
+test('replies never carry a secret', async () => {
+  const ctx = fakeCtx();
+  ctx.pane(1).title = `curl ${JWT}`;
+  for (const line of ['lsp', 'lsw', `rename-window ${JWT}`, 'lsw', `frob ${JWT}`, `${JWT}`]) {
+    const r = await run(ctx, line);
+    assert.ok(!JSON.stringify(r).includes(JWT), line);
+  }
+  const r = await execute(ctx, ['capture-pane', '-p']);
+  assert.ok(!r.output.includes('BEGIN'));
+  ctx.capture = async () => '-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----';
+  assert.doesNotMatch((await execute(ctx, ['capture-pane', '-p'])).output, /\nabc\n/);
+  assert.equal((await execute(ctx, [])).ok, false);
+  assert.equal((await execute(ctx, [1, 2])).ok, false);
+});

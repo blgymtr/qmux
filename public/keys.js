@@ -20,8 +20,12 @@ const COMMANDS = {
   '/': 'search',
   '[': 'copy-mode',
   '?': 'help',
+  ':': 'command-prompt',
   Escape: 'cancel',
 };
+
+// Default keys that run a hub command (stage 10). bind-key / unbind-key can change any key.
+export const DEFAULT_LINES = { ' ': 'next-layout', '{': 'swap-pane -U', '}': 'swap-pane -D' };
 
 export const KEY_HELP = [
   ['%', 'split left / right'],
@@ -33,6 +37,9 @@ export const KEY_HELP = [
   ['c', 'new window'],
   ['n / p', 'next / previous window'],
   ['0-9', 'go to window'],
+  ['Space', 'next layout (next-layout)'],
+  ['{ / }', 'swap the pane with the previous / next one'],
+  [':', 'command prompt (tmux commands; list-commands shows them)'],
   ['/', 'search in the pane'],
   ['[', 'copy mode (arrows, PgUp/PgDn, y copies, q leaves)'],
   ['d', 'detach'],
@@ -86,10 +93,14 @@ export function parsePrefix(spec = 'C-b') {
 }
 
 export class PrefixHandler {
-  constructor(spec = 'C-b') {
+  constructor(spec = 'C-b', bindings = {}) {
     this.prefix = parsePrefix(spec);
     this.armed = false;
+    this.bindings = bindings;
   }
+
+  // bind-key / unbind-key from the hub: key -> command line, or null for an unbound key.
+  setBindings(bindings) { this.bindings = bindings && typeof bindings === 'object' ? bindings : {}; }
 
   isPrefix(ev) {
     return ev.ctrlKey && !ev.altKey && !ev.metaKey && typeof ev.key === 'string' && ev.key.toLowerCase() === this.prefix.key;
@@ -103,7 +114,12 @@ export class PrefixHandler {
     if (MODIFIERS.has(ev.key)) return { cmd: 'wait' }; // e.g. Shift on the way to '%'
     this.armed = false;
     if (this.isPrefix(ev)) return { cmd: 'send-prefix', data: String.fromCharCode(this.prefix.code) };
+    if (Object.hasOwn(this.bindings, ev.key)) {
+      const line = this.bindings[ev.key];
+      return typeof line === 'string' ? { cmd: 'run', line } : { cmd: 'cancel' };
+    }
     if (/^[0-9]$/.test(ev.key)) return { cmd: 'select-window', index: Number(ev.key) };
+    if (Object.hasOwn(DEFAULT_LINES, ev.key)) return { cmd: 'run', line: DEFAULT_LINES[ev.key] };
     return { cmd: COMMANDS[ev.key] || 'cancel' };
   }
 }

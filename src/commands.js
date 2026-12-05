@@ -1,0 +1,578 @@
+// qmux command engine (stage 10): one parser and one executor for Ctrl+B :, the qmux CLI and
+// qmux.conf. Commands are qmux's own tmux-style commands only. Nothing here runs an OS program:
+// there is no run-shell, and new panes start only config.json profiles, picked by name.
+//
+// The hub hands execute() a context object (see makeContext in server.js; the tests use a fake):
+//   layout() / setLayout(next)        the shared window layout
+//   panes() / pane(id)                pane infos
+//   spawn({ profile, workspace, cols, rows }) -> info
+//   closePane(id), input(id, bytes) -> bool
+//   capture(id, lines) -> Promise<text>, saveCapture(id) -> Promise<{ ok, file, error }>
+//   options, setOption(name, value), bindings, setBinding(key, line | null)
+//   profiles (ids), workspaces ([{ id, type }]), defaults { profile, workspace }
+//   readConf(arg) -> { label, text }  (throws when the path is not an allowed qmux.conf)
+//   log(line)
+// Every reply is passed through redact.js (and the private-key mask) before it leaves.
+import * as L from '../public/layout.js';
+import { KEY_HELP, DEFAULT_LINES, parsePrefix } from '../public/keys.js';
+import { splitSize } from '../public/ui.js';
+import { redactText } from './redact.js';
+import { unmasked } from './interlock.js';
+import { maskKeyBlocks } from './gitdiff.js';
+import { cleanText, needsWarning, maskForMac } from './sendpane.js';
+import { CAPTURE_LINES } from './capture.js';
+
+export const LINE_MAX = 4096;
+export const CONF_MAX_LINES = 1000;
+export const SOURCE_DEPTH = 4;
+const OUTPUT_MAX = 512 * 1024;
+
+export class CommandError extends Error {}
+const fail = (msg) => { throw new CommandError(msg); };
+
+// ---------------------------------------------------------------- parser
+
+// Splits one command line into words. 'single quotes' are literal, "double quotes" take \" and \\,
+// a backslash outside quotes escapes the next character, and # starts a comment (outside quotes,
+// at the start of a word). Returns [] for a blank or comment-only line.
+export function tokenize(line) {
+  const s = String(line);
+  if (s.length > LINE_MAX) fail(`line too long (at most ${LINE_MAX} characters)`);
+  const words = [];
+  let cur = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === "'") {
+      const end = s.indexOf("'", i + 1);
+      if (end < 0) fail('missing closing quote (\')');
+      cur = (cur ?? '') + s.slice(i + 1, end);
+      i = end;
+    } else if (c === '"') {
+      let j = i + 1;
+      let out = '';
+      for (; j < s.length && s[j] !== '"'; j++) {
+        if (s[j] === '\\' && (s[j + 1] === '"' || s[j + 1] === '\\')) out += s[++j];
+        else out += s[j];
+      }
+      if (j >= s.length) fail('missing closing quote (")');
+      cur = (cur ?? '') + out;
+      i = j;
+    } else if (c === '\\' && i + 1 < s.length) {
+      cur = (cur ?? '') + s[++i];
+    } else if (c === '#' && cur === null) {
+      break;
+    } else if (/\s/.test(c)) {
+      if (cur !== null) { words.push(cur); cur = null; }
+    } else {
+      cur = (cur ?? '') + c;
+    }
+  }
+  if (cur !== null) words.push(cur);
+  return words;
+}
+
+// Quotes a word so tokenize() gives it back unchanged (for list-keys and messages).
+export function quoteWord(w) {
+  return /^[A-Za-z0-9_.,:%@+=\/-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`;
+}
+
+// tmux-style getopt for one command: flags before the first plain word, clustered boolean flags
+// (-hd), value flags (-t 1 or -t1), -- ends the flags. long: qmux's own --words.
+export function parseArgs(spec, argv) {
+  const flags = {};
+  const args = [];
+  let i = 0;
+  for (; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') { i++; break; }
+    if (a.startsWith('--') && a.length > 2) {
+      const name = a.slice(2);
+      if (!(spec.long || []).includes(name)) fail(`${spec.name}: unknown option ${a.slice(0, 40)}`);
+      flags[name] = true;
+      continue;
+    }
+    if (!a.startsWith('-') || a.length < 2 || /^-\d/.test(a) && !(spec.bool || '').includes(a[1])) break;
+    for (let k = 1; k < a.length; k++) {
+      const f = a[k];
+      if ((spec.value || '').includes(f)) {
+        const v = k + 1 < a.length ? a.slice(k + 1) : argv[++i];
+        if (v === undefined) fail(`${spec.name}: -${f} needs a value`);
+        flags[f] = v;
+        break;
+      }
+      if (!(spec.bool || '').includes(f)) fail(`${spec.name}: unknown flag -${f}`);
+      flags[f] = true;
+    }
+  }
+  args.push(...argv.slice(i));
+  const [min, max] = spec.args || [0, 0];
+  if (args.length < min) fail(`usage: ${spec.name} ${spec.usage}`);
+  if (max !== Infinity && args.length > max) fail(`${spec.name}: too many arguments (usage: ${spec.name} ${spec.usage})`);
+  return { flags, args };
+}
+
+// ---------------------------------------------------------------- targets and helpers
+
+const int = (v, what, lo, hi) => {
+  const n = Number(v);
+  if (!/^-?\d+$/.test(String(v)) || n < lo || n > hi) fail(`${what} must be a whole number from ${lo} to ${hi}`);
+  return n;
+};
+
+const baseIndex = (ctx) => Number(ctx.options['base-index']) || 0;
+
+function currentPaneId(ctx) {
+  const w = L.currentWindow(ctx.layout());
+  if (!w) fail('no current pane (no window open); use -t <pane>');
+  return w.active;
+}
+
+// Pane targets are qmux pane ids, as the UI shows them: 3 or %3. Default: the current pane.
+function paneTarget(ctx, spec) {
+  if (spec === undefined) return currentPaneId(ctx);
+  const m = /^%?(\d{1,9})$/.exec(String(spec));
+  if (!m) fail(`bad pane target: ${String(spec).slice(0, 40)} (use a pane id, like 3 or %3)`);
+  const id = Number(m[1]);
+  if (!ctx.pane(id)) fail(`no pane ${id}`);
+  return id;
+}
+
+// Window targets: index as listed (base-index applies), :index or @id. Default: the current window.
+function windowTarget(ctx, spec) {
+  const lay = ctx.layout();
+  if (spec === undefined) {
+    const w = L.currentWindow(lay);
+    if (!w) fail('no window open');
+    return w;
+  }
+  const s = String(spec);
+  let m = /^@(\d{1,9})$/.exec(s);
+  if (m) return L.findWindow(lay, Number(m[1])) || fail(`no window @${m[1]}`);
+  m = /^:?(\d{1,4})$/.exec(s);
+  if (!m) fail(`bad window target: ${s.slice(0, 40)} (use an index like 1, :1 or @id)`);
+  const w = lay.windows[Number(m[1]) - baseIndex(ctx)];
+  return w || fail(`no window ${m[1]}`);
+}
+
+function profileArg(ctx, name, fallback) {
+  if (name === undefined) return fallback;
+  if (!ctx.profiles.includes(name)) {
+    fail(`not a profile: ${String(name).slice(0, 40)} (qmux starts only config.json profiles: ${ctx.profiles.join(', ')})`);
+  }
+  return name;
+}
+
+const hostTag = (h) => (h === 'mac' ? '[MAC]' : '[PC]');
+
+function windowCells(ctx, win) {
+  for (const r of L.computeRects(win.root).panes) {
+    const p = ctx.pane(r.pane);
+    if (p && r.w > 0 && r.h > 0) return { cols: Math.round(p.cols / r.w), rows: Math.round(p.rows / r.h) };
+  }
+  return { cols: 120, rows: 32 };
+}
+
+function liveInput(ctx, id) {
+  const p = ctx.pane(id);
+  if (p.state === 'exited' || p.state === 'reconnecting') fail(`pane ${id} is ${p.state}`);
+  return p;
+}
+
+// ---------------------------------------------------------------- send-keys
+
+const KEYS = {
+  Enter: '\r', 'C-m': '\r', Escape: '\x1b', Tab: '\t', BTab: '\x1b[Z', Space: ' ', BSpace: '\x7f',
+  Up: '\x1b[A', Down: '\x1b[B', Right: '\x1b[C', Left: '\x1b[D', Home: '\x1b[H', End: '\x1b[F',
+  PageUp: '\x1b[5~', PPage: '\x1b[5~', PageDown: '\x1b[6~', NPage: '\x1b[6~', DC: '\x1b[3~', Delete: '\x1b[3~', IC: '\x1b[2~',
+};
+
+// A key name -> its bytes, or null when the word is plain text.
+export function keyBytes(word) {
+  if (Object.hasOwn(KEYS, word)) return KEYS[word];
+  let m = /^C-([a-zA-Z])$/.exec(word);
+  if (m) return String.fromCharCode(m[1].toLowerCase().charCodeAt(0) & 0x1f);
+  m = /^M-([\x21-\x7e])$/.exec(word);
+  if (m) return `\x1b${m[1]}`;
+  return null;
+}
+
+// Literal text: control characters dropped (keys go by name), line breaks typed as Enter.
+const literal = (text) => cleanText(text).replace(/\n/g, '\r');
+
+// ---------------------------------------------------------------- options and keys
+
+export const OPTIONS = {
+  prefix: { def: 'C-b', check: (v) => { parsePrefix(v); return String(v).toLowerCase().replace(/^c-/, 'C-'); } },
+  'history-limit': { def: 5000, check: (v) => int(v, 'history-limit', 100, 50000) },
+  mouse: { def: 'on', check: (v) => (v === 'on' || v === 'off' ? v : fail('mouse must be on or off')) },
+  'base-index': { def: 0, check: (v) => int(v, 'base-index', 0, 9) },
+  'escape-time': { def: 500, check: (v) => int(v, 'escape-time', 0, 5000) },
+};
+
+export function defaultOptions(config = {}) {
+  const o = Object.fromEntries(Object.entries(OPTIONS).map(([k, v]) => [k, v.def]));
+  try { o.prefix = OPTIONS.prefix.check(config.prefix || 'C-b'); } catch { /* keep C-b */ }
+  return o;
+}
+
+// The key a binding is stored under: what the browser's KeyboardEvent.key gives.
+export function bindKey(name) {
+  const s = String(name);
+  if (s === 'Space') return ' ';
+  if (/^[\x21-\x7e]$/.test(s)) return s;
+  return fail(`bad key: ${s.slice(0, 20)} (one printable character, or Space)`);
+}
+const keyName = (k) => (k === ' ' ? 'Space' : k);
+
+// ---------------------------------------------------------------- commands
+
+const REFUSED = ['run-shell', 'run', 'if-shell', 'if', 'pipe-pane', 'pipep', 'respawn-pane', 'respawnp', 'respawn-window', 'respawnw',
+  'display-popup', 'popup', 'new-session', 'new', 'kill-server', 'command-prompt', 'confirm-before', 'confirm'];
+
+const COMMANDS = [];
+const BY_NAME = new Map();
+function def(name, alias, usage, spec, run) {
+  const c = { name, alias, usage, ...spec, run };
+  COMMANDS.push(c);
+  BY_NAME.set(name, c);
+  if (alias) BY_NAME.set(alias, c);
+}
+
+def('list-sessions', 'ls', '', {}, (ctx) => {
+  const lay = ctx.layout();
+  const cur = L.currentWindow(lay);
+  return ctx.workspaces.map((w) => {
+    const n = lay.windows.filter((x) => x.workspace === w.id).length;
+    return `${w.id}: ${n} window${n === 1 ? '' : 's'} (${w.type})${cur && cur.workspace === w.id ? ' (current)' : ''}`;
+  }).join('\n');
+});
+
+def('list-windows', 'lsw', '[-t workspace]', { value: 't' }, (ctx, { flags }) => {
+  const lay = ctx.layout();
+  const b = baseIndex(ctx);
+  const lines = [];
+  lay.windows.forEach((w, i) => {
+    if (flags.t !== undefined && w.workspace !== flags.t) return;
+    const n = L.leaves(w.root).length;
+    const title = w.name || (ctx.pane(w.active) || {}).title || '';
+    lines.push(`${i + b}: ${title}${w.id === lay.current ? '*' : ''}${w.zoom ? 'Z' : ''} (${n} pane${n === 1 ? '' : 's'}) [${w.workspace}] @${w.id}${w.layout ? ` ${w.layout}` : ''}`);
+  });
+  return lines.join('\n');
+});
+
+def('list-panes', 'lsp', '[-a] [-t window]', { bool: 'a', value: 't' }, (ctx, { flags }) => {
+  const lay = ctx.layout();
+  const wins = flags.a ? lay.windows : [windowTarget(ctx, flags.t)];
+  const lines = [];
+  for (const w of wins) {
+    L.leaves(w.root).forEach((id, i) => {
+      const p = ctx.pane(id);
+      if (!p) return;
+      const where = flags.a ? `${lay.windows.indexOf(w) + baseIndex(ctx)}.${i}` : `${i}`;
+      lines.push(`${where}: %${id} ${hostTag(p.host)} ${p.title} ${p.cols}x${p.rows} ${p.state} [${p.workspace}]${id === w.active ? ' (active)' : ''}`);
+    });
+  }
+  return lines.join('\n');
+});
+
+def('list-commands', 'lscm', '', {}, () => COMMANDS.map((c) => `${c.name}${c.alias ? ` (${c.alias})` : ''} ${c.usage}`.trimEnd()).join('\n'));
+
+def('list-keys', 'lsk', '', {}, (ctx) => {
+  const lines = KEY_HELP.map(([k, what]) => {
+    const key = k === 'Space' ? ' ' : k.length === 1 ? k : null;
+    if (key && Object.hasOwn(ctx.bindings, key)) return null; // overridden below
+    return `prefix ${k.padEnd(12)} ${what}`;
+  }).filter(Boolean);
+  for (const [k, line] of Object.entries(ctx.bindings)) {
+    lines.push(`prefix ${keyName(k).padEnd(12)} ${line === null ? '(unbound)' : line}`);
+  }
+  return lines.join('\n');
+});
+
+def('new-window', 'neww', '[-d] [-n name] [-t workspace] [profile]', { bool: 'd', value: 'nt', args: [0, 1] }, (ctx, { flags, args }) => {
+  const cur = L.currentWindow(ctx.layout());
+  const workspace = flags.t ?? (cur ? cur.workspace : ctx.defaults.workspace);
+  if (!ctx.workspaces.some((w) => w.id === workspace)) fail(`unknown workspace: ${String(workspace).slice(0, 40)}`);
+  const profile = profileArg(ctx, args[0], ctx.defaults.profile);
+  const size = cur ? windowCells(ctx, cur) : { cols: 120, rows: 32 };
+  const info = ctx.spawn({ profile, workspace, ...size });
+  let next = L.addWindow(ctx.layout(), { pane: info.id, workspace, name: flags.n ? String(flags.n).slice(0, 60) : '' });
+  if (flags.d && cur) next = L.selectWindow(next, cur.id);
+  ctx.setLayout(next);
+  return `new window with pane %${info.id} (${profile}) in ${workspace}`;
+});
+
+def('split-window', 'splitw', '[-h|-v] [-d] [-p percent] [-t pane] [profile]', { bool: 'hvd', value: 'pt', args: [0, 1] }, (ctx, { flags, args }) => {
+  const target = paneTarget(ctx, flags.t);
+  const t = ctx.pane(target);
+  const dir = flags.h ? 'row' : 'col';
+  const pct = flags.p === undefined ? 50 : int(flags.p, 'percent', 10, 90);
+  const profile = profileArg(ctx, args[0], t.profile);
+  const before = ctx.layout();
+  if (!L.windowOfPane(before, target)) fail(`pane ${target} is not in any window`);
+  const info = ctx.spawn({ profile, workspace: t.workspace, ...splitSize(t.cols, t.rows, dir) });
+  let next = L.splitPane(ctx.layout(), target, info.id, dir, pct / 100);
+  if (flags.d) next = L.selectPane(next, target);
+  ctx.setLayout(next);
+  return `split pane %${target}: new pane %${info.id} (${profile})`;
+});
+
+def('rename-window', 'renamew', '[-t window] name', { value: 't', args: [1, 1] }, (ctx, { flags, args }) => {
+  const w = windowTarget(ctx, flags.t);
+  ctx.setLayout(L.renameWindow(ctx.layout(), w.id, args[0]));
+  return '';
+});
+
+def('kill-pane', 'killp', '[-t pane]', { value: 't' }, (ctx, { flags }) => {
+  const id = paneTarget(ctx, flags.t);
+  ctx.closePane(id);
+  return `closed pane %${id}`;
+});
+
+def('kill-window', 'killw', '[-t window]', { value: 't' }, (ctx, { flags }) => {
+  const w = windowTarget(ctx, flags.t);
+  const ids = L.leaves(w.root);
+  for (const id of ids) ctx.closePane(id);
+  return `closed ${ids.length} pane${ids.length === 1 ? '' : 's'}`;
+});
+
+def('select-window', 'selectw', '-t window', { value: 't' }, (ctx, { flags }) => {
+  ctx.setLayout(L.selectWindow(ctx.layout(), windowTarget(ctx, flags.t).id));
+  return '';
+});
+
+def('select-pane', 'selectp', '[-L|-R|-U|-D] [-t pane]', { bool: 'LRUD', value: 't' }, (ctx, { flags }) => {
+  let id = paneTarget(ctx, flags.t);
+  const dir = flags.L ? 'left' : flags.R ? 'right' : flags.U ? 'up' : flags.D ? 'down' : null;
+  if (dir) {
+    const w = L.windowOfPane(ctx.layout(), id);
+    const n = w ? L.neighbor(ctx.layout(), w.id, id, dir) : null;
+    if (n === null) return '';
+    id = n;
+  }
+  ctx.setLayout(L.selectPane(ctx.layout(), id));
+  return '';
+});
+
+def('select-layout', 'selectl', '[-n|-p] [-t window] [layout]', { bool: 'np', value: 't', args: [0, 1] }, (ctx, { flags, args }) => {
+  const w = windowTarget(ctx, flags.t);
+  if (flags.n || flags.p) ctx.setLayout(L.nextLayout(ctx.layout(), w.id, flags.p ? -1 : 1));
+  else if (args[0] === undefined) fail(`select-layout: name a layout (${L.LAYOUTS.join(', ')})`);
+  else if (!L.LAYOUTS.includes(args[0])) fail(`unknown layout: ${args[0].slice(0, 40)} (${L.LAYOUTS.join(', ')})`);
+  else ctx.setLayout(L.selectLayout(ctx.layout(), w.id, args[0]));
+  return L.findWindow(ctx.layout(), w.id).layout;
+});
+
+def('next-layout', 'nextl', '[-t window]', { value: 't' }, (ctx, { flags }) => {
+  const w = windowTarget(ctx, flags.t);
+  ctx.setLayout(L.nextLayout(ctx.layout(), w.id, 1));
+  return L.findWindow(ctx.layout(), w.id).layout;
+});
+
+def('previous-layout', 'prevl', '[-t window]', { value: 't' }, (ctx, { flags }) => {
+  const w = windowTarget(ctx, flags.t);
+  ctx.setLayout(L.nextLayout(ctx.layout(), w.id, -1));
+  return L.findWindow(ctx.layout(), w.id).layout;
+});
+
+def('swap-pane', 'swapp', '[-U|-D] [-s pane] [-t pane]', { bool: 'UD', value: 'st' }, (ctx, { flags }) => {
+  let a;
+  let b;
+  if (flags.t !== undefined && !flags.U && !flags.D) {
+    a = paneTarget(ctx, flags.s);
+    b = paneTarget(ctx, flags.t);
+  } else {
+    a = paneTarget(ctx, flags.s ?? flags.t);
+    if (!L.windowOfPane(ctx.layout(), a)) fail(`pane ${a} is not in any window`);
+    b = L.siblingPane(ctx.layout(), a, flags.U ? -1 : 1);
+  }
+  if (a === b) return '';
+  ctx.setLayout(L.swapPanes(ctx.layout(), a, b));
+  return `swapped %${a} and %${b}`;
+});
+
+def('rotate-window', 'rotatew', '[-D|-U] [-t window]', { bool: 'DU', value: 't' }, (ctx, { flags }) => {
+  const w = windowTarget(ctx, flags.t);
+  ctx.setLayout(L.rotateWindow(ctx.layout(), w.id, flags.D ? 1 : -1));
+  return '';
+});
+
+def('resize-pane', 'resizep', '[-L|-R|-U|-D] [-Z] [-t pane] [cells]', { bool: 'LRUDZ', value: 't', args: [0, 1] }, (ctx, { flags, args }) => {
+  const id = paneTarget(ctx, flags.t);
+  const w = L.windowOfPane(ctx.layout(), id) || fail(`pane ${id} is not in any window`);
+  if (flags.Z) { ctx.setLayout(L.toggleZoom(ctx.layout(), w.id)); return ''; }
+  const d = ['L', 'R', 'U', 'D'].find((k) => flags[k]) || fail('resize-pane: give a direction (-L, -R, -U or -D) or -Z');
+  const n = args[0] === undefined ? 1 : int(args[0], 'cells', 1, 1000);
+  const cells = windowCells(ctx, w);
+  const frac = n / (d === 'L' || d === 'R' ? cells.cols : cells.rows);
+  ctx.setLayout(L.resizePane(ctx.layout(), id, d, frac));
+  return '';
+});
+
+def('break-pane', 'breakp', '[-d] [-n name] [-s pane]', { bool: 'd', value: 'nst' }, (ctx, { flags }) => {
+  const id = paneTarget(ctx, flags.s ?? flags.t);
+  const cur = L.currentWindow(ctx.layout());
+  let next = L.breakPane(ctx.layout(), id, { name: flags.n ? String(flags.n).slice(0, 60) : '' });
+  if (flags.d && cur && L.findWindow(next, cur.id)) next = L.selectWindow(next, cur.id);
+  ctx.setLayout(next);
+  return `pane %${id} is now in a window of its own`;
+});
+
+def('join-pane', 'joinp', '[-h|-v] [-d] [-p percent] -s pane -t pane', { bool: 'hvd', value: 'stp' }, (ctx, { flags }) => {
+  if (flags.s === undefined && flags.t === undefined) fail('usage: join-pane [-h|-v] [-p percent] -s pane -t pane');
+  const src = paneTarget(ctx, flags.s);
+  const dst = paneTarget(ctx, flags.t);
+  const pct = flags.p === undefined ? 50 : int(flags.p, 'percent', 10, 90);
+  let next = L.joinPane(ctx.layout(), src, dst, flags.h ? 'row' : 'col', pct / 100);
+  if (flags.d) next = L.selectPane(next, dst);
+  ctx.setLayout(next);
+  return `pane %${src} joined %${dst}`;
+});
+
+def('send-keys', 'send', '[-l] [--mask|--raw] [-t pane] key ...', { bool: 'l', value: 't', long: ['mask', 'raw'], args: [1, Infinity] }, (ctx, { flags, args }) => {
+  const id = paneTarget(ctx, flags.t);
+  const p = liveInput(ctx, id);
+  const parts = args.map((a) => {
+    const k = flags.l ? null : keyBytes(a);
+    return k === null ? { text: a } : { key: k };
+  });
+  const text = parts.filter((x) => x.text !== undefined).map((x) => x.text).join(' ');
+  if (needsWarning(text, p.host)) {
+    if (flags.mask) {
+      for (const x of parts) if (x.text !== undefined) x.text = maskForMac(x.text);
+    } else if (flags.raw) ctx.log(`send-keys: unmasked text sent to [MAC] pane ${id} on request`);
+    else fail(`pane ${id} is [MAC] and the text holds a secret (redact.js); nothing was sent. Add --mask to send it masked or --raw to send it as is`);
+  }
+  const bytes = parts.map((x) => (x.key !== undefined ? x.key : literal(x.text))).join('');
+  if (!bytes) fail('nothing to send');
+  if (!ctx.input(id, bytes)) fail(`pane ${id} does not take input`);
+  return '';
+});
+
+def('capture-pane', 'capturep', '[-p] [-S start] [-t pane]', { bool: 'pJe', value: 'StE' }, async (ctx, { flags }) => {
+  const id = paneTarget(ctx, flags.t);
+  if (!flags.p) {
+    const r = await ctx.saveCapture(id);
+    if (!r.ok) fail(`capture failed: ${r.error}`);
+    return `saved: ${r.file}`;
+  }
+  const p = ctx.pane(id);
+  let lines = p.rows;
+  if (flags.S !== undefined) {
+    if (flags.S === '-') lines = CAPTURE_LINES;
+    else {
+      const s = int(flags.S, 'start', -CAPTURE_LINES, CAPTURE_LINES);
+      if (s < 0) lines = p.rows - s;
+    }
+  }
+  return ctx.capture(id, Math.min(lines, CAPTURE_LINES));
+});
+
+def('set-option', 'set', '[-g] [-u] option [value]', { bool: 'gqu', args: [1, 2] }, (ctx, { flags, args }) => {
+  const [name, value] = args;
+  if (!Object.hasOwn(OPTIONS, name)) fail(`unknown or unsafe option: ${name.slice(0, 40)} (allowed: ${Object.keys(OPTIONS).join(', ')})`);
+  let v;
+  if (flags.u) v = OPTIONS[name].def;
+  else if (value === undefined) {
+    if (name !== 'mouse') fail(`set-option ${name} needs a value`);
+    v = ctx.options.mouse === 'on' ? 'off' : 'on';
+  } else v = OPTIONS[name].check(value);
+  ctx.setOption(name, v);
+  return '';
+});
+
+def('show-options', 'show', '[-g] [option]', { bool: 'gv', args: [0, 1] }, (ctx, { args }) => {
+  const names = args.length ? args : Object.keys(OPTIONS);
+  for (const n of names) if (!Object.hasOwn(OPTIONS, n)) fail(`unknown option: ${n.slice(0, 40)}`);
+  return names.map((n) => `${n} ${ctx.options[n]}`).join('\n');
+});
+
+def('bind-key', 'bind', '[-T prefix] key command [arguments]', { bool: 'r', value: 'T', args: [2, Infinity] }, (ctx, { flags, args }) => {
+  if (flags.T !== undefined && flags.T !== 'prefix') fail('bind-key: only the prefix table exists in qmux (-T prefix)');
+  const key = bindKey(args[0]);
+  const line = args.slice(1).map(quoteWord).join(' ');
+  const c = BY_NAME.get(args[1]);
+  if (!c) fail(REFUSED.includes(args[1]) ? `${args[1]} is not available in qmux` : `unknown command: ${args[1].slice(0, 40)}`);
+  parseArgs(c, args.slice(2)); // a binding must at least parse
+  if (unmasked(line)) fail('bind-key: the command holds a secret (redact.js); not bound');
+  ctx.setBinding(key, line);
+  return '';
+});
+
+def('unbind-key', 'unbind', '[-a] [-T prefix] key', { bool: 'an', value: 'T', args: [0, 1] }, (ctx, { flags, args }) => {
+  if (flags.T !== undefined && flags.T !== 'prefix') fail('unbind-key: only the prefix table exists in qmux (-T prefix)');
+  if (flags.a) { for (const k of Object.keys(ctx.bindings)) ctx.setBinding(k, undefined); return ''; }
+  if (args[0] === undefined) fail('usage: unbind-key [-a] key');
+  ctx.setBinding(bindKey(args[0]), null);
+  return '';
+});
+
+def('source-file', 'source', '[-q] [file]', { bool: 'qnv', args: [0, 1] }, async (ctx, { flags, args }, env) => {
+  if (env.depth >= SOURCE_DEPTH) fail(`source-file nested more than ${SOURCE_DEPTH} deep`);
+  let conf;
+  try { conf = ctx.readConf(args[0]); } catch (err) {
+    if (flags.q && err.code === 'ENOENT') return '';
+    fail(err instanceof CommandError ? err.message : `source-file: ${err.code === 'ENOENT' ? 'no such file' : 'cannot read the file'}`);
+  }
+  const r = await sourceText(ctx, conf.text, conf.label, env.depth + 1);
+  if (r.errors.length) fail(r.errors.join('\n'));
+  return `${conf.label}: ${r.ran} command${r.ran === 1 ? '' : 's'}`;
+});
+
+// ---------------------------------------------------------------- executor
+
+export function findCommand(name) { return BY_NAME.get(name) || null; }
+
+// Names for completion in the browser prompt.
+export function commandNames() { return COMMANDS.flatMap((c) => (c.alias ? [c.name, c.alias] : [c.name])); }
+
+export function clean(text) {
+  let s = redactText(maskKeyBlocks(String(text ?? '')));
+  if (s.length > OUTPUT_MAX) s = `${s.slice(0, OUTPUT_MAX)}\n[output cut at ${OUTPUT_MAX / 1024} KB]`;
+  return s;
+}
+
+// Runs one command (argv: [name, ...args]). Never throws: -> { ok, output } | { ok: false, error }.
+export async function execute(ctx, argv, { depth = 0 } = {}) {
+  try {
+    if (!Array.isArray(argv) || !argv.length || argv.some((a) => typeof a !== 'string')) fail('no command');
+    if (argv.length > 256 || argv.join(' ').length > LINE_MAX) fail(`command too long (at most ${LINE_MAX} characters)`);
+    const [name, ...rest] = argv;
+    if (REFUSED.includes(name)) fail(`${name.slice(0, 40)} is not available in qmux: commands never run OS programs`);
+    const c = BY_NAME.get(name);
+    if (!c) fail(`unknown command: ${name.slice(0, 40)} (list-commands shows them all)`);
+    const parsed = parseArgs(c, rest);
+    const out = await c.run(ctx, parsed, { depth });
+    return { ok: true, output: clean(out) };
+  } catch (err) {
+    if (!(err instanceof CommandError)) ctx.log?.(`command ${String(argv?.[0]).slice(0, 40)} failed: ${err.message}`);
+    return { ok: false, error: clean(err.message) };
+  }
+}
+
+// One typed line (Ctrl+B : or a CLI that sends a line).
+export async function runLine(ctx, line, opts) {
+  let argv;
+  try { argv = tokenize(line); } catch (err) { return { ok: false, error: clean(err.message) }; }
+  if (!argv.length) return { ok: true, output: '' };
+  return execute(ctx, argv, opts);
+}
+
+// qmux.conf: every line runs in order; a bad line is reported with its number and the rest go on.
+export async function sourceText(ctx, text, label = 'qmux.conf', depth = 0) {
+  const errors = [];
+  let ran = 0;
+  const lines = String(text).replace(/^\uFEFF/, '').split(/\r?\n/);
+  if (lines.length > CONF_MAX_LINES) errors.push(`${label}: more than ${CONF_MAX_LINES} lines; the rest is ignored`);
+  for (let i = 0; i < Math.min(lines.length, CONF_MAX_LINES); i++) {
+    let argv;
+    try { argv = tokenize(lines[i]); } catch (err) { errors.push(`${label}:${i + 1}: ${clean(err.message)}`); continue; }
+    if (!argv.length) continue;
+    const r = await execute(ctx, argv, { depth });
+    if (r.ok) ran++;
+    else errors.push(...r.error.split('\n').map((e) => (/^[\w.-]+:\d+: /.test(e) ? e : `${label}:${i + 1}: ${e}`)));
+  }
+  return { ok: errors.length === 0, ran, errors };
+}
+
+export { DEFAULT_LINES };
