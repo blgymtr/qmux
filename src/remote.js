@@ -92,27 +92,36 @@ export function tmuxSessionName(id) {
 }
 
 // The command a [MAC] pane runs on the Mac: change to the workspace folder, then the profile's
-// program, inside tmux when session is given.
-export function remoteCommand(remote, macCwd, { session } = {}) {
+// program, inside tmux when session is given. env adds QMUX_* variables (plain values only);
+// mkdir creates the folder first (a target's recon folder on the Mac).
+export function remoteCommand(remote, macCwd, { session, env, mkdir = false } = {}) {
   const custom = remote !== undefined && remote !== '';
   if (custom && !SAFE_REMOTE.test(remote)) throw new Error(`unsafe remote command: ${remote}`);
+  const vars = Object.entries(env || {});
+  for (const [k, v] of vars) {
+    if (!/^QMUX_[A-Z0-9_]{1,32}$/.test(k) || !/^[A-Za-z0-9._-]{1,253}$/.test(String(v))) throw new Error(`unsafe env: ${k}`);
+  }
+  const assign = vars.map(([k, v]) => `${k}='${v}'`).join(' ');
   const plain = custom ? remote : 'exec "$SHELL" -l';
   let prog = plain;
   if (session !== undefined) {
     if (!/^qmux-[1-9][0-9]*$/.test(session)) throw new Error(`invalid tmux session: ${session}`);
-    const inner = custom ? ` ${remote}` : '';
+    // A new tmux session does not inherit the client's variables, so they go in with env(1).
+    const run = custom ? remote : '"$SHELL" -l';
+    const inner = assign ? ` env ${assign} ${run}` : custom ? ` ${remote}` : '';
     prog = `${TMUX_PATH}; if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s ${session}${inner}; fi; ${custom ? `exec ${remote}` : plain}`;
   }
+  if (assign) prog = `export ${assign}; ${prog}`;
   if (macCwd === undefined || macCwd === '') return prog;
   if (!SAFE_CWD.test(macCwd)) throw new Error(`unsafe mac cwd: ${macCwd}`);
   const dir = macCwd === '~' ? '"$HOME"' : macCwd.startsWith('~/') ? `"$HOME"/'${macCwd.slice(2)}'` : `'${macCwd}'`;
-  return `cd ${dir} 2>/dev/null; ${prog}`;
+  return `${mkdir ? `mkdir -p ${dir} 2>/dev/null; ` : ''}cd ${dir} 2>/dev/null; ${prog}`;
 }
 
 // Arguments for a [MAC] pane: a terminal on the Mac, with all forwarding switched off.
-export function paneSshArgs(mac, { remote, macCwd, session } = {}) {
+export function paneSshArgs(mac, { remote, macCwd, session, env, mkdir } = {}) {
   return ['-tt', ...SSH_BASE, '-o', 'ClearAllForwardings=yes', ...checkMac(mac), '--', mac.target,
-    remoteCommand(remote, macCwd, session === undefined ? {} : { session })];
+    remoteCommand(remote, macCwd, { session, env, mkdir })];
 }
 
 // Arguments for the one-off ssh that ends a persistent pane's tmux session when the pane is

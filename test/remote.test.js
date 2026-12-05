@@ -185,3 +185,19 @@ test('checkPersist and tmuxSessionName', () => {
   assert.equal(tmuxSessionName(7), 'qmux-7');
   for (const id of [0, -1, 1.5, '3']) assert.throws(() => tmuxSessionName(id), /invalid pane id/);
 });
+
+// ---------------------------------------------------------------- target env and folder
+
+test('remoteCommand: target variables and a created recon folder', () => {
+  const env = { QMUX_TARGET: 'acme.example', QMUX_MAX_RPS: '9' };
+  assert.equal(remoteCommand('zsh -l', '~/bugbounty-recon/acme.example', { env, mkdir: true }),
+    `mkdir -p "$HOME"/'bugbounty-recon/acme.example' 2>/dev/null; cd "$HOME"/'bugbounty-recon/acme.example' 2>/dev/null; `
+    + `export QMUX_TARGET='acme.example' QMUX_MAX_RPS='9'; zsh -l`);
+  const t = remoteCommand(undefined, undefined, { env, session: 'qmux-2' });
+  assert.match(t, /^export QMUX_TARGET='acme\.example' QMUX_MAX_RPS='9'; /);
+  assert.match(t, /new-session -A -s qmux-2 env QMUX_TARGET='acme\.example' QMUX_MAX_RPS='9' "\$SHELL" -l; fi; exec "\$SHELL" -l$/);
+  for (const bad of [{ QMUX_TARGET: "a'b" }, { QMUX_TARGET: 'a b' }, { QMUX_TARGET: '$(id)' }, { PATH: '/x' }, { qmux_x: '1' }, { QMUX_TARGET: '' }]) {
+    assert.throws(() => remoteCommand('zsh', undefined, { env: bad }), /unsafe env/, JSON.stringify(bad));
+  }
+  assert.ok(!paneSshArgs({ target: 'mac' }, { remote: 'zsh -l', env }).join(' ').match(/headers\.json|tokens\.json/));
+});

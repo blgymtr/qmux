@@ -320,3 +320,28 @@ test('mac pane: output from a failing ssh does not reset the give-up count; a st
   assert.equal(mgr.get(b.id).info.state, 'running');
   mgr.killAll();
 });
+
+test('target: PC pane opens in the target folder with QMUX_TARGET and QMUX_MAX_RPS; Mac pane in its recon folder', () => {
+  const { mgr, ptys } = fakeManager();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qmux-tgt-'));
+  const target = { name: 'acme.example', maxRPS: 4, pcDir: dir, macDir: '~/bugbounty-recon/acme.example' };
+  const a = mgr.spawn({ profile: 'sh', workspace: 'bb', cols: 80, rows: 24, target });
+  assert.equal(a.target, 'acme.example');
+  assert.equal(ptys[0].opts.cwd, dir);
+  assert.equal(ptys[0].opts.env.QMUX_TARGET, 'acme.example');
+  assert.equal(ptys[0].opts.env.QMUX_MAX_RPS, '4');
+  assert.equal(ptys[0].opts.env.PATH ?? ptys[0].opts.env.Path, process.env.PATH ?? process.env.Path);
+  const b = mgr.spawn({ profile: 'm', workspace: 'bb', cols: 80, rows: 24, target });
+  const cmd = ptys[1].opts.command;
+  assert.match(cmd, /mkdir -p \\"\$HOME\\"\/'bugbounty-recon\/acme\.example'/);
+  assert.match(cmd, /export QMUX_TARGET='acme\.example' QMUX_MAX_RPS='4'; zsh -l"$/);
+  assert.equal(ptys[1].opts.env, undefined, 'the local ssh process gets the normal environment');
+  assert.doesNotMatch(cmd, new RegExp(dir.replace(/[\.]/g, '\$&')), 'no PC folder on the Mac');
+  assert.doesNotMatch(cmd, /headers\.json|tokens\.json/);
+  const c = mgr.spawn({ profile: 'sh', workspace: 'home', cols: 80, rows: 24 });
+  assert.equal(c.target, undefined);
+  assert.equal(ptys[2].opts.env, undefined);
+  mgr.killAll();
+  fs.rmSync(dir, { recursive: true, force: true });
+  assert.equal(b.target, 'acme.example');
+});

@@ -1,6 +1,6 @@
 // Pane registry. A pane is one process (a PTY) plus the metadata every client sees:
 //   id, host (pc | mac), workspace, workspaceType, profile, title,
-//   state (running | idle | needs_input | reconnecting | exited), cols, rows, pid, exitCode.
+//   state (running | idle | needs_input | reconnecting | exited), cols, rows, pid, exitCode, target?.
 // A [MAC] pane is an ssh client; when ssh drops (exit 255) it reconnects in place (state reconnecting).
 // A [MAC] profile with persist: "tmux" runs inside the tmux session qmux-<id> on the Mac, so jobs
 // survive a drop; kill and close end that session, a hub shutdown leaves it running.
@@ -111,7 +111,10 @@ export class PaneManager extends EventEmitter {
 
   get(id) { return this.panes.get(Number(id)); }
 
-  spawn({ profile, workspace, cols, rows }) {
+  // target (bugbounty workspaces only, chosen by the hub): { name, maxRPS, pcDir, macDir }.
+  // The pane then opens in the target's folder (PC) or its session-less recon folder (Mac),
+  // with QMUX_TARGET and QMUX_MAX_RPS set. Nothing from the PC folder goes to the Mac.
+  spawn({ profile, workspace, cols, rows, target = null }) {
     const prof = Object.hasOwn(this.profiles, profile) ? this.profiles[profile] : null;
     if (!prof) throw new Error(`unknown profile: ${profile}`);
     const ws = Object.hasOwn(this.workspaces, workspace) ? this.workspaces[workspace] : null;
@@ -127,9 +130,17 @@ export class PaneManager extends EventEmitter {
     const remote = info.host === 'mac';
     const session = remote && checkPersist(prof.persist) === 'tmux' ? tmuxSessionName(id) : undefined;
     if (session) info.session = session;
+    const vars = target ? { QMUX_TARGET: target.name, QMUX_MAX_RPS: String(target.maxRPS) } : null;
+    if (target) info.target = target.name;
     const launch = remote
-      ? { command: windowsCommandLine(findSsh(this.mac || {}), paneSshArgs(this.mac, { remote: prof.remote, macCwd: ws.macCwd, session })), cwd: os.homedir() }
-      : { command: prof.command, cwd: resolveCwd(ws.cwd) };
+      ? {
+        command: windowsCommandLine(findSsh(this.mac || {}), paneSshArgs(this.mac, {
+          remote: prof.remote, session,
+          macCwd: target ? target.macDir : ws.macCwd, mkdir: Boolean(target), env: vars || undefined,
+        })),
+        cwd: os.homedir(),
+      }
+      : { command: prof.command, cwd: resolveCwd(target ? target.pcDir : ws.cwd), env: vars ? { ...process.env, ...vars } : undefined };
     const pane = { info, launch, remote, session, pty: null, screen: null, scanner: new SignalScanner(), idleTimer: null,
       stopping: false, failures: 0, retryTimer: null, sessionEnded: false };
     pane.screen = new Screen(c, r, (reply) => { if (pane.pty && info.state !== 'exited' && info.state !== 'reconnecting') pane.pty.write(reply); });
@@ -142,7 +153,7 @@ export class PaneManager extends EventEmitter {
 
   _start(pane) {
     const { info } = pane;
-    const pty = this.spawnPty({ command: pane.launch.command, cols: info.cols, rows: info.rows, cwd: pane.launch.cwd });
+    const pty = this.spawnPty({ command: pane.launch.command, cols: info.cols, rows: info.rows, cwd: pane.launch.cwd, env: pane.launch.env });
     pane.pty = pty;
     pane.linkUp = false;
     clearTimeout(pane.stableTimer);
