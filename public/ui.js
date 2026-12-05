@@ -9,7 +9,7 @@ const DRAWER_TABS = {
   ],
   bugbounty: [
     { id: 'burp', label: 'Burp', note: 'Quiet in-scope feed from Burp.' },
-    { id: 'signals', label: 'Signals', note: 'Pinned hits from every pane. Arrives in stage 8.' },
+    { id: 'signals', label: 'Signals', note: 'Pinned hits from the bugbounty panes and BOLA diff, most severe first.' },
     { id: 'scope', label: 'Scope', note: 'Target and scope lock.' },
   ],
 };
@@ -97,6 +97,57 @@ const upDown = (up, optional) => (up === true ? ['UP', 'ok'] : up === false ? ['
 // active. In home and every general workspace it is gone and the stage takes its height.
 export function showTargetBar(workspaceType) {
   return workspaceType === 'bugbounty';
+}
+
+// ---------------------------------------------------------------- signals board (stage 8)
+
+// Most severe first (lowest rank), newest first within a rank: the hub's SignalBoard.list() order.
+export function sortSignals(entries) {
+  return [...(entries || [])].sort((a, b) => (a.rank ?? 10) - (b.rank ?? 10) || b.n - a.n);
+}
+
+// Adds a batch from the hub to the list: no repeats (by entry number), sorted, at most `max`;
+// when full the least severe entries go first, the oldest of those.
+export function mergeSignals(list, incoming, max = 300) {
+  const byN = new Map((list || []).map((e) => [e.n, e]));
+  for (const e of incoming || []) if (e && Number.isFinite(e.n)) byN.set(e.n, e);
+  return sortSignals([...byN.values()]).slice(0, max);
+}
+
+// Entry numbers never repeat while the hub runs, so "read" is the highest number seen in the tab.
+export function unreadCount(entries, readUpTo) {
+  return (entries || []).filter((e) => e.n > (readUpTo || 0)).length;
+}
+
+export function maxSignal(entries) {
+  return (entries || []).reduce((m, e) => Math.max(m, e.n || 0), 0);
+}
+
+// Row colour by rank: secret leak, BOLA and exposure are bad; up to server errors warn; the rest is surface.
+export function signalClass(rank) {
+  const r = Number.isFinite(rank) ? rank : 10;
+  return r <= 2 ? 'bad' : r <= 7 ? 'warn' : 'off';
+}
+
+// Where an entry came from, for its row: "pane 3 [MAC]" or "BOLA diff".
+export function signalWhere(e) {
+  if (!e) return '';
+  if (e.source === 'bola') return 'BOLA diff';
+  if (e.pane === null || e.pane === undefined) return e.source || '-';
+  return `pane ${e.pane} [${hostTag(e.host)}]`;
+}
+
+// Status line of the last shortlist hand-off for the Scope tab: { text, cls }.
+export function shortlistLine(r) {
+  if (!r) return { text: 'not synced in this session', cls: 'off' };
+  if (r.pending) return { text: 'syncing...', cls: 'warn' };
+  const at = typeof r.at === 'string' ? r.at.slice(11, 19) : '';
+  if (r.ok) {
+    const what = `${r.items ?? '?'} item${r.items === 1 ? '' : 's'}, ${r.bytes ?? '?'} bytes`;
+    return { text: `${r.changed ? 'synced' : 'unchanged'} (${what})${at ? ` at ${at}` : ''}`, cls: 'ok' };
+  }
+  if (r.missing) return { text: `no shortlist.json on the Mac yet${at ? ` (${at})` : ''}`, cls: 'warn' };
+  return { text: `failed: ${r.error || 'unknown error'}${at ? ` (${at})` : ''}`, cls: 'bad' };
 }
 
 // Segments of the top bar, left to right: { key, text, cls (ok | warn | bad | off), title }.

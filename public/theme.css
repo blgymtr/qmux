@@ -194,6 +194,35 @@ body.dragging.col { cursor: row-resize; }
 .bola-result .verdict { font-weight: bold; } .bola-result .verdict.ok { color: var(--ok); } .bola-result .verdict.warn { color: var(--warn); } .bola-result .verdict.bad { color: var(--bad); }
 .bola-result .reason { color: var(--dim); font: 11px var(--mono); margin-top: 3px; }
 
+/* ---------- signals board ---------- */
+.badge { display: inline-block; margin-left: 5px; min-width: 16px; height: 16px; padding: 0 4px; line-height: 16px; text-align: center; border-radius: 8px; background: var(--bad); color: var(--bg); font: bold 10px var(--mono); vertical-align: 1px; box-sizing: border-box; }
+#status button.link .badge { margin-left: 4px; }
+.sig-view { display: flex; flex-direction: column; min-height: 0; font: 12px var(--mono); }
+.sig-view .muted { color: var(--faint); font: 11px var(--mono); }
+.sig-head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.sig-head .grow { flex: 1; }
+.sig-head button { font: 11px var(--mono); padding: 2px 8px; }
+.sig-head button:disabled { opacity: .4; cursor: default; }
+.sig-list { display: flex; flex-direction: column; gap: 3px; }
+.sig-row { display: block; width: 100%; text-align: left; padding: 4px 7px; background: var(--panel-2); color: var(--fg); border: 1px solid transparent; border-left: 3px solid var(--faint); border-radius: 4px; font: 11px var(--mono); cursor: pointer; }
+.sig-row:hover { border-color: var(--line-2); }
+.sig-row.bad { border-left-color: var(--bad); }
+.sig-row.warn { border-left-color: var(--warn); }
+.sig-row.new { background: #241a12; }
+.sig-top { display: flex; align-items: center; gap: 6px; }
+.sig-top .grow { flex: 1; }
+.sig-pat { flex: none; font-weight: bold; color: var(--dim); white-space: nowrap; }
+.sig-row.bad .sig-pat { color: var(--bad); }
+.sig-row.warn .sig-pat { color: var(--warn); }
+.sig-label { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.sig-src { color: var(--faint); white-space: nowrap; }
+.sig-line { margin-top: 2px; color: var(--fg); white-space: pre-wrap; word-break: break-all; }
+.scope-view .shortlist { margin-top: 16px; padding-top: 10px; border-top: 1px solid var(--line); }
+.scope-view .shortlist button { font: 11px var(--mono); padding: 4px 8px; }
+.scope-view .shortlist button:disabled { opacity: .5; cursor: default; }
+.scope-view .warn { color: var(--warn); }
+.scope-view .result.off { color: var(--faint); }
+
 /* ---------- status line ---------- */
 #status { grid-area: status; display: flex; align-items: stretch; height: 24px; line-height: 24px; background: #1c140e; border-top: 1px solid var(--line); color: var(--dim); white-space: nowrap; font: 12px var(--mono); overflow: hidden; }
 #status .seg { padding: 0 10px; }

@@ -2,8 +2,9 @@
 // The hub owns every pane and the shared window layout; this page renders them, sends keystrokes,
 // asks for sizes and proposes layout changes. Authentication rides on the HttpOnly cookie set by the hub.
 import * as L from './layout.js';
-import { PrefixHandler, KEY_HELP, COPY_HELP, copyModeKey } from './keys.js';
-import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState, showTargetBar } from './ui.js';
+import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_HELP, copyModeKey, isCaptureKey } from './keys.js';
+import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState, showTargetBar,
+  sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -57,9 +58,14 @@ const state = {
   burpSel: null,     // selected entry signature
   burpWatching: false,
   bola: null,        // last BOLA diff result or error
+  signals: [],       // signals board (stage 8), most severe first
+  signalsRead: 0,    // highest entry number seen in the Signals tab
+  signalLib: null,   // 'cyber-base' | 'built-in'
+  shortlist: null,   // last shortlist hand-off result, or { pending: true }
 };
 
 const BURP_MAX = 500;
+const SIGNALS_MAX = 300;
 
 function send(obj) {
   if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(obj));
@@ -442,16 +448,25 @@ function renderDrawer() {
   $('tbar').hidden = !bar;
   const tabs = drawerTabs(type);
   const sel = tabs.find((t) => t.id === state.drawerTab[type]) || tabs[0];
+  // Signals shown in an open tab on a visible page count as read.
+  if (state.drawerOpen && type === 'bugbounty' && sel.id === 'signals' && document.visibilityState === 'visible') {
+    state.signalsRead = Math.max(state.signalsRead, maxSignal(state.signals));
+  }
+  const unread = type === 'bugbounty' ? unreadCount(state.signals, state.signalsRead) : 0;
   const nav = $('drawer-tabs');
   nav.replaceChildren(...tabs.map((t) => {
     const b = el('button', t.id === sel.id ? 'on' : '', t.label);
     b.type = 'button';
+    if (t.id === 'signals' && unread) b.append(badge(unread));
     b.addEventListener('click', () => { state.drawerTab[type] = t.id; renderDrawer(); });
     return b;
   }));
+  // The drawer button carries the badge too, so a closed drawer still shows new signals.
+  $('drawer-toggle').replaceChildren('drawer', ...(unread ? [badge(unread)] : []));
   const note = el('div', 'ws-note', `workspace: ${wsId || '-'} (${type})`);
   // The Burp feed watches only while its tab is open in a bugbounty workspace with the drawer open.
   setBurpWatch(state.drawerOpen && type === 'bugbounty' && sel.id === 'burp');
+  if (sel.id === 'signals') { $('drawer-body').replaceChildren(signalsView(), note); return; }
   if (sel.id === 'scope') {
     const hadFocus = document.activeElement && document.activeElement.id === 'scope-host';
     $('drawer-body').replaceChildren(scopeView(), note);
@@ -536,6 +551,51 @@ function burpView() {
   return box;
 }
 
+function badge(n) {
+  const b = el('span', 'badge', n > 99 ? '99+' : String(n));
+  b.title = `${n} unread signal${n === 1 ? '' : 's'}`;
+  return b;
+}
+
+// Clicking a signal shows the pane it came from, if that pane is still open.
+function focusSignal(e) {
+  if (e.pane === null || e.pane === undefined) { flash(`${signalWhere(e)}: no pane to show`); return; }
+  if (!state.panes.has(e.pane) || !L.windowOfPane(state.layout, e.pane)) { flash(`pane ${e.pane} is closed`); return; }
+  selectPane(e.pane);
+}
+
+// Signals tab: pinned hits, most severe first. Lines arrive masked from the hub.
+function signalsView() {
+  const box = el('div', 'sig-view');
+  const head = el('div', 'sig-head');
+  head.append(el('span', 'muted', `${state.signals.length} signal${state.signals.length === 1 ? '' : 's'}${state.target ? ` - ${state.target.name}` : ''}`
+    + (state.signalLib ? ` - patterns: ${state.signalLib}` : '')));
+  const clear = el('button', '', 'Clear');
+  clear.type = 'button';
+  clear.title = 'Empty the board for every client';
+  clear.disabled = !state.signals.length;
+  clear.addEventListener('click', () => send({ t: 'signals-clear' }));
+  head.append(el('span', 'grow'), clear);
+  box.append(head);
+  if (!state.signals.length) {
+    box.append(el('p', 'muted', 'No signals yet. Output of the bugbounty panes ([PC] and [MAC]) and LIKELY_BOLA / UNAUTH_ACCESS results of BOLA diff land here.'));
+    return box;
+  }
+  const list = el('div', 'sig-list');
+  for (const e of state.signals) {
+    const row = el('button', `sig-row ${signalClass(e.rank)}${e.n > state.signalsRead ? ' new' : ''}`);
+    row.type = 'button';
+    row.title = `${e.label} - ${signalWhere(e)} - ${e.ts || ''}\nclick to show the pane`;
+    const top = el('div', 'sig-top');
+    top.append(el('span', 'sig-pat', e.pattern), el('span', 'sig-label', e.label), el('span', 'grow'), el('span', 'sig-src', signalWhere(e)));
+    row.append(top, el('div', 'sig-line', e.line));
+    row.addEventListener('click', () => focusSignal(e));
+    list.append(row);
+  }
+  box.append(list);
+  return box;
+}
+
 // Scope tab: the active target's scope.txt and rules.md in numbers, and a host check.
 function scopeView() {
   const box = el('div', 'scope-view');
@@ -582,6 +642,18 @@ function scopeView() {
   if (r && r.target === t.name) {
     box.append(el('div', `result ${r.ok ? 'ok' : 'bad'}`, r.ok ? `IN SCOPE: ${r.host} (via ${r.via})` : `OUT: ${r.why}`));
   }
+  // Shortlist hand-off: Mac -> PC only, into targets/<t>/recon/shortlist.json.
+  const sl = el('div', 'shortlist');
+  sl.append(el('h3', '', 'Shortlist'));
+  const sync = el('button', '', 'Sync shortlist from the Mac');
+  sync.type = 'button';
+  sync.title = `Copies the Mac's targets/${t.name}/recon/shortlist.json here (one way, Mac -> PC)`;
+  sync.disabled = !!(state.shortlist && state.shortlist.pending);
+  sync.addEventListener('click', () => { state.shortlist = { pending: true, target: t.name }; renderDrawer(); send({ t: 'shortlist-sync' }); });
+  const last = state.shortlist && (state.shortlist.pending || state.shortlist.target === t.name) ? state.shortlist : null;
+  const line = shortlistLine(last);
+  sl.append(sync, el('div', `result ${line.cls}`, line.text));
+  box.append(sl);
   return box;
 }
 
@@ -765,13 +837,18 @@ function showHelp() {
     table.append(tr);
   }
   const p = el('p');
-  p.append('Prefix: ', el('kbd', '', 'Ctrl'), ' + ', el('kbd', '', 'B'), ', then one key. Copy with ',
-    el('kbd', '', 'Ctrl+Shift+C'), ', paste with ', el('kbd', '', 'Ctrl+Shift+V'), '; a mouse selection is copied at once.');
+  p.append('Prefix: ', el('kbd', '', 'Ctrl'), ' + ', el('kbd', '', 'B'), ', then one key. A mouse selection is copied at once.');
+  const direct = el('table');
+  for (const [k, what] of DIRECT_HELP) {
+    const tr = el('tr');
+    tr.append(el('td', '', k), el('td', '', what));
+    direct.append(tr);
+  }
   const close = el('button', 'primary', 'Close');
   close.addEventListener('click', hideSheet);
   const actions = el('div', 'actions');
   actions.append(close);
-  showSheet([el('h2', '', 'keys'), p, table, actions]);
+  showSheet([el('h2', '', 'keys'), p, table, el('p', '', 'Without the prefix:'), direct, actions]);
 }
 
 function detach() {
@@ -844,6 +921,14 @@ function command(r) {
   }
 }
 
+// Ctrl+Shift+S: the hub saves the active pane as plain, redacted text and answers with 'captured'.
+function capturePane() {
+  const pane = activePane();
+  if (!pane) { flash('no pane to capture'); return; }
+  flash(`capturing pane ${pane.id}...`);
+  send({ t: 'capture', pane: pane.id });
+}
+
 function consume(ev) {
   ev.preventDefault();
   ev.stopPropagation();
@@ -872,6 +957,8 @@ function onKeyDown(ev) {
   const r = state.prefix.keydown(ev);
   if (r) { consume(ev); command(r); return; }
   const inField = ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement;
+  // Ctrl+Shift+S before copy mode: the browser's "save page" never runs, in any mode.
+  if (isCaptureKey(ev)) { consume(ev); capturePane(); return; }
   if (state.copy !== null && !inField) {
     const act = copyModeKey(ev);
     if (act.action !== 'ignore' || !['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) consume(ev);
@@ -936,6 +1023,10 @@ function onMessage(msg) {
       state.status = msg.status || null;
       state.scopeLib = msg.scopeLib || null;
       state.burpWatching = false; state.burp = []; state.burpDropped = null; state.burpSel = null; state.bola = null;
+      state.signals = sortSignals(msg.signals || []).slice(0, SIGNALS_MAX);
+      state.signalLib = msg.signalLib || null;
+      // A restarted hub numbers its entries from 1 again: the old read mark would hide them.
+      if (maxSignal(state.signals) < state.signalsRead) state.signalsRead = 0;
       fillTargets();
       showTunnel(msg.tunnel);
       render();
@@ -1002,6 +1093,21 @@ function onMessage(msg) {
       flash(msg.ok ? (msg.action === 'evidence' ? `saved: ${msg.file}` : `${msg.action}: done`) : `${msg.action} failed: ${msg.error}`);
       break;
     case 'bola': state.bola = msg; renderDrawer(); break;
+    case 'signals':
+      // { reset: true, entries } replaces the board (new target, Clear); otherwise a batch of new hits.
+      state.signals = msg.reset ? sortSignals(msg.entries || []).slice(0, SIGNALS_MAX) : mergeSignals(state.signals, msg.entries, SIGNALS_MAX);
+      if (msg.lib) state.signalLib = msg.lib;
+      renderDrawer();
+      break;
+    case 'captured':
+      flash(msg.ok ? `saved: ${msg.file}` : `capture failed: ${msg.error}`);
+      break;
+    case 'shortlist':
+      state.shortlist = msg;
+      if (msg.ok) flash(msg.changed ? `shortlist.json synced (${msg.items} item${msg.items === 1 ? '' : 's'})` : 'shortlist.json unchanged');
+      else flash(msg.missing ? 'no shortlist.json on the Mac yet' : `shortlist sync failed: ${msg.error}`);
+      renderDrawer();
+      break;
     case 'clients': $('clients').textContent = `${msg.n} client${msg.n === 1 ? '' : 's'}`; break;
     case 'error':
       if (msg.req !== undefined) state.pending.delete(msg.req);
@@ -1054,7 +1160,7 @@ function tick() {
 window.addEventListener('keydown', onKeyDown, true);
 new ResizeObserver(() => scheduleFit()).observe($('cards'));
 // A client that comes back to the front claims the pane sizes again, like tmux's latest client.
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleFit(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { scheduleFit(); renderDrawer(); } });
 $('new-empty').addEventListener('click', () => newWindow());
 $('drawer-toggle').addEventListener('click', () => setDrawer(!state.drawerOpen));
 $('target').addEventListener('change', (ev) => send({ t: 'target', name: ev.target.value }));

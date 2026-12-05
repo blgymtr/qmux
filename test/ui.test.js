@@ -8,6 +8,7 @@ import { copyModeKey } from '../public/keys.js';
 test('drawer tabs follow the workspace type', () => {
   assert.deepEqual(drawerTabs('general').map((t) => t.label), ['Preview', 'Git Diff']);
   assert.deepEqual(drawerTabs('bugbounty').map((t) => t.label), ['Burp', 'Signals', 'Scope']);
+  assert.doesNotMatch(drawerTabs('bugbounty')[1].note, /arrives/i, 'the Signals tab is no longer a placeholder');
   assert.deepEqual(drawerTabs('unknown').map((t) => t.id), ['preview', 'diff']);
 });
 
@@ -113,6 +114,59 @@ test('target bar: segments for a locked target, rules, probes', async () => {
   assert.match(none.rps.title, /1 RPS default/);
   assert.equal(none.burp, undefined);
   assert.equal(barSegments({ target: null, status: null, mac: null })[0].text, 'SCOPE: -');
+});
+
+test('signals: priority order, merge without repeats, cap drops the least severe', async () => {
+  const { sortSignals, mergeSignals } = await import('../public/ui.js');
+  const e = (n, rank) => ({ n, rank, pattern: `p${rank}` });
+  assert.deepEqual(sortSignals([e(1, 8), e(2, 0), e(3, 8), e(4, 2)]).map((x) => x.n), [2, 4, 3, 1]);
+  assert.deepEqual(sortSignals([{ n: 1 }, e(2, 9)]).map((x) => x.n), [2, 1], 'no rank sorts last');
+  assert.deepEqual(sortSignals(null), []);
+  const list = mergeSignals([e(1, 8), e(2, 0)], [e(2, 0), e(3, 1), { n: 'x' }, null]);
+  assert.deepEqual(list.map((x) => x.n), [2, 3, 1]);
+  assert.deepEqual(mergeSignals(list, [e(4, 10), e(5, 0)], 3).map((x) => x.n), [5, 2, 3]);
+});
+
+test('signals: unread count, colour class, where it came from', async () => {
+  const { unreadCount, maxSignal, signalClass, signalWhere } = await import('../public/ui.js');
+  const list = [{ n: 3 }, { n: 7 }, { n: 5 }];
+  assert.equal(maxSignal(list), 7);
+  assert.equal(maxSignal([]), 0);
+  assert.equal(unreadCount(list, 0), 3);
+  assert.equal(unreadCount(list, 5), 1);
+  assert.equal(unreadCount(list, maxSignal(list)), 0);
+  assert.equal(unreadCount(undefined, 0), 0);
+  assert.deepEqual([0, 1, 2, 3, 7, 8, 10, undefined].map(signalClass), ['bad', 'bad', 'bad', 'warn', 'warn', 'off', 'off', 'off']);
+  assert.equal(signalWhere({ source: 'pane', pane: 3, host: 'mac' }), 'pane 3 [MAC]');
+  assert.equal(signalWhere({ source: 'pane', pane: 1, host: 'pc' }), 'pane 1 [PC]');
+  assert.equal(signalWhere({ source: 'bola', pane: null }), 'BOLA diff');
+  assert.equal(signalWhere(null), '');
+});
+
+test('shortlist line for the Scope tab', async () => {
+  const { shortlistLine } = await import('../public/ui.js');
+  const at = '2026-12-05T12:34:56.000Z';
+  assert.equal(shortlistLine(null).cls, 'off');
+  assert.equal(shortlistLine({ pending: true }).text, 'syncing...');
+  assert.deepEqual(shortlistLine({ ok: true, changed: true, items: 1, bytes: 40, at }), { text: 'synced (1 item, 40 bytes) at 12:34:56', cls: 'ok' });
+  assert.match(shortlistLine({ ok: true, changed: false, items: 4, bytes: 90, at }).text, /^unchanged \(4 items/);
+  assert.deepEqual(shortlistLine({ ok: false, missing: true, at }), { text: 'no shortlist.json on the Mac yet (12:34:56)', cls: 'warn' });
+  assert.deepEqual(shortlistLine({ ok: false, error: 'ssh failed' }), { text: 'failed: ssh failed', cls: 'bad' });
+});
+
+test('Ctrl+Shift+S is the capture key, nothing else is', async () => {
+  const { isCaptureKey, DIRECT_HELP } = await import('../public/keys.js');
+  const k = (key, mods = {}) => isCaptureKey({ key, code: mods.code || '', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, ...mods });
+  assert.equal(k('S'), true);
+  assert.equal(k('s'), true);
+  assert.equal(k('Ş', { code: 'KeyS' }), true, 'layouts where the letter differs still match by code');
+  assert.equal(k('S', { shiftKey: false }), false);
+  assert.equal(k('S', { ctrlKey: false }), false);
+  assert.equal(k('S', { altKey: true }), false);
+  assert.equal(k('S', { metaKey: true }), false);
+  assert.equal(k('C'), false);
+  assert.equal(isCaptureKey(null), false);
+  assert.ok(DIRECT_HELP.some(([key]) => key === 'Ctrl+Shift+S'));
 });
 
 test('target bar: shown only in a bugbounty workspace', async () => {

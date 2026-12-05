@@ -40,6 +40,20 @@ export const KEY_HELP = [
   ['?', 'this help'],
 ];
 
+// Keys that work without the prefix, for the help sheet.
+export const DIRECT_HELP = [
+  ['Ctrl+Shift+C', 'copy the selection'],
+  ['Ctrl+Shift+V', 'paste'],
+  ['Ctrl+Shift+S', 'save the active pane as plain text (evidence in a bugbounty target)'],
+];
+
+// Ctrl+Shift+S: capture the active pane. The browser's own "save page" must not run, so the
+// caller calls preventDefault. ev.code catches layouts where Shift changes the letter.
+export function isCaptureKey(ev) {
+  if (!ev || !ev.ctrlKey || !ev.shiftKey || ev.altKey || ev.metaKey) return false;
+  return ev.key === 'S' || ev.key === 's' || ev.code === 'KeyS';
+}
+
 // Copy mode: the pane stops taking keystrokes and the keys below move through the scrollback.
 const COPY_KEYS = {
   ArrowUp: ['scroll', -1], k: ['scroll', -1],
