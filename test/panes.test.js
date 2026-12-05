@@ -19,7 +19,7 @@ class FakePty extends EventEmitter {
   kill() { this.killed = true; setImmediate(() => this.emit('exit', 1)); }
 }
 
-function fakeManager(idleMs = 60, reconnectDelays = [20, 40]) {
+function fakeManager(idleMs = 60, reconnectDelays = [20, 40], stableMs = 10_000) {
   const ptys = [];
   const cleanups = [];
   const mgr = new PaneManager({
@@ -35,6 +35,7 @@ function fakeManager(idleMs = 60, reconnectDelays = [20, 40]) {
     idleMs,
     reconnectDelays,
     runSsh: (exe, args) => cleanups.push(args),
+    stableMs,
   });
   return { mgr, ptys, cleanups };
 }
@@ -296,4 +297,26 @@ test('mac pane: persist tmux attaches to qmux-<id>, survives a drop and is ended
   mgr.killAll();                                    // hub shutdown leaves sessions running
   assert.equal(cleanups.length, 2);
   assert.throws(() => mgr.spawn({ profile: 'bad', workspace: 'home', cols: 80, rows: 24 }), /unknown persist mode/);
+});
+
+test('mac pane: output from a failing ssh does not reset the give-up count; a stable link does', async () => {
+  const { mgr, ptys } = fakeManager(60, [1], 40);
+  const info = mgr.spawn({ profile: 'm', workspace: 'bb', cols: 80, rows: 24 });
+  for (let i = 0; i < 20 && mgr.get(info.id).info.state !== 'exited'; i++) {
+    ptys.at(-1).emit('data', Buffer.from('\x1b[?25hssh: Could not resolve hostname mac\r\n'));
+    ptys.at(-1).emit('exit', 255);
+    await sleep(10);
+  }
+  assert.equal(mgr.get(info.id).info.state, 'exited', 'gave up although every try printed something');
+  assert.match((await new Promise((r) => mgr.snapshot(info.id, r))).data, /giving up after 12 failed connections/);
+
+  const b = mgr.spawn({ profile: 'm', workspace: 'bb', cols: 80, rows: 24 });
+  for (let round = 0; round < 3; round++) {
+    for (let i = 0; i < 8; i++) { ptys.at(-1).emit('exit', 255); await sleep(10); }
+    await sleep(70);                                   // the next ssh stays up: count starts over
+  }
+  assert.notEqual(mgr.get(b.id).info.state, 'exited', '24 failures in three stable-separated bursts');
+  ptys.at(-1).emit('data', Buffer.from('back'));
+  assert.equal(mgr.get(b.id).info.state, 'running');
+  mgr.killAll();
 });

@@ -16,9 +16,12 @@ import { Screen } from './screen.js';
 import { paneSshArgs, tmuxKillArgs, tmuxSessionName, checkPersist, findSsh, windowsCommandLine } from './remote.js';
 
 // ssh exits with 255 when the connection fails or drops. A [MAC] pane then reconnects in place,
-// keeping its id and scrollback, with a growing pause; it gives up after this many tries without output.
+// keeping its id and scrollback, with a growing pause; it gives up after this many failed tries.
+// A try counts as failed unless ssh stayed up for LINK_STABLE_MS: output alone proves nothing,
+// since ConPTY writes its own start-up sequences and ssh prints its error before exiting.
 export const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 15000, 30000];
 export const RECONNECT_GIVE_UP = 12;
+export const LINK_STABLE_MS = 10_000;
 
 const MAX_OSC = 512;
 const CLEANUP_TIMEOUT_MS = 20_000;
@@ -84,8 +87,9 @@ export class SignalScanner {
 
 export class PaneManager extends EventEmitter {
   constructor({ profiles, workspaces, mac = null, spawnPty = (opts) => new Pty(opts), idleMs = 2000,
-    reconnectDelays = RECONNECT_DELAYS, runSsh = runSshDefault }) {
+    reconnectDelays = RECONNECT_DELAYS, runSsh = runSshDefault, stableMs = LINK_STABLE_MS }) {
     super();
+    this.stableMs = stableMs;
     this.runSsh = runSsh;
     this.mac = mac;
     this.reconnectDelays = reconnectDelays;
@@ -140,11 +144,15 @@ export class PaneManager extends EventEmitter {
     const { info } = pane;
     const pty = this.spawnPty({ command: pane.launch.command, cols: info.cols, rows: info.rows, cwd: pane.launch.cwd });
     pane.pty = pty;
-    pane.gotOutput = false;
+    pane.linkUp = false;
+    clearTimeout(pane.stableTimer);
+    if (pane.remote) {
+      pane.stableTimer = setTimeout(() => { if (pane.pty === pty) { pane.linkUp = true; pane.failures = 0; } }, this.stableMs);
+      pane.stableTimer.unref?.();
+    }
     pty.on('ready', (pid) => { if (pane.pty === pty) { info.pid = pid; this._update(pane); } });
     pty.on('data', (data) => {
       if (pane.pty !== pty) return;
-      if (!pane.gotOutput) { pane.gotOutput = true; pane.failures = 0; }
       if (info.state === 'reconnecting') { info.state = 'running'; this._update(pane); }
       this._onOutput(pane, data);
     });
@@ -154,9 +162,10 @@ export class PaneManager extends EventEmitter {
   _onExit(pane, code) {
     const { info } = pane;
     clearTimeout(pane.idleTimer);
+    clearTimeout(pane.stableTimer);
     info.exitCode = code;
     if (pane.remote && code === 255 && !pane.stopping && this.panes.has(info.id)) {
-      if (!pane.gotOutput) pane.failures++;
+      if (!pane.linkUp) pane.failures++;
       if (pane.failures < RECONNECT_GIVE_UP) {
         const delay = this.reconnectDelays[Math.min(pane.failures, this.reconnectDelays.length - 1)];
         info.state = 'reconnecting';
