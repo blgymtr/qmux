@@ -21,6 +21,8 @@ const COMMANDS = {
   '[': 'copy-mode',
   '?': 'help',
   ':': 'command-prompt',
+  s: 'choose-tree-s',
+  w: 'choose-tree-w',
   Escape: 'cancel',
 };
 
@@ -37,6 +39,8 @@ export const KEY_HELP = [
   ['c', 'new window'],
   ['n / p', 'next / previous window'],
   ['0-9', 'go to window'],
+  ['s', 'choose a workspace, window or pane (tree with a masked preview)'],
+  ['w', 'choose a window (the same tree, current window open)'],
   ['Space', 'next layout (next-layout)'],
   ['{ / }', 'swap the pane with the previous / next one'],
   [':', 'command prompt (tmux commands; list-commands shows them)'],
@@ -74,7 +78,30 @@ const COPY_KEYS = {
   '/': ['search'],
 };
 
-export const COPY_HELP = 'arrows j k line | PgUp PgDn page | g G top bottom | drag to select | y copy | q quit';
+// choose-tree (Ctrl+B s / w): keys inside the tree overlay.
+const TREE_KEYS = {
+  ArrowUp: ['move', -1], k: ['move', -1],
+  ArrowDown: ['move', 1], j: ['move', 1],
+  Home: ['edge', 0], g: ['edge', 0],
+  End: ['edge', 1], G: ['edge', 1],
+  ArrowLeft: ['collapse'], h: ['collapse'],
+  ArrowRight: ['expand'], l: ['expand'],
+  Enter: ['jump'],
+  x: ['close'],
+  q: ['exit'], Escape: ['exit'],
+};
+
+export const TREE_HELP = 'j k arrows move | h l close / open | Enter go | x close | q quit';
+
+// Returns { action, n? } for a key pressed in the tree, or { action: 'ignore' }.
+export function treeKey(ev) {
+  if (ev.ctrlKey || ev.altKey || ev.metaKey) return { action: 'ignore' };
+  const hit = TREE_KEYS[ev.key];
+  if (!hit) return { action: 'ignore' };
+  return hit.length > 1 ? { action: hit[0], n: hit[1] } : { action: hit[0] };
+}
+
+export const COPY_HELP ='arrows j k line | PgUp PgDn page | g G top bottom | drag to select | y copy | q quit';
 
 // Returns { action, n? } for a key pressed in copy mode, or { action: 'ignore' }.
 export function copyModeKey(ev) {

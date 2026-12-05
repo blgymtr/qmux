@@ -20,7 +20,7 @@ import { runBola } from './bola.js';
 import { redactText } from './redact.js';
 import { interlockCheck, GUARDED } from './interlock.js';
 import { SignalBoard, loadSignalLib } from './signals.js';
-import { CAPTURE_LINES, captureBody, writeCapture } from './capture.js';
+import { CAPTURE_LINES, captureBody, writeCapture, previewText, PREVIEW_CONTEXT, PREVIEW_GAP_MS } from './capture.js';
 import { syncShortlist } from './handoff.js';
 import { gitStatus, gitDiff, publicStatus, workspaceDir } from './gitdiff.js';
 import { checkNewWorkspace, loadRuntime, saveRuntime, WS_NAME } from './workspaces.js';
@@ -65,6 +65,7 @@ const STATIC = {
   '/layout.js': ['public/layout.js', JS],
   '/keys.js': ['public/keys.js', JS],
   '/ui.js': ['public/ui.js', JS],
+  '/tree.js': ['public/tree.js', JS],
   '/theme.css': ['public/theme.css', CSS],
   '/vendor/xterm.js': ['vendor/xterm/xterm/lib/xterm.js', JS],
   '/vendor/xterm.css': ['vendor/xterm/xterm/css/xterm.css', CSS],
@@ -522,6 +523,23 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         // Ctrl+B : (stage 10): one command line, or argv, run by the shared engine.
         const job = Array.isArray(msg.argv) ? execute(cmdCtx, msg.argv) : runLine(cmdCtx, typeof msg.line === 'string' ? msg.line : '');
         job.then((r) => reply({ t: 'cmd-result', ...r }));
+        return;
+      }
+      case 'preview': {
+        // choose-tree (stage 11): the selected pane's screen as masked plain text. One request per
+        // client every PREVIEW_GAP_MS at most; screen rows only (8 kB cap). Never unmasked text.
+        const id = Number.isInteger(msg.pane) ? msg.pane : null;
+        const pane = id === null ? null : panes.get(id);
+        const answer = (obj) => reply({ t: 'preview', pane: id, ...obj });
+        if (!pane) { answer({ ok: false, error: 'no such pane' }); return; }
+        const now = Date.now();
+        if (now - (ws.previewAt || 0) < PREVIEW_GAP_MS) { answer({ ok: false, limited: true, error: 'too many preview requests' }); return; }
+        ws.previewAt = now;
+        const { cols, rows } = pane.info;
+        let screen = '';
+        // Both reads are queued back to back, so they see the same screen.
+        panes.plainText(id, rows, (text) => { screen = text; });
+        panes.plainText(id, rows + PREVIEW_CONTEXT, (context) => answer({ ok: true, cols, rows, text: previewText(screen, context) }));
         return;
       }
       case 'shortlist-sync':

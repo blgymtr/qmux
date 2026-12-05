@@ -2,7 +2,8 @@
 // The hub owns every pane and the shared window layout; this page renders them, sends keystrokes,
 // asks for sizes and proposes layout changes. Authentication rides on the HttpOnly cookie set by the hub.
 import * as L from './layout.js';
-import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_HELP, copyModeKey, isCaptureKey } from './keys.js';
+import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_HELP, TREE_HELP, copyModeKey, treeKey, isCaptureKey } from './keys.js';
+import * as T from './tree.js';
 import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState, showTargetBar,
   sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS } from './ui.js';
 
@@ -72,7 +73,11 @@ const state = {
   commands: [],           // command names for Tab completion in the Ctrl+B : prompt
   cmdReq: new Map(),      // req -> the command line, until its cmd-result
   promptOpen: false,
+  tree: null,             // choose-tree overlay (stage 11), see openTree
 };
+
+const TREE_POLL_MS = 800;     // preview refresh while the selection stays
+const TREE_DEBOUNCE_MS = 120; // after the selection moves
 
 const HIST_KEY = 'qmux.cmdhist';
 const HIST_MAX = 100;
@@ -1024,14 +1029,180 @@ function pasteClipboard() {
 
 // ---------------------------------------------------------------- overlays
 
-function showSheet(nodes) {
+function showSheet(nodes, cls = '') {
+  if (state.tree && cls !== 'tree') stopTree(); // another sheet replaces the tree
+  $('sheet').className = cls ? `sheet ${cls}` : 'sheet';
   $('sheet').replaceChildren(...nodes);
   $('overlay').hidden = false;
 }
 
 function hideSheet() {
+  if (state.tree) stopTree();
   $('overlay').hidden = true;
   focusActive(true);
+}
+
+// ---------------------------------------------------------------- choose-tree (stage 11)
+// Ctrl+B s / w, or the choose-tree command: every workspace -> window -> pane, keyboard and mouse,
+// with a live preview of the selected pane. The preview text comes masked from the hub (`preview`);
+// the tree itself is built from the shared layout by tree.js.
+
+function openTree(mode = 's') {
+  if (state.tree) stopTree();
+  const init = T.initialTree(state.layout, mode);
+  const list = el('div', 'tree-list');
+  list.setAttribute('role', 'tree');
+  const phead = el('div', 'tree-phead');
+  const pre = el('pre', 'tree-pre');
+  const preview = el('div', 'tree-preview');
+  preview.append(phead, pre);
+  const body = el('div', 'tree-body');
+  body.append(list, preview);
+  const foot = el('div', 'tree-foot');
+  state.tree = {
+    mode, expanded: init.expanded, sel: init.sel, rows: [], note: '',
+    previewPane: null, previewReq: null, preview: null, debounce: 0, timer: 0,
+    view: { list, phead, pre, foot },
+  };
+  showSheet([el('h2', '', mode === 'w' ? 'choose-tree (windows)' : 'choose-tree'), body, foot], 'tree');
+  drawTree();
+  state.tree.timer = setInterval(() => { if (document.visibilityState === 'visible') requestPreview(); }, TREE_POLL_MS);
+}
+
+function stopTree() {
+  const t = state.tree;
+  if (!t) return;
+  clearInterval(t.timer);
+  clearTimeout(t.debounce);
+  state.tree = null;
+  if (state.ask) { state.ask = null; renderStatus(); } // an unanswered x question goes with the tree
+}
+
+const selectedRow = () => (state.tree ? state.tree.rows.find((r) => r.key === state.tree.sel) || null : null);
+
+// Rebuilds the rows (after a key, a click or a layout / pane update) and redraws the list.
+function drawTree() {
+  const t = state.tree;
+  if (!t) return;
+  const prev = t.rows;
+  t.rows = T.buildTree({
+    layout: state.layout, workspaces: state.catalog.workspaces, base: baseIndex(), expanded: t.expanded,
+    pane: (id) => { const p = state.panes.get(id); return p ? p.info : null; },
+  });
+  t.sel = T.keepSel(t.rows, t.sel, prev);
+  t.view.list.replaceChildren(...t.rows.map((row) => {
+    const b = el('button', `tree-row d${row.depth}${row.current ? ' current' : ''}`);
+    b.type = 'button';
+    b.dataset.key = row.key;
+    b.title = T.rowText(row);
+    const caret = el('span', 'caret', row.expandable ? (row.expanded ? '-' : '+') : '');
+    caret.addEventListener('click', (ev) => { ev.stopPropagation(); t.sel = row.key; treeAction({ action: row.expanded ? 'collapse' : 'expand' }); });
+    b.append(caret);
+    if (row.kind === 'workspace') {
+      b.append(el('span', 'tname', row.ws), el('span', `ws-type ${row.type}`, row.type), el('span', 'tmeta', `${row.windows} window${row.windows === 1 ? '' : 's'}`));
+    } else if (row.kind === 'window') {
+      b.append(el('span', 'idx', String(row.index)), el('span', 'tname', `${row.label}${row.current ? '*' : ''}${row.zoom ? 'Z' : ''}`),
+        el('span', 'tmeta', `${row.panes} pane${row.panes === 1 ? '' : 's'}`));
+    } else {
+      b.append(el('span', `host ${row.host}`, hostTag(row.host)), el('span', `dot ${row.state}`), el('span', 'tname', row.title),
+        el('span', 'tmeta', `%${row.pane}${row.active ? ' active' : ''}`));
+    }
+    // A click only moves the mark (no rebuild), so the second click of a double click hits the same row.
+    b.addEventListener('click', () => { t.sel = row.key; t.note = ''; markTreeSel(); });
+    b.addEventListener('dblclick', () => { t.sel = row.key; treeAction({ action: 'jump' }); });
+    return b;
+  }));
+  if (!t.rows.length) t.view.list.append(el('p', 'muted', 'nothing open'));
+  markTreeSel();
+}
+
+// Marks the selected row, keeps it in view and points the preview at its pane.
+function markTreeSel() {
+  const t = state.tree;
+  if (!t) return;
+  for (const b of t.view.list.children) {
+    const on = b.dataset.key === t.sel;
+    b.classList.toggle('sel', on);
+    if (on) b.scrollIntoView({ block: 'nearest' });
+  }
+  drawTreeFoot();
+  const pane = T.previewPaneOf(state.layout, selectedRow());
+  if (pane !== t.previewPane) {
+    t.previewPane = pane;
+    t.preview = null;
+    t.previewReq = null;
+    drawPreview();
+    clearTimeout(t.debounce);
+    if (pane !== null) t.debounce = setTimeout(requestPreview, TREE_DEBOUNCE_MS);
+  }
+}
+
+function drawTreeFoot() {
+  const t = state.tree;
+  if (!t) return;
+  if (state.ask) { t.view.foot.className = 'tree-foot ask'; t.view.foot.textContent = state.ask.text; return; }
+  t.view.foot.className = 'tree-foot';
+  t.view.foot.textContent = t.note || TREE_HELP;
+}
+
+function drawPreview() {
+  const t = state.tree;
+  if (!t) return;
+  const p = t.previewPane === null ? null : state.panes.get(t.previewPane);
+  if (!p) {
+    t.view.phead.textContent = 'no pane to preview';
+    t.view.pre.textContent = '';
+    return;
+  }
+  const r = t.preview;
+  t.view.phead.textContent = `%${p.id} [${hostTag(p.info.host)}] ${p.info.title}${r && r.ok ? ` - ${r.cols}x${r.rows}` : ''} - masked`;
+  t.view.pre.classList.toggle('bad', Boolean(r && r.ok === false));
+  t.view.pre.textContent = !r ? 'loading...' : r.ok ? (r.text || '(empty screen)') : r.error;
+}
+
+function requestPreview() {
+  const t = state.tree;
+  if (!t || t.previewPane === null) return;
+  const req = ++state.req;
+  t.previewReq = req;
+  send({ t: 'preview', pane: t.previewPane, req });
+}
+
+function treeAction(act) {
+  const t = state.tree;
+  if (!t) return;
+  const row = selectedRow();
+  t.note = '';
+  switch (act.action) {
+    case 'move': t.sel = T.moveSel(t.rows, t.sel, act.n); break;
+    case 'edge': t.sel = T.edgeSel(t.rows, act.n === 1); break;
+    case 'collapse': ({ expanded: t.expanded, sel: t.sel } = T.collapse(t.rows, t.expanded, t.sel)); break;
+    case 'expand': ({ expanded: t.expanded, sel: t.sel } = T.expand(t.rows, t.expanded, t.sel)); break;
+    case 'jump': {
+      const next = T.jumpLayout(state.layout, row);
+      if (!next) { t.note = row && row.kind === 'workspace' ? `${row.ws} has no window` : 'nothing to show'; break; }
+      hideSheet();
+      commitLayout(next);
+      focusActive(true);
+      return;
+    }
+    case 'close': {
+      const ids = T.closeList(state.layout, row);
+      if (!ids.length) { t.note = 'x closes a pane or a window'; break; }
+      const close = () => { for (const id of ids) send({ t: 'close', pane: id }); };
+      if (row.kind === 'pane') {
+        const p = state.panes.get(row.pane);
+        if (p && p.info.state === 'exited') { close(); break; }
+        ask(`close pane ${row.pane} (${row.title})? y/n`, close);
+      } else {
+        ask(`close window ${row.index} (${ids.length} pane${ids.length === 1 ? '' : 's'})? y/n`, close);
+      }
+      break;
+    }
+    case 'exit': hideSheet(); return;
+    default: return;
+  }
+  drawTree();
 }
 
 function showHelp() {
@@ -1186,6 +1357,8 @@ function command(r) {
     case 'prev-window': commitLayout(L.cycleWindow(state.layout, -1)); focusActive(true); break;
     case 'run': runCommand(r.line); break;          // a default or bind-key key: the hub runs it
     case 'command-prompt': openPrompt(); break;
+    case 'choose-tree-s': openTree('s'); break;
+    case 'choose-tree-w': openTree('w'); break;
     case 'select-window': {
       const w = state.layout.windows[r.index - baseIndex()];
       if (w) { commitLayout(L.selectWindow(state.layout, w.id)); focusActive(true); } else flash(`no window ${r.index}`);
@@ -1283,6 +1456,8 @@ function openPrompt() {
 function showCommandResult(msg) {
   const line = state.cmdReq.get(msg.req);
   state.cmdReq.delete(msg.req);
+  // choose-tree from the prompt or a bound key: open the overlay instead of printing the tree.
+  if (msg.ok && msg.action === 'choose-tree') { openTree(msg.mode === 'w' ? 'w' : 's'); return; }
   const text = msg.ok ? msg.output : msg.error;
   if (!text) { if (!msg.ok) flash('command failed'); return; }
   if (!text.includes('\n') && text.length <= 160) { flash(msg.ok ? text : `error: ${text}`); return; }
@@ -1319,6 +1494,16 @@ function consume(ev) {
   ev.stopPropagation();
 }
 
+// A y / n question (state.ask): y runs it, any other key drops it.
+function answerAsk(ev) {
+  if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(ev.key)) return;
+  consume(ev);
+  const { yes } = state.ask;
+  state.ask = null;
+  renderStatus();
+  if (ev.key === 'y' || ev.key === 'Y') yes();
+}
+
 // One capture-phase listener sees every key before xterm.js does.
 function onKeyDown(ev) {
   if (ev.isComposing) return;
@@ -1327,21 +1512,21 @@ function onKeyDown(ev) {
     return;
   }
   if (state.promptOpen) return; // the : prompt's own field takes every key
+  if (state.tree) {
+    // choose-tree takes every key; x asks y/n in the tree's own footer.
+    if (state.ask) { answerAsk(ev); drawTreeFoot(); return; }
+    const act = treeKey(ev);
+    if (act.action !== 'ignore' || !['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) consume(ev);
+    if (act.action !== 'ignore') treeAction(act);
+    return;
+  }
   if (!$('overlay').hidden) {
     // In a sheet with fields (send-to-pane) only Escape closes it; keys go to the fields.
     const inSheet = ev.target instanceof Element && ev.target.closest('#sheet') && ev.target.matches('input, textarea, select, button');
     if (ev.key === 'Escape' || (!inSheet && ['q', 'Enter'].includes(ev.key))) { consume(ev); hideSheet(); }
     return;
   }
-  if (state.ask) {
-    if (['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(ev.key)) return;
-    consume(ev);
-    const { yes } = state.ask;
-    state.ask = null;
-    renderStatus();
-    if (ev.key === 'y' || ev.key === 'Y') yes();
-    return;
-  }
+  if (state.ask) { answerAsk(ev); return; }
   const r = state.prefix.keydown(ev);
   if (r) { consume(ev); command(r); return; }
   const inField = ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement;
@@ -1423,6 +1608,7 @@ function onMessage(msg) {
       renderBar();
       renderDrawer();
       scheduleFit();
+      drawTree();
       break;
     }
     case 'snapshot': {
@@ -1442,6 +1628,7 @@ function onMessage(msg) {
       renderTree();
       renderStatus();
       renderBar();
+      drawTree();
       break;
     }
     case 'spawned': {
@@ -1456,8 +1643,18 @@ function onMessage(msg) {
       state.layout = msg.layout;
       render();
       scheduleFit();
+      drawTree();
       break;
-    case 'closed': dropPane(msg.pane); render(); break;
+    case 'closed': dropPane(msg.pane); render(); drawTree(); break;
+    case 'preview': {
+      // Only the newest answer for the pane on show; a rate-limited one is asked again shortly.
+      const t = state.tree;
+      if (!t || msg.req !== t.previewReq || msg.pane !== t.previewPane) break;
+      if (msg.limited) { clearTimeout(t.debounce); t.debounce = setTimeout(requestPreview, 200); break; }
+      t.preview = msg;
+      drawPreview();
+      break;
+    }
     case 'tunnel': showTunnel(msg.tunnel); break;
     case 'target':
       state.target = msg.target || null;
@@ -1506,6 +1703,7 @@ function onMessage(msg) {
     case 'workspaces':
       state.catalog.workspaces = msg.workspaces || [];
       render();
+      drawTree();
       break;
     case 'wsresult':
       if (msg.ok) {

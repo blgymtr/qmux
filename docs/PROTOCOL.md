@@ -33,6 +33,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `workspace-remove` | `name`, `req?` | Only a runtime workspace that is not the default and has no panes. Reply `wsresult`; broadcast `workspaces` |
 | `send-to-pane` | `pane`, `text` (at most 16 kB), `execute?` (only `true` presses Enter), `mode?` (`masked` / `raw`), `req?` | Write the text to another pane. Control characters are dropped; without `execute` line breaks never run a line (bracketed paste when the program asked for it, else spaces). A `[MAC]` target whose text `redact.js` would mask gets nothing until `mode` is given. Reply `sent` |
 | `cmd` | `line` (one command line, at most 4,096 characters) or `argv [string]`, `req?` | Stage 10: run a tmux-style command with the shared engine (`src/commands.js`), as `Ctrl+B :` does. Reply `cmd-result`; changes it makes go out as the usual broadcasts (`layout`, `options`, `pane`, ...) |
+| `preview` | `pane` (an integer pane id), `req?` | Stage 11, choose-tree: the pane's current screen as masked plain text. Reply `preview`. Unknown panes are refused; one request per client every 150 ms at most (a faster one gets `limited: true`) |
 | `ping` | `id` | Reply `pong` |
 
 ## Hub -> client
@@ -62,13 +63,15 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `workspaces` | `workspaces [{id, type, runtime?}]` - broadcast after an add or remove; never a folder |
 | `wsresult` | `action` (`add` / `remove`), `ok`, `name` or `error` |
 | `sent` | `pane`, `ok`, `chars`, `execute`, `host`; or `warn: "secret"` (a `[MAC]` target, nothing written yet); or `error`. Never echoes the text |
-| `cmd-result` | `req`, `ok`, `output` (text, may be several lines) or `error` - redacted, at most 512 kB |
+| `cmd-result` | `req`, `ok`, `output` (text, may be several lines) or `error` - redacted, at most 512 kB; `action?`, `mode?` (see choose-tree below) |
+| `preview` | `req`, `pane`, `ok`, `cols`, `rows`, `text` (masked screen text, at most 8 kB); or `error` (`no such pane`), with `limited: true` when the request came too fast |
 | `options` | `options` (Options), `bindings` (Bindings) - broadcast after `set-option`, `bind-key`, `unbind-key` or `qmux.conf` |
 | `error` | `message` |
 | `pong` | `id` |
 
-`gitstatus`, `gitdiff`, `workspaces`, `wsresult`, `sent`, `cmd-result` and `options` pass the leak
-interlock like the stage 6-8 messages; `gitdiff` text must be fully masked and every `file` relative.
+`gitstatus`, `gitdiff`, `workspaces`, `wsresult`, `sent`, `cmd-result`, `options` and `preview` pass
+the leak interlock like the stage 6-8 messages; `gitdiff`, `cmd-result` and `preview` text must be
+fully masked and every `file` relative.
 
 **Output** is a binary frame: `0x01` | pane id (u32, big endian) | raw terminal bytes.
 All clients receive the output of all panes. A client that falls more than 8 MiB behind stops
@@ -279,3 +282,27 @@ At start the hub runs `run/qmux.conf`, or the file in `QMUX_CONF`, if it exists:
 link), at most 64 kB and 1,000 lines. Bad lines are logged as `qmux.conf:<line>: <error>` and the rest
 still runs. `source-file` reads the startup file again, or a bare `*.conf` name in the run folder;
 nested at most 4 deep. Any other path is refused.
+
+## choose-tree (stage 11)
+
+`Ctrl+B s` and `Ctrl+B w` open the choose-tree overlay in the browser directly (no hub round trip):
+every workspace -> window -> pane, built from the shared layout by `public/tree.js`. `s` starts with
+the current workspace open and selected, `w` with every workspace and the current window open and the
+current window selected. Enter selects the workspace's first window, the window or the pane through
+the normal layout path (`layout` message); `x` asks y/n and then sends `close` for the pane, or for
+every pane of the window.
+
+The `choose-tree [-s|-w]` command (`-Z` is accepted and ignored) answers a `cmd-result` with
+`output` = the whole tree as redacted text (one line per workspace, window and pane, indented) plus
+`action: "choose-tree"` and `mode: "s" | "w"`. The browser opens the overlay when a `cmd-result` it
+asked for (the `:` prompt or a bound key, e.g. `bind T choose-tree -w`) carries that action, and
+ignores the output; the CLI prints the output; `qmux.conf` ignores both.
+
+The preview: while the overlay is open the browser sends `preview` for the selected pane (a window's
+active pane; a workspace's current or first window's active pane) shortly after the selection moves
+and every 800 ms while it stays, and stops when the overlay closes. The hub reads the pane's screen
+rows from its headless terminal plus 100 lines above them (taken at the same moment), masks private
+keys in the whole read (an `END ... PRIVATE KEY` marker whose `BEGIN` line is not there masks the key
+data above it too), runs `redactText`, keeps only the screen rows and caps the text at 8 kB (the
+bottom kept). The reply passes the interlock, which refuses any `preview` text that is not fully
+masked.

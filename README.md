@@ -149,6 +149,7 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 | `z` | Zoom the pane in and out |
 | `x` | Close the pane (answer `y`) |
 | `c`, `n`, `p`, `0`-`9` | New window, next, previous, go to window (`base-index` applies) |
+| `s` / `w` | Choose tree: every workspace, window and pane with a live, masked preview of the selected pane (`s` opens the current workspace, `w` the current window). `j`/`k` or arrows move, `h`/`l` close / open, `Enter` goes there, `x` closes the pane or window (answer `y`), `q`/`Esc` leaves; click selects, double click goes |
 | `Space` | Next layout (`even-horizontal`, `even-vertical`, `main-horizontal`, `main-vertical`, `tiled`) |
 | `{` / `}` | Swap the pane with the previous / next one |
 | `:` | Command prompt (see below) |
@@ -200,8 +201,9 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
 `list-panes`, `list-keys`, `new-window`, `split-window`, `rename-window`, `kill-pane`, `kill-window`,
 `select-window`, `select-pane`, `select-layout`, `next-layout`, `previous-layout`, `swap-pane`,
 `rotate-window`, `resize-pane`, `break-pane`, `join-pane`, `send-keys`, `capture-pane`, `set-option`,
-`show-options`, `bind-key`, `unbind-key`, `source-file`. Panes are named by id (`3` or `%3`), windows
-by index (`1`, `:1`) or `@id`.
+`show-options`, `bind-key`, `unbind-key`, `source-file`, `choose-tree`. Panes are named by id (`3` or
+`%3`), windows by index (`1`, `:1`) or `@id`. `choose-tree [-s|-w]` opens the tree of `Ctrl+B s` /
+`w` from the prompt or a bound key; from the CLI (`qmux choose-tree`) it prints the tree as text.
 
 Safety rules:
 
@@ -213,6 +215,9 @@ Safety rules:
 - **`send-keys`** to a `[MAC]` pane refuses text that `redact.js` would mask unless `--mask` (send it
   masked) or `--raw` (send it as is, logged) is given.
 - **`capture-pane`** without `-p` saves to disk like `Ctrl+Shift+S`; every answer is redacted.
+- **The choose-tree preview** is built on the hub from the pane's screen rows only, masked
+  (`redact.js` plus private keys, even one whose first line scrolled off), at most 8 kB, and at most one
+  request per page every 150 ms. Unmasked text never reaches the page.
 - **The CLI endpoint** (`POST /api/cmd`) answers loopback peers only and takes the token from the
   `X-Qmux-Token` header only, never a cookie or the URL.
 
@@ -256,6 +261,7 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 | `public/layout.js` | Window and split model shared by the hub and the browser |
 | `public/keys.js` | Prefix, default key commands, copy-mode and `Ctrl+Shift+S` keys |
 | `public/ui.js`, `public/app.js` | Browser client: helpers and the page itself |
+| `public/tree.js` | Choose-tree model (`Ctrl+B s` / `w`, `choose-tree`): rows, moves, open / close, jump targets |
 | `public/theme.css` | Look and feel |
 | `test/` | Node test runner suites |
 | `docs/` | Roadmap, protocol, design and Mac setup ([MAC.md](docs/MAC.md)) |

@@ -323,6 +323,30 @@ test('source-file reads only allowed conf files and limits nesting', async () =>
   assert.match(r.error, /nested more than 4 deep/);
 });
 
+test('choose-tree: the tree as text for the CLI, an action for the browser', async () => {
+  const ctx = fakeCtx({ hosts: { 2: 'mac' } });
+  ctx.pane(2).title = `curl -H "Authorization: Bearer ${JWT}"`;
+  ctx.options['base-index'] = 1;
+  const r = await run(ctx, 'choose-tree');
+  assert.equal(r.ok, true);
+  assert.equal(r.action, 'choose-tree');
+  assert.equal(r.mode, 's');
+  assert.match(r.output, /^home \(general\) - 1 window \(current\)$/m);
+  assert.match(r.output, /^ {2}1: .*\* \(2 panes\) @1$/m);
+  assert.match(r.output, /^ {4}%1 \[PC\] sh running$/m);
+  assert.match(r.output, /^ {4}%2 \[MAC\] .* running \(active\)$/m);
+  assert.match(r.output, /^bb \(bugbounty\) - 0 windows$/m);
+  assert.ok(!r.output.includes(JWT), 'pane titles are redacted');
+  assert.equal((await run(ctx, 'choose-tree -w')).mode, 'w');
+  assert.equal((await run(ctx, 'choose-tree -Zs')).mode, 's');
+  assert.match((await run(ctx, 'choose-tree x')).error, /too many arguments/);
+  // Plain commands carry no action; qmux.conf runs choose-tree without opening anything.
+  assert.equal((await run(ctx, 'lsw')).action, undefined);
+  assert.equal((await sourceText(ctx, 'choose-tree\n')).ok, true);
+  assert.equal((await run(ctx, 'bind T choose-tree -w')).ok, true);
+  assert.equal(ctx.bindings.T, 'choose-tree -w');
+});
+
 test('replies never carry a secret', async () => {
   const ctx = fakeCtx();
   ctx.pane(1).title = `curl ${JWT}`;

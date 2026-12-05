@@ -5,9 +5,47 @@
 // The client gets a relative name only, never the full local path.
 import fs from 'node:fs';
 import path from 'node:path';
-import { redactText } from './redact.js';
+import { redactText, MASK } from './redact.js';
+import { maskKeyBlocks } from './gitdiff.js';
 
 export const CAPTURE_LINES = 2000;
+
+// choose-tree preview (stage 11): a pane's current screen as masked plain text, at most 8 kB.
+export const PREVIEW_MAX = 8 * 1024;
+export const PREVIEW_CONTEXT = 100; // lines above the screen read along, to spot a key block that began there
+export const PREVIEW_GAP_MS = 150;  // one preview per client at most this often
+const KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
+const KEY_DATA = /^[A-Za-z0-9+/=]{16,}$/;
+
+// maskKeyBlocks, plus an END marker whose BEGIN line is not in the text: it and the key-data
+// lines right above it are masked too.
+export function maskKeyText(text) {
+  const lines = maskKeyBlocks(String(text)).split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    if (!KEY_END.test(lines[i])) continue;
+    lines[i] = `${MASK} (private key)`;
+    for (let j = i - 1; j >= 0 && KEY_DATA.test(lines[j].trim()); j--) lines[j] = MASK;
+  }
+  return lines.join('\n');
+}
+
+// screen: the pane's screen (panes.plainText with its row count); context: the same read with
+// PREVIEW_CONTEXT more lines above, taken at the same moment. The context is masked as a whole
+// (private keys, then redactText), then only the screen's lines are kept and the size is capped
+// (keeping the bottom, at a line start where possible). Masking comes first, so no cut can split a
+// secret into a piece the masks would miss.
+export function previewText(screen, context = screen, max = PREVIEW_MAX) {
+  const s = String(screen ?? '');
+  if (!s.trim()) return '';
+  const n = s.split('\n').length;
+  let out = redactText(maskKeyText(String(context ?? s))).split('\n').slice(-n).join('\n');
+  if (out.length > max) {
+    out = out.slice(-max);
+    const nl = out.indexOf('\n');
+    if (nl >= 0) out = out.slice(nl + 1);
+  }
+  return out;
+}
 
 export function captureName(id, now = new Date()) {
   return `pane-${now.toISOString().replace(/[:.]/g, '-')}-${Number(id) | 0}.txt`;

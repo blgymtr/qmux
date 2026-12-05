@@ -16,6 +16,7 @@
 import * as L from '../public/layout.js';
 import { KEY_HELP, DEFAULT_LINES, parsePrefix } from '../public/keys.js';
 import { splitSize } from '../public/ui.js';
+import { buildTree, treeText } from '../public/tree.js';
 import { redactText } from './redact.js';
 import { unmasked } from './interlock.js';
 import { maskKeyBlocks } from './gitdiff.js';
@@ -273,6 +274,14 @@ def('list-panes', 'lsp', '[-a] [-t window]', { bool: 'a', value: 't' }, (ctx, { 
     });
   }
   return lines.join('\n');
+});
+
+// choose-tree (stage 11): in the browser (Ctrl+B :, a bound key) the reply's action opens the tree
+// overlay; the CLI prints the whole tree as text. -s starts with the current workspace open,
+// -w with the current window open. -Z is accepted (tmux's zoom) and changes nothing.
+def('choose-tree', null, '[-s|-w]', { bool: 'swZ' }, (ctx, { flags }) => {
+  const rows = buildTree({ layout: ctx.layout(), workspaces: ctx.workspaces, pane: ctx.pane, base: baseIndex(ctx), all: true });
+  return { output: treeText(rows), action: 'choose-tree', mode: flags.w && !flags.s ? 'w' : 's' };
 });
 
 def('list-commands', 'lscm', '', {}, () => COMMANDS.map((c) => `${c.name}${c.alias ? ` (${c.alias})` : ''} ${c.usage}`.trimEnd()).join('\n'));
@@ -543,6 +552,9 @@ export async function execute(ctx, argv, { depth = 0 } = {}) {
     if (!c) fail(`unknown command: ${name.slice(0, 40)} (list-commands shows them all)`);
     const parsed = parseArgs(c, rest);
     const out = await c.run(ctx, parsed, { depth });
+    // A command may answer { output, action, mode }: action tells the browser to open a view of
+    // its own (choose-tree); other callers just use the output.
+    if (out && typeof out === 'object') return { ok: true, output: clean(out.output), ...(out.action ? { action: out.action, mode: out.mode } : {}) };
     return { ok: true, output: clean(out) };
   } catch (err) {
     if (!(err instanceof CommandError)) ctx.log?.(`command ${String(argv?.[0]).slice(0, 40)} failed: ${err.message}`);
