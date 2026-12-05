@@ -31,6 +31,10 @@ test('config: every profile and workspace builds a valid command', () => {
   assert.ok(mac.some(([, p]) => p.persist === 'tmux'));
 });
 
+test('config: shortlist hand-off polling is off by default (manual Sync only)', () => {
+  assert.deepEqual(config.shortlist, { pollMs: 0 });
+});
+
 test('config: ASCII only, no addresses, users or keys', () => {
   assert.match(raw, /^[\x09\x0a\x0d\x20-\x7e]*$/);
   assert.doesNotMatch(raw.replaceAll('127.0.0.1', ''), /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/, 'loopback only');
