@@ -8,11 +8,11 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel or Tailscale. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 5 of 8** - real shells in the browser through xterm.js, panes that outlive the browser,
+> Status: **stage 6 of 9** - real shells in the browser through xterm.js, panes that outlive the browser,
 > windows and splits shared by every client, tmux keys (`Ctrl+B`), search, copy mode and detach
 > ([docs/PROTOCOL.md](docs/PROTOCOL.md)). `[MAC]` panes over ssh that reconnect in place, optional tmux
 > persistence, reverse tunnel or Tailscale for the Mac's browser ([docs/MAC.md](docs/MAC.md)).
-> Next: target and scope bar. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Target and scope bar for bugbounty workspaces. Next: quiet Burp feed. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in
 `vendor/xterm/` with their licenses; versions in `vendor/xterm/VERSIONS.txt`.
@@ -52,6 +52,25 @@ as cards in the middle; a drawer on the right whose tabs follow the workspace ty
 Git Diff; `bugbounty`: Burp, Signals, Scope). Drag the line between two cards to resize them.
 Windows and splits are shared: a split made on the PC shows up on the Mac.
 
+### Bugbounty workspaces: target and scope bar
+
+qmux is a general terminal first. The top bar appears only while the current window belongs to a
+`bugbounty` workspace; in `home` and every `general` workspace it is gone and the panes take the full
+height. It shows, left to right:
+
+`TARGET` (picker) | `SCOPE` (LOCKED / NONE) | `RPS` | `AUTO` (OK / MANUAL ONLY) | `MAC` | `BURP 8080` | `MCP 9876` | `CB 8787` | `LOCAL-AI`
+
+- Targets are the folders of cyber-base's `targets/` (`QMUX_TARGETS_DIR` > `targetsDir` >
+  `QMUX_CYBER_BASE` / `cyberBaseDir` + `/targets` > `E:/bugbounty/targets`). Only `scope.txt` and
+  `rules.md` are read; `headers.json`, `tokens.json` and `.env` are never opened.
+- The active target is shared by every client and kept in `run/target.json`.
+- New panes in a bugbounty workspace open in the target's folder (PC) or in
+  `macTargetsDir/<target>` (Mac), with `QMUX_TARGET` and `QMUX_MAX_RPS` set. RPS follows cyber-base:
+  the limit in `rules.md` minus one, 1 by default. qmux shows and passes the limit; the tools enforce it.
+- The Scope tab in the drawer shows the numbers of `scope.txt` and `rules.md` and checks a host or URL
+  with cyber-base's own `app/lib/scope.js` (a built-in port of it when cyber-base is absent).
+- Status lights probe loopback only (`probes` in `config.json`; `"probes": false` turns them off).
+
 Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 
 | Key | Action |
@@ -77,7 +96,8 @@ npm test
 
 The security suite checks that requests without a token, with a wrong token, from a foreign `Host`
 or from a foreign `Origin` are rejected, over both HTTP and WebSocket, and that the hub listens on
-loopback only.
+loopback only. The target suite checks that `hello`, `status` and `target` messages never carry
+config, API keys, `.env` values or folder paths, and that unknown or unsafe target names are refused.
 
 ## Layout
 
@@ -91,8 +111,13 @@ loopback only.
 | `src/tunnel.js` | Reverse-tunnel supervisor (`mac.tunnel`) |
 | `src/pty.js` | Node side of the ConPTY bridge |
 | `src/screen.js` | Hub-side screen per pane (headless xterm.js): snapshots and query answers |
+| `src/targets.js` | Targets folder: listing, `rules.md` limits, scope counts, host checks, what a browser may see |
+| `src/scope.js` | Scope matcher: cyber-base's `scope.js` when present, a faithful built-in port otherwise |
+| `src/status.js` | Loopback status probes for Burp, Burp MCP, cyber-base and a local AI server |
+| `src/interlock.js` | Leak interlock: `hello`, `status` and `target` messages carry no config, keys, `.env` or paths |
+| `src/redact.js` | Masks secret headers, cookies, JWTs and key formats in text that leaves a pane |
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
-| `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`) and workspaces (`general`, `bugbounty`, with `macCwd`) |
+| `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`), workspaces (`general`, `bugbounty`, with `macCwd`), `cyberBaseDir`, `targetsDir`, `macTargetsDir`, `probes` |
 | `public/layout.js` | Window and split model shared by the hub and the browser |
 | `public/keys.js` | Prefix and copy-mode keys |
 | `public/ui.js`, `public/app.js` | Browser client: helpers and the page itself |
@@ -108,3 +133,5 @@ loopback only.
   (`0.0.0.0`, a LAN address) is refused before listening.
 - Do not expose the port with `GatewayPorts`; the tunnel must stay loopback-to-loopback.
 - ssh to the Mac uses keys only and known hosts only, and forwards nothing to the Mac.
+- Target secrets (`headers.json`, `tokens.json`, `.env`) are never read by qmux and never sent to the
+  browser or the Mac; the browser sees target names, scope counts and `automatedAllowed`, `maxRPS`, `notes`.

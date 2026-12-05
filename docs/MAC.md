@@ -104,6 +104,21 @@ ssh mac tmux kill-session -t qmux-3
 Inside tmux, history is tmux's own: press the qmux prefix twice (`Ctrl+B Ctrl+B`) to send tmux its
 prefix, then `[` for tmux copy mode.
 
+## Bugbounty targets on the Mac (`macTargetsDir`)
+
+When a target is active, a new `[MAC]` pane in a `bugbounty` workspace opens in
+`<macTargetsDir>/<target>` instead of the workspace's `macCwd`. The folder is created on first use
+(`mkdir -p`) and the shell gets `QMUX_TARGET` and `QMUX_MAX_RPS`, the same as a PC pane.
+
+- `macTargetsDir` in `config.json` defaults to `~/bugbounty-recon`. It must be `~/...` or an absolute
+  path made of letters, digits, `.`, `_` and `-` only; anything else stops the hub at start.
+- It is a recon working folder, not a copy of the PC's target folder. Nothing is synced:
+  `scope.txt` and `rules.md` stay on the PC and are checked there (the Scope tab, cyber-base).
+- `headers.json`, `tokens.json` and `.env` never go to the Mac: qmux does not read them, does not send
+  them over ssh and does not put them in the pane environment. Keep session headers and API tokens
+  on the PC only.
+- Panes in `general` workspaces (such as `home`) never get a target folder or the target variables.
+
 ## After a Mac reset (about 2 minutes)
 
 A reset gives the Mac a new host key and an empty `~/.ssh`. On the PC the old key pair and alias stay.

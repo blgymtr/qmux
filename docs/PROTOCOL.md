@@ -115,7 +115,7 @@ bottom instead. Regression: `test/zoom-scrollback.test.js` (a recorded repaint e
 ```
 Target = { name, hasScope, hasRules,
            scope: { hosts, wildcards, outOfScope, pathOnly, ignored },   // counts from scope.txt
-           rules: { hasRules, automatedAllowed, limit, maxRPS } }        // from rules.md
+           rules: { automatedAllowed, maxRPS, notes } }                  // from rules.md; notes is one line for tooltips
 Status = { burp: {port, up}, burpMcp: {port, up}, cyberBase: {port, up},
            localAi: {url, up, api: "ollama" | "openai" | null} | null }   // up is null before the first probe
 ```
@@ -129,6 +129,17 @@ loaded from `cyberBaseDir` (a built-in copy of the same rules when it is missing
 New panes in a `bugbounty` workspace open in the active target: PC panes in `<targetsDir>/<name>`, `[MAC]`
 panes in `<macTargetsDir>/<name>` (created, session-less), both with `QMUX_TARGET` and `QMUX_MAX_RPS` set.
 qmux only shows and passes the limit; cyber-base and the tools enforce it. Pane gets `target`.
+The active target is kept in `<run dir>/target.json` and restored when the hub starts. A `target` message
+with a name that is not a folder of `<targetsDir>` (or contains `..`, slashes, spaces) gets an `error`.
+
+Leak interlock (`src/interlock.js`): every `hello`, `status` and `target` message passes `interlockCheck`
+before it is sent. No key named `cfg`, `config`, `apiKey`, `env`, `.env`, `token(s)`, `headers`, `cookie(s)`,
+`authorization`, `secret(s)`, `password(s)` or `credential(s)` may appear at any depth; `Target` carries
+exactly the fields above (no folder paths) and its `rules` only `automatedAllowed`, `maxRPS`, `notes`.
+A message that fails is replaced by `{t: "error"}` and logged.
+
+The target bar is drawn only while the current window belongs to a `bugbounty` workspace; `general`
+workspaces get the full height for their panes.
 
 Probes run every 15 s against 127.0.0.1 only: Burp proxy and Burp MCP by TCP connect, the cyber-base
 server likewise (it may be offline), and the local AI by `GET /api/tags` (Ollama) then `GET /v1/models`
