@@ -19,6 +19,9 @@ import { BurpClient, quietFeed, signature } from './burp.js';
 import { runBola } from './bola.js';
 import { redactText } from './redact.js';
 import { interlockCheck, GUARDED } from './interlock.js';
+import { SignalBoard, loadSignalLib } from './signals.js';
+import { CAPTURE_LINES, captureBody, writeCapture } from './capture.js';
+import { syncShortlist } from './handoff.js';
 import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
 
 const MAX_LAYOUT_BYTES = 100_000;
@@ -87,9 +90,9 @@ export function resolveToken(value) {
 // listenOn and tunnelSpawn are for tests only: listenOn replaces the addresses the servers listen
 // on (the guard still allows exactly what bindAddresses(config) returns); tunnelSpawn replaces
 // child_process.spawn for the reverse tunnel.
-// env replaces process.env for the targets folder settings; probe overrides StatusMonitor options
-// (both for tests).
-export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, env = process.env, probe, burpFetch, bolaLib, log = () => {} }) {
+// env replaces process.env for the targets folder settings; probe overrides StatusMonitor options;
+// spawnPty replaces the real PTY and handoffSpawn the ssh of the shortlist hand-off (all for tests).
+export function startHub({ port, open, runDir, config, token: presetToken, ifaces, listenOn, tunnelSpawn, env = process.env, probe, burpFetch, bolaLib, spawnPty, handoffSpawn, log = () => {} }) {
   const token = resolveToken(presetToken);
   const addresses = bindAddresses(config, ifaces);
   const transport = addresses.length > 1 ? 'tailscale' : 'loopback';
@@ -102,7 +105,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   const tunnel = config.mac && config.mac.tunnel === true
     ? new TunnelSupervisor({ mac: config.mac, port, ...(tunnelSpawn ? { spawn: tunnelSpawn } : {}) })
     : null;
-  const panes = new PaneManager({ profiles: config.profiles || {}, workspaces: config.workspaces || {}, mac: config.mac || null });
+  const panes = new PaneManager({ profiles: config.profiles || {}, workspaces: config.workspaces || {}, mac: config.mac || null, ...(spawnPty ? { spawnPty } : {}) });
 
   // Targets (stage 6): cyber-base's targets folder, its scope matcher, the active target kept in
   // the run dir, and loopback status probes for the top bar. Folder paths never leave the hub.
@@ -144,6 +147,63 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   }
 
   if (monitor) monitor.on('change', (status) => broadcast({ t: 'status', status }));
+
+  // Signals (stage 8): bugbounty panes ([PC] and [MAC]) and BOLA diff hits, masked in signals.js and
+  // checked again by the interlock on the way out. General panes never feed the board.
+  const signalLib = loadSignalLib(dirs.cyberBaseDir);
+  const signals = new SignalBoard({ lib: signalLib.lib, target: activeTarget });
+  signals.on('signals', (entries) => broadcast({ t: 'signals', entries }));
+  const signalState = (reset) => ({ t: 'signals', reset, entries: signals.list(), lib: signalLib.source });
+
+  // Pane captures (Ctrl+Shift+S): a bugbounty pane goes to its target's evidence folder (the pane's
+  // own target first, so evidence never lands in another program's folder), anything else to the
+  // run dir. Returns { dir, rel }; rel is what the client sees.
+  function captureDest(info) {
+    if (info.workspaceType === 'bugbounty') {
+      const t = [info.target, activeTarget].find((n) => n && readTarget(dirs.targetsDir, n, scope.lib));
+      if (t) return { dir: path.join(dirs.targetsDir, t, 'findings', 'evidence'), rel: `targets/${t}/findings/evidence`, target: t };
+    }
+    return { dir: path.join(runDir, 'snapshots'), rel: 'run/snapshots', target: null };
+  }
+
+  // Shortlist hand-off (stage 8): Mac -> PC only, by hand ("Sync shortlist") or, when
+  // config.shortlist.pollMs is set, every pollMs (at least a minute) while a target is active.
+  // A change is broadcast; a failure or an unchanged file only answers the asking client.
+  const shortCfg = config.shortlist || {};
+  const shortPollMs = Number(shortCfg.pollMs) > 0 ? Math.max(60_000, Number(shortCfg.pollMs)) : 0;
+  let shortBusy = null;
+  let shortTimer = null;
+
+  function runShortlistSync() {
+    const target = activeTarget;
+    const at = new Date().toISOString();
+    const fail = (error) => Promise.resolve({ t: 'shortlist', target, ok: false, error, at });
+    if (!target) return fail('no active target');
+    if (!config.mac) return fail('no Mac configured (config.mac)');
+    if (!readTarget(dirs.targetsDir, target, scope.lib)) return fail(`target ${target} is gone from the targets folder`);
+    if (shortBusy) return shortBusy;
+    shortBusy = syncShortlist({
+      mac: config.mac, macTargetsDir: dirs.macTargetsDir, targetDir: path.join(dirs.targetsDir, target), target,
+      ...(handoffSpawn ? { spawn: handoffSpawn } : {}),
+    })
+      .catch((err) => ({ ok: false, error: `could not save shortlist.json (${err.code || 'write error'})` }))
+      .then((r) => {
+        const msg = r.ok
+          ? { t: 'shortlist', target, ok: true, changed: r.changed, items: r.items, bytes: r.bytes, at }
+          : { t: 'shortlist', target, ok: false, missing: Boolean(r.missing), error: r.error, at };
+        if (msg.ok && msg.changed) broadcast(msg);
+        return msg;
+      })
+      .finally(() => { shortBusy = null; });
+    return shortBusy;
+  }
+
+  if (shortPollMs) {
+    shortTimer = setInterval(() => {
+      if (activeTarget && config.mac && clients.size) runShortlistSync().then((m) => { if (!m.ok && !m.missing) log(`shortlist sync: ${m.error}`); });
+    }, shortPollMs);
+    shortTimer.unref?.();
+  }
 
   // Burp channel (stage 7). The quiet feed and every Burp call run only while a client is watching
   // AND a target is active -- a general workspace never asks to watch, so it makes no Burp traffic.
@@ -227,7 +287,9 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   let layout = emptyLayout();
 
   panes.on('update', (info) => broadcast({ t: 'pane', pane: info }));
+  panes.on('output', (id, data) => { const p = panes.get(id); if (p) signals.feed(p.info, data); });
   panes.on('closed', (id) => {
+    signals.forget(id);
     broadcast({ t: 'closed', pane: id });
     layout = removePane(layout, id);
     broadcast({ t: 'layout', layout });
@@ -279,7 +341,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   }
 
   function handleMessage(ws, msg) {
-    const reply = (obj) => ws.sendJSON({ ...obj, req: msg.req });
+    const reply = (obj) => ws.sendJSON(outgoing({ ...obj, req: msg.req })); // replies pass the interlock too
     switch (msg.t) {
       case 'ping': ws.sendJSON({ t: 'pong', id: msg.id }); return;
       case 'list': reply({ t: 'panes', panes: panes.list() }); return;
@@ -305,7 +367,9 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         activeTarget = name || null;
         try { saveActiveTarget(); } catch (err) { log(`could not save the active target: ${err.message}`); }
         resetBurpFeed(); // a new target means a fresh feed; already-seen signatures do not carry over
+        signals.reset(activeTarget); // and a fresh signals board
         broadcast({ t: 'target', ...targetState() });
+        broadcast(signalState(true));
         if (!activeTarget) stopBurpLoop(); else if (burpWatchers.size) startBurpLoop();
         return;
       }
@@ -365,10 +429,34 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         const body = rec ? rec.reqBody : (typeof msg.body === 'string' ? msg.body : undefined);
         if (!url) { reply({ t: 'bola', ok: false, error: 'no request selected' }); return; }
         runBola({ cyberBaseDir: dirs.cyberBaseDir, targetsDir: dirs.targetsDir, target: activeTarget, scopeLib: scope.lib, method, url, body, ...(bolaLib ? { bolaLib } : {}) })
-          .then((r) => reply({ t: 'bola', ...r }))
+          .then((r) => { reply({ t: 'bola', ...r }); if (r.ok && r.result) signals.addBola(r.result); })
           .catch((err) => reply({ t: 'bola', ok: false, error: err.message }));
         return;
       }
+      case 'signals-clear':
+        signals.reset(activeTarget);
+        broadcast(signalState(true));
+        return;
+      case 'capture': {
+        const pane = panes.get(msg.pane);
+        if (!pane) { reply({ t: 'captured', ok: false, error: 'no such pane' }); return; }
+        const info = { ...pane.info };
+        const dest = captureDest(info);
+        panes.plainText(info.id, CAPTURE_LINES, (text) => {
+          try {
+            const now = new Date();
+            const file = writeCapture(dest, info, captureBody({ info, target: dest.target, text, now }), now);
+            reply({ t: 'captured', ok: true, pane: info.id, file });
+          } catch (err) {
+            log(`capture of pane ${info.id} failed: ${err.message}`);
+            reply({ t: 'captured', ok: false, pane: info.id, error: `could not save the capture (${err.code || 'write error'})` });
+          }
+        });
+        return;
+      }
+      case 'shortlist-sync':
+        runShortlistSync().then((m) => { if (!(m.ok && m.changed)) reply(m); });
+        return;
       default: reply({ t: 'error', message: `unknown message type: ${msg.t}` });
     }
   }
@@ -421,6 +509,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       windowsPty: windowsPtyInfo(), transport, tunnel: tunnel ? tunnel.status() : null,
       ...panes.catalog(), panes: panes.list(), layout,
       ...targetState(), status: monitor ? monitor.status() : null, scopeLib: scope.source,
+      signals: signals.list(), signalLib: signalLib.source,
     }));
     syncClient(ws);
     broadcastClients();
@@ -470,11 +559,13 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       if (tunnel) tunnel.stop();
       if (monitor) monitor.stop();
       stopBurpLoop();
+      signals.stop();
+      if (shortTimer) clearInterval(shortTimer);
       panes.killAll();
       for (const c of clients) c.close(1001, 'hub shutting down');
       stopServers(servers);
     };
-    return { server: servers[0], servers, info, panes, tunnel, monitor, burp, pollBurp, close };
+    return { server: servers[0], servers, info, panes, tunnel, monitor, burp, pollBurp, signals, signalLib: signalLib.source, runShortlistSync, close };
   })();
 }
 
