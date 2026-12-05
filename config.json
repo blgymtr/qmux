@@ -1,15 +1,20 @@
 {
   "port": 7777,
+  "transport": "loopback",
+  "tailscaleAddress": "",
   "prefix": "C-b",
   "defaultProfile": "pwsh",
   "defaultWorkspace": "home",
+  "mac": { "target": "mac", "tunnel": false },
   "profiles": {
     "pwsh": { "host": "pc", "label": "PowerShell", "command": "powershell.exe -NoLogo" },
     "cmd": { "host": "pc", "label": "cmd", "command": "cmd.exe /d" },
-    "bash": { "host": "pc", "label": "Git Bash", "command": "\"C:\\Program Files\\Git\\bin\\bash.exe\" --login -i" }
+    "bash": { "host": "pc", "label": "Git Bash", "command": "\"C:\\Program Files\\Git\\bin\\bash.exe\" --login -i" },
+    "zsh": { "host": "mac", "label": "zsh", "remote": "zsh -l" },
+    "zsh-tmux": { "host": "mac", "label": "zsh (tmux)", "remote": "zsh -l", "persist": "tmux" }
   },
   "workspaces": {
-    "home": { "type": "general", "cwd": "~" },
-    "bugbounty": { "type": "bugbounty", "cwd": "E:\\bugbounty" }
+    "home": { "type": "general", "cwd": "~", "macCwd": "~" },
+    "bugbounty": { "type": "bugbounty", "cwd": "E:\\bugbounty", "macCwd": "~/bugbounty" }
   }
 }
