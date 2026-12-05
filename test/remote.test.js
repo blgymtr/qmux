@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import {
   isTailscaleAddress, detectTailscaleAddress, bindAddresses, SSH_BASE,
   paneSshArgs, tunnelSshArgs, remoteCommand, quoteWindowsArg, windowsCommandLine,
+  tmuxKillArgs, checkPersist, tmuxSessionName,
 } from '../src/remote.js';
 
 const win = process.platform === 'win32';
@@ -149,4 +150,38 @@ test('bindAddresses: tailscale mode adds exactly one Tailscale address', () => {
   assert.deepEqual(bindAddresses({ transport: 'tailscale', tailscaleAddress: '100.64.5.6' }, IFACES), ['127.0.0.1', '100.64.5.6']);
   assert.throws(() => bindAddresses({ transport: 'tailscale' }, { Ethernet: IFACES.Ethernet }), /no Tailscale address/);
   assert.throws(() => bindAddresses({ transport: 'tailscale', tailscaleAddress: '' }, {}), /no Tailscale address/);
+});
+
+// ---------------------------------------------------------------- persistent (tmux) panes
+
+test('remoteCommand: tmux session wraps the program and falls back without tmux', () => {
+  const c = remoteCommand('zsh -l', '~/bb', { session: 'qmux-3' });
+  assert.equal(c, 'cd "$HOME"/\'bb\' 2>/dev/null; export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; '
+    + 'if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s qmux-3 zsh -l; fi; exec zsh -l');
+  const d = remoteCommand(undefined, undefined, { session: 'qmux-12' });
+  assert.match(d, /then exec tmux new-session -A -s qmux-12; fi; exec "\$SHELL" -l$/);
+  for (const session of ['qmux-0', 'qmux-1;id', 'other', 'qmux-', '-qmux-1', 'qmux-1 x']) {
+    assert.throws(() => remoteCommand('zsh', undefined, { session }), /invalid tmux session/, session);
+  }
+  assert.throws(() => remoteCommand('zsh; id', undefined, { session: 'qmux-1' }), /unsafe remote command/);
+});
+
+test('paneSshArgs and tmuxKillArgs: session name, no terminal for the cleanup', () => {
+  assert.match(paneSshArgs({ target: 'mac' }, { remote: 'zsh -l', session: 'qmux-4' }).at(-1), /new-session -A -s qmux-4 zsh -l/);
+  const k = tmuxKillArgs({ target: 'mac' }, 'qmux-4');
+  assert.equal(k[0], '-T');
+  assert.ok(!k.includes('-tt'));
+  assert.ok(k.includes('BatchMode=yes') && k.includes('ClearAllForwardings=yes'));
+  assert.deepEqual(k.slice(-3, -1), ['--', 'mac']);
+  assert.match(k.at(-1), /tmux kill-session -t =qmux-4 2>\/dev\/null; true$/);
+  for (const s of ['qmux-0', 'x', 'qmux-1;id']) assert.throws(() => tmuxKillArgs({ target: 'mac' }, s), /invalid tmux session/);
+  assert.throws(() => tmuxKillArgs({ target: '-oProxyCommand=x' }, 'qmux-1'), /mac\.target/);
+});
+
+test('checkPersist and tmuxSessionName', () => {
+  assert.equal(checkPersist(undefined), null);
+  assert.equal(checkPersist('tmux'), 'tmux');
+  for (const p of ['screen', 'TMUX', true, 1]) assert.throws(() => checkPersist(p), /unknown persist mode/);
+  assert.equal(tmuxSessionName(7), 'qmux-7');
+  for (const id of [0, -1, 1.5, '3']) assert.throws(() => tmuxSessionName(id), /invalid pane id/);
 });

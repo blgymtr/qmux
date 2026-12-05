@@ -21,15 +21,22 @@ class FakePty extends EventEmitter {
 
 function fakeManager(idleMs = 60, reconnectDelays = [20, 40]) {
   const ptys = [];
+  const cleanups = [];
   const mgr = new PaneManager({
-    profiles: { sh: { host: 'pc', label: 'Shell', command: 'x' }, m: { host: 'mac', label: 'zsh', remote: 'zsh -l' } },
+    profiles: {
+      sh: { host: 'pc', label: 'Shell', command: 'x' },
+      m: { host: 'mac', label: 'zsh', remote: 'zsh -l' },
+      mt: { host: 'mac', label: 'zsh (tmux)', remote: 'zsh -l', persist: 'tmux' },
+      bad: { host: 'mac', label: 'bad', persist: 'screen' },
+    },
     workspaces: { home: { type: 'general', cwd: '~' }, bb: { type: 'bugbounty', cwd: 'Z:\\does-not-exist', macCwd: '~/bugbounty' } },
     mac: { target: 'mac' },
     spawnPty: (opts) => { const p = new FakePty(opts); ptys.push(p); return p; },
     idleMs,
     reconnectDelays,
+    runSsh: (exe, args) => cleanups.push(args),
   });
-  return { mgr, ptys };
+  return { mgr, ptys, cleanups };
 }
 
 test('scanner: bell and notifications, but not OSC terminators or progress', () => {
@@ -258,4 +265,35 @@ test('mac pane: gives up after repeated failures without any output', async () =
   assert.equal(mgr.get(info.id).info.state, 'exited');
   assert.ok(ptys.length >= 10 && ptys.length <= 13, `tries: ${ptys.length}`);
   mgr.killAll();
+});
+
+test('mac pane: persist tmux attaches to qmux-<id>, survives a drop and is ended by kill or close only', async () => {
+  const { mgr, ptys, cleanups } = fakeManager();
+  const a = mgr.spawn({ profile: 'mt', workspace: 'bb', cols: 80, rows: 24 });
+  assert.equal(a.session, `qmux-${a.id}`);
+  assert.match(ptys[0].opts.command, new RegExp(`exec tmux new-session -A -s qmux-${a.id} zsh -l; fi; exec zsh -l"$`));
+  ptys[0].emit('exit', 255);                        // link drops: same session on reconnect, nothing ended
+  await sleep(60);
+  assert.equal(ptys.length, 2);
+  assert.equal(ptys[1].opts.command, ptys[0].opts.command);
+  assert.equal(cleanups.length, 0);
+  mgr.kill(a.id);
+  assert.equal(cleanups.length, 1);
+  assert.match(cleanups[0].at(-1), new RegExp(`tmux kill-session -t =qmux-${a.id} `));
+  mgr.close(a.id);                                  // already ended: not sent twice
+  assert.equal(cleanups.length, 1);
+
+  const b = mgr.spawn({ profile: 'mt', workspace: 'home', cols: 80, rows: 24 });
+  ptys.at(-1).emit('exit', 0);                       // shell left or tmux detached: close still ends it
+  mgr.close(b.id);
+  assert.equal(cleanups.length, 2);
+  assert.match(cleanups[1].at(-1), new RegExp(`=qmux-${b.id} `));
+
+  mgr.spawn({ profile: 'mt', workspace: 'home', cols: 80, rows: 24 });
+  const d = mgr.spawn({ profile: 'm', workspace: 'home', cols: 80, rows: 24 });
+  assert.equal(d.session, undefined);
+  mgr.close(d.id);                                  // no persist: nothing to end
+  mgr.killAll();                                    // hub shutdown leaves sessions running
+  assert.equal(cleanups.length, 2);
+  assert.throws(() => mgr.spawn({ profile: 'bad', workspace: 'home', cols: 80, rows: 24 }), /unknown persist mode/);
 });

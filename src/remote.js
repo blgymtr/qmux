@@ -73,10 +73,36 @@ function checkMac(mac) {
   return out;
 }
 
-// The command a [MAC] pane runs on the Mac: change to the workspace folder, then the profile's program.
-export function remoteCommand(remote, macCwd) {
-  const prog = remote === undefined || remote === '' ? 'exec "$SHELL" -l' : remote;
-  if (remote !== undefined && remote !== '' && !SAFE_REMOTE.test(remote)) throw new Error(`unsafe remote command: ${remote}`);
+// ---------------------------------------------------------------- persistent (tmux) panes
+
+// A profile with persist: "tmux" runs its program inside a tmux session named qmux-<pane id> on
+// the Mac, so a long job survives a dropped link: the reconnecting ssh attaches to the same
+// session (new-session -A). Without tmux on the Mac the pane falls back to the plain program.
+// Non-interactive ssh commands do not read ~/.zprofile, so Homebrew's folders are added to PATH.
+const TMUX_PATH = 'export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"';
+
+export function checkPersist(persist) {
+  if (persist === undefined || persist === null || persist === '' || persist === 'tmux') return persist || null;
+  throw new Error(`unknown persist mode: ${persist} (use "tmux" or leave it out)`);
+}
+
+export function tmuxSessionName(id) {
+  if (!Number.isInteger(id) || id < 1) throw new Error('invalid pane id');
+  return `qmux-${id}`;
+}
+
+// The command a [MAC] pane runs on the Mac: change to the workspace folder, then the profile's
+// program, inside tmux when session is given.
+export function remoteCommand(remote, macCwd, { session } = {}) {
+  const custom = remote !== undefined && remote !== '';
+  if (custom && !SAFE_REMOTE.test(remote)) throw new Error(`unsafe remote command: ${remote}`);
+  const plain = custom ? remote : 'exec "$SHELL" -l';
+  let prog = plain;
+  if (session !== undefined) {
+    if (!/^qmux-[1-9][0-9]*$/.test(session)) throw new Error(`invalid tmux session: ${session}`);
+    const inner = custom ? ` ${remote}` : '';
+    prog = `${TMUX_PATH}; if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s ${session}${inner}; fi; ${custom ? `exec ${remote}` : plain}`;
+  }
   if (macCwd === undefined || macCwd === '') return prog;
   if (!SAFE_CWD.test(macCwd)) throw new Error(`unsafe mac cwd: ${macCwd}`);
   const dir = macCwd === '~' ? '"$HOME"' : macCwd.startsWith('~/') ? `"$HOME"/'${macCwd.slice(2)}'` : `'${macCwd}'`;
@@ -84,8 +110,17 @@ export function remoteCommand(remote, macCwd) {
 }
 
 // Arguments for a [MAC] pane: a terminal on the Mac, with all forwarding switched off.
-export function paneSshArgs(mac, { remote, macCwd } = {}) {
-  return ['-tt', ...SSH_BASE, '-o', 'ClearAllForwardings=yes', ...checkMac(mac), '--', mac.target, remoteCommand(remote, macCwd)];
+export function paneSshArgs(mac, { remote, macCwd, session } = {}) {
+  return ['-tt', ...SSH_BASE, '-o', 'ClearAllForwardings=yes', ...checkMac(mac), '--', mac.target,
+    remoteCommand(remote, macCwd, session === undefined ? {} : { session })];
+}
+
+// Arguments for the one-off ssh that ends a persistent pane's tmux session when the pane is
+// killed or closed on purpose. No terminal; a missing session or a missing tmux is not an error.
+export function tmuxKillArgs(mac, session) {
+  if (!/^qmux-[1-9][0-9]*$/.test(String(session))) throw new Error(`invalid tmux session: ${session}`);
+  return ['-T', ...SSH_BASE, '-o', 'ClearAllForwardings=yes', ...checkMac(mac), '--', mac.target,
+    `${TMUX_PATH}; tmux kill-session -t =${session} 2>/dev/null; true`];
 }
 
 // Arguments for the reverse tunnel that lets the Mac reach the hub at its own 127.0.0.1:<port>.

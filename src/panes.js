@@ -2,15 +2,18 @@
 //   id, host (pc | mac), workspace, workspaceType, profile, title,
 //   state (running | idle | needs_input | reconnecting | exited), cols, rows, pid, exitCode.
 // A [MAC] pane is an ssh client; when ssh drops (exit 255) it reconnects in place (state reconnecting).
+// A [MAC] profile with persist: "tmux" runs inside the tmux session qmux-<id> on the Mac, so jobs
+// survive a drop; kill and close end that session, a hub shutdown leaves it running.
 // State rules (docs/DESIGN.md): output within idleMs = running; silence = idle;
 // a bell or an OSC 9 / OSC 777 notification = needs_input until the next input;
 // process gone = exited. Exited panes stay listed until a client closes them.
 import { EventEmitter } from 'node:events';
+import { spawn as nodeSpawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import { Pty, clampSize } from './pty.js';
 import { Screen } from './screen.js';
-import { paneSshArgs, findSsh, windowsCommandLine } from './remote.js';
+import { paneSshArgs, tmuxKillArgs, tmuxSessionName, checkPersist, findSsh, windowsCommandLine } from './remote.js';
 
 // ssh exits with 255 when the connection fails or drops. A [MAC] pane then reconnects in place,
 // keeping its id and scrollback, with a growing pause; it gives up after this many tries without output.
@@ -18,6 +21,17 @@ export const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 15000, 30000];
 export const RECONNECT_GIVE_UP = 12;
 
 const MAX_OSC = 512;
+const CLEANUP_TIMEOUT_MS = 20_000;
+
+// Runs a short ssh command (no terminal) in the background; stops it if the Mac does not answer.
+function runSshDefault(exe, args) {
+  const child = nodeSpawn(exe, args, { stdio: 'ignore', windowsHide: true });
+  child.on('error', () => {});
+  const timer = setTimeout(() => { try { child.kill(); } catch {} }, CLEANUP_TIMEOUT_MS);
+  timer.unref?.();
+  child.on('exit', () => clearTimeout(timer));
+  return child;
+}
 
 export function resolveCwd(cwd) {
   if (!cwd || cwd === '~') return os.homedir();
@@ -69,8 +83,10 @@ export class SignalScanner {
 }
 
 export class PaneManager extends EventEmitter {
-  constructor({ profiles, workspaces, mac = null, spawnPty = (opts) => new Pty(opts), idleMs = 2000, reconnectDelays = RECONNECT_DELAYS }) {
+  constructor({ profiles, workspaces, mac = null, spawnPty = (opts) => new Pty(opts), idleMs = 2000,
+    reconnectDelays = RECONNECT_DELAYS, runSsh = runSshDefault }) {
     super();
+    this.runSsh = runSsh;
     this.mac = mac;
     this.reconnectDelays = reconnectDelays;
     this.profiles = profiles;
@@ -105,11 +121,13 @@ export class PaneManager extends EventEmitter {
       profile, title: prof.label || profile, state: 'running', cols: c, rows: r, pid: null, exitCode: null,
     };
     const remote = info.host === 'mac';
+    const session = remote && checkPersist(prof.persist) === 'tmux' ? tmuxSessionName(id) : undefined;
+    if (session) info.session = session;
     const launch = remote
-      ? { command: windowsCommandLine(findSsh(this.mac || {}), paneSshArgs(this.mac, { remote: prof.remote, macCwd: ws.macCwd })), cwd: os.homedir() }
+      ? { command: windowsCommandLine(findSsh(this.mac || {}), paneSshArgs(this.mac, { remote: prof.remote, macCwd: ws.macCwd, session })), cwd: os.homedir() }
       : { command: prof.command, cwd: resolveCwd(ws.cwd) };
-    const pane = { info, launch, remote, pty: null, screen: null, scanner: new SignalScanner(), idleTimer: null,
-      stopping: false, failures: 0, retryTimer: null };
+    const pane = { info, launch, remote, session, pty: null, screen: null, scanner: new SignalScanner(), idleTimer: null,
+      stopping: false, failures: 0, retryTimer: null, sessionEnded: false };
     pane.screen = new Screen(c, r, (reply) => { if (pane.pty && info.state !== 'exited' && info.state !== 'reconnecting') pane.pty.write(reply); });
     this.panes.set(id, pane);
     this._start(pane);
@@ -190,10 +208,18 @@ export class PaneManager extends EventEmitter {
     return true;
   }
 
+  // Ends a persistent pane's tmux session on the Mac (once). Only on a deliberate kill or close.
+  _endSession(pane) {
+    if (!pane.session || pane.sessionEnded) return;
+    pane.sessionEnded = true;
+    try { this.runSsh(findSsh(this.mac || {}), tmuxKillArgs(this.mac, pane.session)); } catch {}
+  }
+
   kill(id) {
     const pane = this.get(id);
     if (!pane || pane.info.state === 'exited') return false;
     pane.stopping = true;
+    this._endSession(pane);
     if (pane.retryTimer) { clearTimeout(pane.retryTimer); pane.retryTimer = null; this._onExit(pane, pane.info.exitCode); return true; }
     pane.pty.kill();
     return true;
@@ -205,6 +231,7 @@ export class PaneManager extends EventEmitter {
     if (!pane) return false;
     pane.stopping = true;
     clearTimeout(pane.retryTimer);
+    this._endSession(pane); // also after an exit: a detached or given-up session may still run
     if (pane.info.state !== 'exited' && pane.info.state !== 'reconnecting') pane.pty.kill();
     clearTimeout(pane.idleTimer);
     pane.screen.dispose();
