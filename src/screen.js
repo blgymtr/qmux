@@ -1,6 +1,7 @@
 // Authoritative screen of one pane, kept by the hub with the headless build of xterm.js.
 // Clients that (re)attach get a serialized snapshot from here, then the live byte stream.
 import { createRequire } from 'node:module';
+import os from 'node:os';
 
 const require = createRequire(import.meta.url);
 const { Terminal } = require('../vendor/xterm/headless/lib-headless/xterm-headless.js');
@@ -9,11 +10,20 @@ const { Unicode11Addon } = require('../vendor/xterm/addon-unicode11/lib/addon-un
 
 export const SCROLLBACK = 5000;
 
+// Every pane on a Windows hub runs inside ConPTY (an ssh client for a Mac pane included). ConPTY repaints
+// its own view from the top after a resize, so a terminal that grows must not pull scrollback lines into
+// the view: they would be overwritten and lost. xterm.js handles this when told about the Windows PTY.
+export function windowsPtyInfo(platform = process.platform, release = os.release()) {
+  if (platform !== 'win32') return null;
+  const build = Number(String(release).split('.')[2]);
+  return Number.isInteger(build) && build > 0 ? { backend: 'conpty', buildNumber: build } : { backend: 'conpty' };
+}
+
 export class Screen {
   // onReply receives answers to terminal queries (cursor position, device attributes, ...).
   // Only the hub answers them, so the process gets exactly one reply however many clients watch.
-  constructor(cols, rows, onReply) {
-    this.term = new Terminal({ cols, rows, scrollback: SCROLLBACK, allowProposedApi: true });
+  constructor(cols, rows, onReply, { windowsPty = windowsPtyInfo() } = {}) {
+    this.term = new Terminal({ cols, rows, scrollback: SCROLLBACK, allowProposedApi: true, ...(windowsPty ? { windowsPty } : {}) });
     this.serializer = new SerializeAddon();
     this.term.loadAddon(this.serializer);
     this.term.loadAddon(new Unicode11Addon());

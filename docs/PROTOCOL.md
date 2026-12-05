@@ -24,7 +24,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout` |
+| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`) |
 | `snapshot` | `pane`, `cols`, `rows`, `data` - the pane's screen plus up to 5,000 lines of scrollback, serialized by the hub's headless xterm.js. Sent for every pane right after `hello` and when a lagging client catches up; output frames for that pane that arrived meanwhile follow it in order |
 | `clients` | `n` (attached clients) |
 | `panes` | `panes [Pane]` |
@@ -77,3 +77,12 @@ A client asks for a pane size (`resize`) only after something on its own side ch
 has: the layout, the browser window, the drawer, a divider drag, zoom, `hello`, or the tab coming back to
 the front. It never answers a `pane` size update with another `resize`, so two clients of different sizes
 cannot resize each other forever; the client that acted last wins, as in tmux.
+
+## Resizing under ConPTY
+
+Every pane of a Windows hub runs inside ConPTY, an ssh client for a Mac pane included. When a pane grows,
+ConPTY sends `CSI 8;rows;cols t` and repaints its own view from the top (`CSI H` + each line + `CSI K`).
+A terminal that pulled scrollback lines into the view while growing (the xterm.js default) would see them
+overwritten: zooming 23 -> 48 -> 23 rows lost 25 lines. The hub's headless screens and every browser
+terminal therefore run with xterm.js `windowsPty` set from `hello`, so growing adds blank rows at the
+bottom instead. Regression: `test/zoom-scrollback.test.js` (a recorded repaint everywhere, real ConPTY on Windows).

@@ -28,7 +28,7 @@ const ICONS = {
 };
 
 const state = {
-  ws: null, retry: 0, detached: false, version: '',
+  ws: null, retry: 0, detached: false, version: '', windowsPty: null,
   panes: new Map(),            // id -> pane view
   layout: L.emptyLayout(),     // shared with every client through the hub
   catalog: { profiles: [], workspaces: [], defaults: {} },
@@ -116,6 +116,7 @@ function ensurePane(info) {
   const term = new Terminal({
     cols: info.cols, rows: info.rows, scrollback: 5000, allowProposedApi: true, theme: THEME,
     fontFamily: '"Cascadia Mono", Consolas, Menlo, "SF Mono", monospace', fontSize: 14, cursorBlink: true,
+    ...(state.windowsPty ? { windowsPty: state.windowsPty } : {}), // same resize rules as the hub's screen
   });
   const fit = new FitAddon.FitAddon();
   const search = new SearchAddon.SearchAddon();
@@ -731,6 +732,7 @@ function onMessage(msg) {
     case 'hello': {
       for (const id of [...state.panes.keys()]) dropPane(id); // a fresh snapshot follows
       state.version = msg.version;
+      state.windowsPty = msg.windowsPty || null;
       state.catalog = { profiles: msg.profiles, workspaces: msg.workspaces, defaults: msg.defaults };
       try { state.prefix = new PrefixHandler(msg.prefix || 'C-b'); } catch { state.prefix = new PrefixHandler('C-b'); }
       fillProfiles(msg.profiles, msg.defaults.profile);

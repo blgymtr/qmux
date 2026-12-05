@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Guard, newToken } from './security.js';
 import { acceptUpgrade, rejectUpgrade } from './ws.js';
 import { PaneManager } from './panes.js';
+import { windowsPtyInfo } from './screen.js';
 import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
 
 const MAX_LAYOUT_BYTES = 100_000;
@@ -208,6 +209,7 @@ export function startHub({ port, open, runDir, config, token: presetToken }) {
     ws.sendJSON({
       t: 'hello', name: 'qmux', version: VERSION, prefix: config.prefix,
       defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
+      windowsPty: windowsPtyInfo(),
       ...panes.catalog(), panes: panes.list(), layout,
     });
     syncClient(ws);
