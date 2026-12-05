@@ -269,6 +269,11 @@ export class PaneManager extends EventEmitter {
     }
   }
 
+  bracketedPaste(id) {
+    const pane = this.get(id);
+    return Boolean(pane && pane.screen.bracketedPaste());
+  }
+
   // Calls fn({ data, cols, rows }) with the pane's screen as of now (see Screen.snapshot).
   snapshot(id, fn) {
     const pane = this.get(id);

@@ -66,5 +66,8 @@ export class Screen {
     });
   }
 
+  // True while the program in the pane has bracketed paste on (CSI ? 2004 h), as parsed so far.
+  bracketedPaste() { return Boolean(this.term.modes && this.term.modes.bracketedPasteMode); }
+
   dispose() { this.term.dispose(); }
 }

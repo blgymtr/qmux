@@ -24,6 +24,7 @@ import { CAPTURE_LINES, captureBody, writeCapture } from './capture.js';
 import { syncShortlist } from './handoff.js';
 import { gitStatus, gitDiff, publicStatus, workspaceDir } from './gitdiff.js';
 import { checkNewWorkspace, loadRuntime, saveRuntime, WS_NAME } from './workspaces.js';
+import { SEND_MAX, needsWarning, maskForMac, sendBytes } from './sendpane.js';
 import { emptyLayout, sanitizeLayout, removePane } from '../public/layout.js';
 
 const MAX_LAYOUT_BYTES = 100_000;
@@ -465,6 +466,28 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       case 'shortlist-sync':
         runShortlistSync().then((m) => { if (!(m.ok && m.changed)) reply(m); });
         return;
+      case 'send-to-pane': {
+        // Stage 9: text from one pane (or the send box) to another. No Enter unless execute is set.
+        // A secret bound for a [MAC] pane needs the sender's answer first: mode 'masked' or 'raw'.
+        const id = Number(msg.pane);
+        const pane = panes.get(id);
+        const sent = (obj) => reply({ t: 'sent', pane: Number.isInteger(id) ? id : null, ...obj });
+        if (!pane) { sent({ ok: false, error: 'no such pane' }); return; }
+        const st = pane.info.state;
+        if (st === 'exited' || st === 'reconnecting') { sent({ ok: false, error: `pane ${id} is ${st}` }); return; }
+        let text = typeof msg.text === 'string' ? msg.text : '';
+        if (!text) { sent({ ok: false, error: 'nothing to send' }); return; }
+        if (text.length > SEND_MAX) { sent({ ok: false, error: `too long (at most ${SEND_MAX} characters)` }); return; }
+        const execute = msg.execute === true;
+        if (needsWarning(text, pane.info.host)) {
+          if (msg.mode === 'masked') text = maskForMac(text);
+          else if (msg.mode !== 'raw') { sent({ ok: false, warn: 'secret', host: pane.info.host, execute }); return; }
+          else log(`send-to-pane: unmasked text sent to [MAC] pane ${id} on request`);
+        }
+        const ok = panes.input(id, sendBytes(text, { execute, bracketed: panes.bracketedPaste(id) }));
+        sent(ok ? { ok: true, chars: text.length, execute, host: pane.info.host } : { ok: false, error: `pane ${id} does not take input` });
+        return;
+      }
       case 'workspace-add': {
         // + Workspace (stage 9): saved to run/workspaces.json, never config.json. Folders stay here.
         const r = checkNewWorkspace(msg, workspaces);

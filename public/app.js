@@ -26,6 +26,7 @@ const ICONS = {
   row: '<svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 2.5v11"/></svg>',
   col: '<svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M2 8h12"/></svg>',
   close: '<svg viewBox="0 0 16 16"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/></svg>',
+  send: '<svg viewBox="0 0 16 16"><path d="M2.5 8h9M8.5 4.5L12 8l-3.5 3.5M13.5 3v10"/></svg>',
 };
 
 const state = {
@@ -65,6 +66,8 @@ const state = {
   preview: loadPreview(), // Preview tab (stage 9): { host, port, path }
   previewView: null,      // its DOM, kept so the iframe does not reload on every render
   diff: { workspace: null, status: null, sel: null, text: null }, // Git Diff tab (stage 9)
+  sendLast: null,         // last send-to-pane target
+  sendPending: null,      // { pane, text, execute } until the hub answers (a [MAC] secret asks first)
 };
 
 function loadPreview() {
@@ -136,6 +139,7 @@ function ensurePane(info) {
   const size = el('span', 'size');
   const tools = el('span', 'tools');
   tools.append(
+    toolButton('send', 'Send the selection or some text to another pane (no Enter unless Execute)', () => openSendSheet(id)),
     toolButton('zoom', 'Zoom in / out (prefix z)', () => { selectPane(id); command({ cmd: 'zoom' }); }),
     toolButton('row', 'Split left / right (prefix %)', () => splitFrom(id, 'row')),
     toolButton('col', 'Split top / bottom (prefix ")', () => splitFrom(id, 'col')),
@@ -1037,6 +1041,77 @@ function showHelp() {
   showSheet([el('h2', '', 'keys'), p, table, el('p', '', 'Without the prefix:'), direct, actions]);
 }
 
+// Send-to-pane sheet (stage 9): the source pane's selection (or typed text) to another open pane.
+// Execute starts unchecked: then no Enter is added and line breaks cannot run anything.
+function openSendSheet(fromId) {
+  const from = state.panes.get(fromId);
+  const targets = [...state.panes.values()].filter((p) => p.id !== fromId && p.info.state !== 'exited');
+  if (!targets.length) { flash('no other open pane to send to'); return; }
+  const sel = el('select');
+  sel.id = 'send-target';
+  for (const p of targets) {
+    const o = el('option', '', `pane ${p.id} [${hostTag(p.info.host)}] ${p.info.title} - ${p.info.workspace}`);
+    o.value = String(p.id);
+    sel.append(o);
+  }
+  const otherHost = targets.find((p) => from && p.info.host !== from.info.host);
+  sel.value = String(targets.some((p) => p.id === state.sendLast) ? state.sendLast : (otherHost || targets[0]).id);
+  const text = el('textarea');
+  text.id = 'send-text';
+  text.spellcheck = false;
+  text.maxLength = 16384;
+  text.placeholder = 'text to send';
+  text.value = from && from.term.hasSelection() ? from.term.getSelection() : '';
+  const exec = el('input');
+  exec.type = 'checkbox';
+  exec.id = 'send-exec';
+  exec.checked = false;
+  const lab = el('label');
+  lab.append(exec, 'Execute (press Enter after the text)');
+  const note = el('p', '', 'Without Execute the text waits at the prompt. A [MAC] target is checked for secrets first.');
+  const go = el('button', 'primary', 'Send');
+  go.type = 'button';
+  go.addEventListener('click', () => {
+    if (!text.value) { flash('nothing to send'); return; }
+    const pane = Number(sel.value);
+    state.sendLast = pane;
+    state.sendPending = { pane, text: text.value, execute: exec.checked };
+    send({ t: 'send-to-pane', ...state.sendPending });
+    hideSheet();
+  });
+  const cancel = el('button', '', 'Cancel');
+  cancel.type = 'button';
+  cancel.addEventListener('click', hideSheet);
+  const actions = el('div', 'actions');
+  actions.append(go, cancel);
+  const box = el('div', 'send-sheet');
+  box.append(sel, text, lab, note);
+  showSheet([el('h2', '', `send from pane ${fromId}`), box, actions]);
+  (text.value ? sel : text).focus();
+}
+
+// The hub found a secret in text bound for a [MAC] pane: ask before anything leaves the PC.
+function confirmSecretSend(msg) {
+  const p = state.sendPending;
+  if (!p || p.pane !== msg.pane) return;
+  const again = (mode) => { send({ t: 'send-to-pane', ...p, mode }); hideSheet(); };
+  const masked = el('button', 'primary', 'Send masked');
+  masked.type = 'button';
+  masked.addEventListener('click', () => again('masked'));
+  const raw = el('button', '', 'Send as is');
+  raw.type = 'button';
+  raw.addEventListener('click', () => again('raw'));
+  const cancel = el('button', '', 'Cancel');
+  cancel.type = 'button';
+  cancel.addEventListener('click', () => { state.sendPending = null; hideSheet(); });
+  const actions = el('div', 'actions');
+  actions.append(masked, raw, cancel);
+  showSheet([el('h2', '', 'secret in the text'),
+    el('p', 'warn', `The text for pane ${msg.pane} [MAC] holds something redact.js masks (a token, key or secret header).`),
+    el('p', '', 'Secrets stay on the PC by default. "Send masked" replaces them with ****.'), actions]);
+  masked.focus();
+}
+
 function detach() {
   state.detached = true;
   if (state.copy !== null) leaveCopy();
@@ -1128,7 +1203,9 @@ function onKeyDown(ev) {
     return;
   }
   if (!$('overlay').hidden) {
-    if (['Escape', 'q', 'Enter'].includes(ev.key)) { consume(ev); hideSheet(); }
+    // In a sheet with fields (send-to-pane) only Escape closes it; keys go to the fields.
+    const inSheet = ev.target instanceof Element && ev.target.closest('#sheet') && ev.target.matches('input, textarea, select, button');
+    if (ev.key === 'Escape' || (!inSheet && ['q', 'Enter'].includes(ev.key))) { consume(ev); hideSheet(); }
     return;
   }
   if (state.ask) {
@@ -1293,6 +1370,11 @@ function onMessage(msg) {
       if (msg.ok) flash(msg.changed ? `shortlist.json synced (${msg.items} item${msg.items === 1 ? '' : 's'})` : 'shortlist.json unchanged');
       else flash(msg.missing ? 'no shortlist.json on the Mac yet' : `shortlist sync failed: ${msg.error}`);
       renderDrawer();
+      break;
+    case 'sent':
+      if (msg.warn === 'secret') { confirmSecretSend(msg); break; }
+      if (msg.ok) state.sendPending = null;
+      flash(msg.ok ? `sent ${msg.chars} char${msg.chars === 1 ? '' : 's'} to pane ${msg.pane}${msg.execute ? ' and pressed Enter' : ' (no Enter)'}` : `send failed: ${msg.error}`);
       break;
     case 'workspaces':
       state.catalog.workspaces = msg.workspaces || [];
