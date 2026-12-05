@@ -44,28 +44,30 @@ export function addWindow(state, { pane, workspace, name = '' }) {
   return s;
 }
 
-function splitNode(node, target, pane, dir) {
+function splitNode(node, target, pane, dir, frac) {
   if (isLeaf(node)) {
-    return node.pane === target ? { dir, children: [node, { pane }], sizes: [0.5, 0.5] } : node;
+    return node.pane === target ? { dir, children: [node, { pane }], sizes: [1 - frac, frac] } : node;
   }
   const i = node.children.findIndex((c) => isLeaf(c) && c.pane === target);
   if (i >= 0 && node.dir === dir) {
-    const half = node.sizes[i] / 2;
+    const share = node.sizes[i];
     node.children.splice(i + 1, 0, { pane });
-    node.sizes.splice(i, 1, half, half);
+    node.sizes.splice(i, 1, share * (1 - frac), share * frac);
     return node;
   }
-  node.children = node.children.map((c) => splitNode(c, target, pane, dir));
+  node.children = node.children.map((c) => splitNode(c, target, pane, dir, frac));
   return node;
 }
 
 // Splits `target` and puts the new `pane` after it (right of it for 'row', below it for 'col').
-export function splitPane(state, target, pane, dir) {
+// frac is the new pane's share of the split space (split-window -p), 0.5 by default.
+export function splitPane(state, target, pane, dir, frac = 0.5) {
   if (dir !== 'row' && dir !== 'col') throw new Error('dir must be row or col');
+  const f = Math.min(Math.max(Number(frac) || 0.5, MIN_SIZE), 1 - MIN_SIZE);
   const s = clone(state);
   const win = windowOfPane(s, target);
   if (!win) throw new Error(`pane ${target} is not in any window`);
-  win.root = splitNode(win.root, target, pane, dir);
+  win.root = splitNode(win.root, target, pane, dir, f);
   win.active = pane;
   win.zoom = false;
   s.current = win.id;
@@ -227,6 +229,150 @@ export function renameWindow(state, windowId, name) {
   return s;
 }
 
+// ---------------------------------------------------------------- stage 10: tmux layout commands
+
+// tmux's preset layouts, in the order Ctrl+B Space cycles through them.
+export const LAYOUTS = ['even-horizontal', 'even-vertical', 'main-horizontal', 'main-vertical', 'tiled'];
+const MAIN_SHARE = 0.6;
+
+const even = (dir, ids) => (ids.length === 1 ? { pane: ids[0] } : { dir, children: ids.map((p) => ({ pane: p })), sizes: ids.map(() => 1 / ids.length) });
+
+// A fresh tree for panes `ids` (in order) arranged as a preset layout. The first pane is the main one.
+export function layoutTree(name, ids) {
+  if (!ids.length) throw new Error('no panes');
+  if (ids.length === 1) return { pane: ids[0] };
+  switch (name) {
+    case 'even-horizontal': return even('row', ids);
+    case 'even-vertical': return even('col', ids);
+    case 'main-horizontal': return { dir: 'col', children: [{ pane: ids[0] }, even('row', ids.slice(1))], sizes: [MAIN_SHARE, 1 - MAIN_SHARE] };
+    case 'main-vertical': return { dir: 'row', children: [{ pane: ids[0] }, even('col', ids.slice(1))], sizes: [MAIN_SHARE, 1 - MAIN_SHARE] };
+    case 'tiled': {
+      const cols = Math.ceil(Math.sqrt(ids.length));
+      const rows = [];
+      for (let i = 0; i < ids.length; i += cols) rows.push(even('row', ids.slice(i, i + cols)));
+      return rows.length === 1 ? rows[0] : { dir: 'col', children: rows, sizes: rows.map(() => 1 / rows.length) };
+    }
+    default: throw new Error(`unknown layout: ${String(name).slice(0, 40)} (${LAYOUTS.join(', ')})`);
+  }
+}
+
+export function selectLayout(state, windowId, name) {
+  const s = clone(state);
+  const win = findWindow(s, windowId);
+  if (!win) throw new Error('no such window');
+  win.root = layoutTree(name, leaves(win.root));
+  win.layout = name;
+  win.zoom = false;
+  return s;
+}
+
+// Ctrl+B Space / next-layout: the preset after the window's last one.
+export function nextLayout(state, windowId, delta = 1) {
+  const win = findWindow(state, windowId);
+  if (!win) throw new Error('no such window');
+  const i = LAYOUTS.indexOf(win.layout);
+  const n = LAYOUTS.length;
+  return selectLayout(state, windowId, LAYOUTS[i < 0 ? (delta > 0 ? 0 : n - 1) : (((i + delta) % n) + n) % n]);
+}
+
+function mapLeaves(node, fn) {
+  if (isLeaf(node)) return { pane: fn(node.pane) };
+  return { ...node, children: node.children.map((c) => mapLeaves(c, fn)) };
+}
+
+// Swaps two panes' places, in one window or across two. Each window keeps its active pane;
+// a window whose active pane moved away follows it to the pane now in that place.
+export function swapPanes(state, a, b) {
+  if (a === b) return state;
+  const s = clone(state);
+  const wa = windowOfPane(s, a);
+  const wb = windowOfPane(s, b);
+  if (!wa || !wb) throw new Error(`pane ${wa ? b : a} is not in any window`);
+  const swap = (p) => (p === a ? b : p === b ? a : p);
+  for (const w of new Set([wa, wb])) {
+    w.root = mapLeaves(w.root, swap);
+    if (wa !== wb) w.active = swap(w.active);
+    w.zoom = false;
+  }
+  return s;
+}
+
+// The pane before (-1) or after (+1) `pane` in its window, wrapping around (swap-pane -U / -D).
+export function siblingPane(state, pane, delta) {
+  const win = windowOfPane(state, pane);
+  if (!win) return null;
+  const ids = leaves(win.root);
+  const n = ids.length;
+  return ids[(((ids.indexOf(pane) + delta) % n) + n) % n];
+}
+
+// rotate-window: every pane moves one place up (-U, delta -1) or down (-D, delta +1).
+export function rotateWindow(state, windowId, delta = -1) {
+  const s = clone(state);
+  const win = findWindow(s, windowId);
+  if (!win) throw new Error('no such window');
+  const ids = leaves(win.root);
+  const n = ids.length;
+  if (n < 2) return state;
+  let i = 0;
+  win.root = mapLeaves(win.root, () => ids[(((i++ - delta) % n) + n) % n]);
+  win.zoom = false;
+  return s;
+}
+
+// resize-pane: moves the edge of `pane` that faces `direction` ('L' | 'R' | 'U' | 'D') by
+// `amount` (a fraction of the whole window). An edge with no pane behind it is not moved;
+// tmux then moves the opposite edge, and so does this.
+export function resizePane(state, pane, direction, amount) {
+  const dir = direction === 'L' || direction === 'R' ? 'row' : direction === 'U' || direction === 'D' ? 'col' : null;
+  if (!dir) throw new Error('direction must be L, R, U or D');
+  const s = clone(state);
+  const win = windowOfPane(s, pane);
+  if (!win) throw new Error(`pane ${pane} is not in any window`);
+  // Ancestors of the pane, deepest first, with each one's extent along the axis.
+  const chain = [];
+  (function walk(node, ext) {
+    if (isLeaf(node)) return node.pane === pane;
+    for (let i = 0; i < node.children.length; i++) {
+      const childExt = node.dir === dir ? ext * node.sizes[i] : ext;
+      if (walk(node.children[i], childExt)) { chain.push({ node, i, ext }); return true; }
+    }
+    return false;
+  })(win.root, 1);
+  const grow = direction === 'R' || direction === 'D' ? 1 : -1;
+  for (const { node, i, ext } of chain) {
+    if (node.dir !== dir || node.children.length < 2) continue;
+    const edge = i < node.children.length - 1 ? i : i - 1; // the boundary after child `edge`
+    const d = (amount / ext) * grow;
+    const pair = node.sizes[edge] + node.sizes[edge + 1];
+    const a = Math.min(Math.max(node.sizes[edge] + d, MIN_SIZE), pair - MIN_SIZE);
+    node.sizes[edge] = a;
+    node.sizes[edge + 1] = pair - a;
+    win.zoom = false;
+    return s;
+  }
+  throw new Error(`pane ${pane} has no ${dir === 'row' ? 'left or right' : 'upper or lower'} neighbour to resize against`);
+}
+
+// break-pane: takes `pane` out of its window into a new window of its own.
+export function breakPane(state, pane, { name = '' } = {}) {
+  const win = windowOfPane(state, pane);
+  if (!win) throw new Error(`pane ${pane} is not in any window`);
+  if (leaves(win.root).length < 2) throw new Error(`pane ${pane} is the only pane in its window`);
+  return addWindow(removePane(state, pane), { pane, workspace: win.workspace, name });
+}
+
+// join-pane: moves `src` next to `dst` (split dir 'row' or 'col'). Both must be in one workspace.
+export function joinPane(state, src, dst, dir, frac = 0.5) {
+  if (src === dst) throw new Error('source and destination are the same pane');
+  const ws = windowOfPane(state, src);
+  const wd = windowOfPane(state, dst);
+  if (!ws) throw new Error(`pane ${src} is not in any window`);
+  if (!wd) throw new Error(`pane ${dst} is not in any window`);
+  if (ws.workspace !== wd.workspace) throw new Error(`pane ${src} is in workspace ${ws.workspace}, pane ${dst} in ${wd.workspace}`);
+  return splitPane(removePane(state, src), dst, src, dir, frac);
+}
+
 function cleanNode(n, alive, seen, depth) {
   if (!n || typeof n !== 'object' || Array.isArray(n) || depth > MAX_DEPTH) return null;
   if ('pane' in n) {
@@ -271,6 +417,7 @@ export function sanitizeLayout(raw, alive) {
       root,
       active: ps.includes(w.active) ? w.active : ps[0],
       zoom: w.zoom === true && ps.length > 1,
+      ...(LAYOUTS.includes(w.layout) ? { layout: w.layout } : {}),
     });
     maxId = Math.max(maxId, w.id);
   }
