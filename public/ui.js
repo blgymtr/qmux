@@ -678,3 +678,62 @@ export function bufferLineText(line) {
   }
   return { text, cols };
 }
+
+// How far a logical line is followed from the hovered row, each way, in cells: a link is at most
+// LINK_MAX characters, so this covers any link that could open and keeps every hover linear.
+export const WRAP_SCAN_MAX = LINK_MAX + 64;
+
+// The logical line around buffer row `row` (0-based): the rows before it that it continues and the
+// wrapped rows after it (xterm marks a row that continues the one above with isWrapped).
+// getLine(i) -> an xterm IBufferLine or undefined. -> { text, cells: [{ x, row }] per string index,
+// cutStart, cutEnd } (cut*: the walk stopped at WRAP_SCAN_MAX while the line went on).
+export function joinWrappedLines(getLine, row, cap = WRAP_SCAN_MAX) {
+  const here = getLine(row);
+  if (!here) return { text: '', cells: [], cutStart: false, cutEnd: false };
+  let first = row;
+  let cutStart = false;
+  for (let chars = 0; first > 0;) {
+    const cur = getLine(first);
+    const prev = getLine(first - 1);
+    if (!cur || !cur.isWrapped || !prev) break;
+    if (chars >= cap) { cutStart = true; break; }
+    chars += prev.length;
+    first--;
+  }
+  let last = row;
+  let cutEnd = false;
+  for (let chars = 0; ;) {
+    const next = getLine(last + 1);
+    if (!next || !next.isWrapped) break;
+    if (chars >= cap) { cutEnd = true; break; }
+    chars += next.length;
+    last++;
+  }
+  let text = '';
+  const cells = [];
+  for (let r = first; r <= last; r++) {
+    const part = bufferLineText(getLine(r));
+    text += part.text;
+    for (const x of part.cols) cells.push({ x, row: r });
+  }
+  return { text, cells, cutStart, cutEnd };
+}
+
+// The safe links that touch buffer row `row`, found on its whole logical line, so a URL that wraps
+// onto the next rows is one link (and a wrapped token URL is refused as a whole). A link cut by the
+// scan limit is dropped, never shortened. -> [{ raw, url, start: { x, y }, end: { x, y } }] with
+// xterm's 1-based, end-inclusive cell coordinates.
+export function wrappedLineLinks(getLine, row, { hubOrigin } = {}) {
+  const { text, cells, cutStart, cutEnd } = joinWrappedLines(getLine, row);
+  const out = [];
+  for (const m of findLineLinks(text)) {
+    if ((cutStart && m.start === 0) || (cutEnd && m.end === text.length)) continue;
+    const a = cells[m.start];
+    const b = cells[m.end - 1];
+    if (a.row > row || b.row < row) continue; // not on the hovered row
+    const url = safeLinkUrl(m.url, { hubOrigin });
+    if (!url) continue;
+    out.push({ raw: m.url, url, start: { x: a.x + 1, y: a.row + 1 }, end: { x: b.x + 1, y: b.row + 1 } });
+  }
+  return out;
+}

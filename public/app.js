@@ -9,8 +9,8 @@ import * as CM from './copymode.js';
 import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, remoteStates, showTargetBar,
   sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel, syncBadge, popupRect,
   alertMarks, alertTitle, hostCatalog, hostColorClass, hostBadgeClass, profileGroups, clipboardRoute, paneAtIndex, findJump,
-  dropScrollback, THEMES, themeName, FONT_SIZE_KEY, validFontSize, effectiveFontSize, fontSizeStep, safeLinkUrl, findLineLinks,
-  bufferLineText, linkClick } from './ui.js';
+  dropScrollback, THEMES, themeName, FONT_SIZE_KEY, validFontSize, effectiveFontSize, fontSizeStep, safeLinkUrl,
+  wrappedLineLinks, linkClick } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -242,26 +242,20 @@ const OSC_LINKS = {
   leave: () => hideLinkHint(),
 };
 
-// http(s) links in the pane text (findLineLinks on one buffer line); refused ones are not links.
+// http(s) links in the pane text, found on the whole logical line around the hovered row (a URL the
+// terminal wrapped onto the next rows is one link spanning them); refused ones are not links.
 function textLinks(term) {
   return {
     provideLinks(y, done) {
-      const line = term.buffer.active.getLine(y - 1);
-      if (!line) { done(undefined); return; }
-      const { text, cols } = bufferLineText(line);
-      const links = [];
-      for (const m of findLineLinks(text)) {
-        const url = safeLinkUrl(m.url, { hubOrigin: location.origin });
-        if (!url) continue;
-        links.push({
-          text: m.url,
-          range: { start: { x: cols[m.start] + 1, y }, end: { x: cols[m.end - 1] + 1, y } },
-          decorations: { pointerCursor: false, underline: true },
-          activate: (ev) => openLink(ev, m.url),
-          hover: (ev) => linkHint(ev, url),
-          leave: () => hideLinkHint(),
-        });
-      }
+      const buf = term.buffer.active;
+      const links = wrappedLineLinks((i) => buf.getLine(i), y - 1, { hubOrigin: location.origin }).map((l) => ({
+        text: l.raw,
+        range: { start: l.start, end: l.end },
+        decorations: { pointerCursor: false, underline: true },
+        activate: (ev) => openLink(ev, l.raw),
+        hover: (ev) => linkHint(ev, l.url),
+        leave: () => hideLinkHint(),
+      }));
       done(links.length ? links : undefined);
     },
   };

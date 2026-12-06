@@ -385,3 +385,84 @@ test('fontSizeKey: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 only', async () => {
   const p = new PrefixHandler('C-b');
   for (const key of ['=', '-', '0', '+']) assert.equal(p.keydown({ key, ctrlKey: true, altKey: false, metaKey: false }), null, key);
 });
+
+// A fake xterm buffer: rows of [chars, width] cells; a row that continues the one above is wrapped.
+const fakeRow = (cells, isWrapped) => ({
+  length: cells.length, isWrapped,
+  getCell: (x) => (x < cells.length ? { getChars: () => cells[x][0], getWidth: () => cells[x][1] } : undefined),
+});
+const asciiCells = (s) => [...s].map((c) => [c, 1]);
+// Text the terminal wrapped at `cols` (the last row padded with blanks) -> getLine(i).
+function wrapped(text, cols, extraRows = []) {
+  const rows = [];
+  for (let i = 0; i < text.length; i += cols) rows.push(fakeRow(asciiCells(text.slice(i, i + cols).padEnd(cols)), i > 0));
+  rows.push(...extraRows);
+  return (i) => rows[i];
+}
+
+test('wrapped links: a URL split across 2 rows is one link, from either row', async () => {
+  const { wrappedLineLinks, joinWrappedLines } = await import('../public/ui.js');
+  const get = wrapped('see https://example.com/abc/def ok', 20); // 'see https://example.' + 'com/abc/def ok'
+  assert.equal(joinWrappedLines(get, 1).text.trimEnd(), 'see https://example.com/abc/def ok');
+  const want = [{ raw: 'https://example.com/abc/def', url: 'https://example.com/abc/def', start: { x: 5, y: 1 }, end: { x: 11, y: 2 } }];
+  assert.deepEqual(wrappedLineLinks(get, 0, HUB), want);
+  assert.deepEqual(wrappedLineLinks(get, 1, HUB), want);
+});
+
+test('wrapped links: a URL across 3 rows maps to the right cells', async () => {
+  const { wrappedLineLinks } = await import('../public/ui.js');
+  const get = wrapped('x https://a.example/one/two/z y', 10); // 'x https://' 'a.example/' 'one/two/z ' 'y'
+  const want = [{ raw: 'https://a.example/one/two/z', url: 'https://a.example/one/two/z', start: { x: 3, y: 1 }, end: { x: 9, y: 3 } }];
+  for (const row of [0, 1, 2]) assert.deepEqual(wrappedLineLinks(get, row, HUB), want, `row ${row}`);
+  assert.deepEqual(wrappedLineLinks(get, 3, HUB), [], 'a row of the line without the link');
+});
+
+test('wrapped links: a token URL split across rows stays unlinked as a whole', async () => {
+  const { wrappedLineLinks } = await import('../public/ui.js');
+  // Row 0 ends with "http://127": alone it would look like http://0.0.0.127/.
+  const get = wrapped('(software)http://127.0.0.1:7791/?t=abc next', 20);
+  assert.equal(get(0).length, 20);
+  for (const row of [0, 1, 2]) assert.deepEqual(wrappedLineLinks(get, row, HUB), [], `row ${row}`);
+  const other = wrapped('(software)http://127.0.0.1:8080/?t=abc next', 20);
+  assert.deepEqual(wrappedLineLinks(other, 0, HUB).map((l) => l.url), ['http://127.0.0.1:8080/?t=abc'], 'another port is a whole link');
+});
+
+test('wrapped links: a link away from any wrap is unchanged; separate lines never join', async () => {
+  const { wrappedLineLinks } = await import('../public/ui.js');
+  const rows = [fakeRow(asciiCells('see https://a.example/x and'), false), fakeRow(asciiCells('go https://b.example now'), false)];
+  const get = (i) => rows[i];
+  assert.deepEqual(wrappedLineLinks(get, 0, HUB), [{ raw: 'https://a.example/x', url: 'https://a.example/x', start: { x: 5, y: 1 }, end: { x: 23, y: 1 } }]);
+  assert.deepEqual(wrappedLineLinks(get, 1, HUB), [{ raw: 'https://b.example', url: 'https://b.example/', start: { x: 4, y: 2 }, end: { x: 20, y: 2 } }]);
+  // A non-wrapped row ending in "http://127" is not joined with the next line.
+  const split = [fakeRow(asciiCells('aaaaaaaaa http://127'), false), fakeRow(asciiCells('.0.0.1:7791/?t=abc'), false)];
+  assert.deepEqual(wrappedLineLinks((i) => split[i], 0, HUB).map((l) => l.url), ['http://0.0.0.127/'], 'xterm says it is a new line');
+  // A link wholly on row 1 of a wrapped line is not a link of row 0.
+  const get2 = wrapped('aaaaaaaaaa xxxxxxxx https://c.example', 20);
+  assert.deepEqual(wrappedLineLinks(get2, 0, HUB), []);
+  assert.deepEqual(wrappedLineLinks(get2, 1, HUB).map((l) => [l.start, l.end]), [[{ x: 1, y: 2 }, { x: 17, y: 2 }]]);
+  assert.deepEqual(wrappedLineLinks(() => undefined, 5, HUB), []);
+});
+
+test('wrapped links: wide characters keep the cell mapping across rows', async () => {
+  const { wrappedLineLinks } = await import('../public/ui.js');
+  const rows = [
+    fakeRow([[ch(0x4e2d), 2], ['', 0], [' ', 1], ...asciiCells('https://a')], false), // 12 cells
+    fakeRow([...asciiCells('.example/x'), [ch(0x6587), 2], ['', 0]], true),
+  ];
+  assert.deepEqual(wrappedLineLinks((i) => rows[i], 1, HUB),
+    [{ raw: 'https://a.example/x', url: 'https://a.example/x', start: { x: 4, y: 1 }, end: { x: 10, y: 2 } }]);
+});
+
+test('wrapped links: the scan is capped, a cut link is dropped, long lines stay fast', async () => {
+  const { joinWrappedLines, wrappedLineLinks, WRAP_SCAN_MAX } = await import('../public/ui.js');
+  const long = 'https://example.com/' + 'a'.repeat(200000);
+  const get = wrapped(long, 100);
+  const t0 = process.hrtime.bigint();
+  const mid = joinWrappedLines(get, 1000);
+  assert.ok(mid.cutStart && mid.cutEnd);
+  assert.ok(mid.text.length <= 2 * (WRAP_SCAN_MAX + 100) + 100, `joined ${mid.text.length}`);
+  assert.deepEqual(wrappedLineLinks(get, 0, HUB), [], 'too long, and cut at the end: no shortened link');
+  assert.deepEqual(wrappedLineLinks(get, 1999, HUB), []);
+  for (let r = 0; r < 2000; r += 50) wrappedLineLinks(get, r, HUB);
+  assert.ok(Number(process.hrtime.bigint() - t0) / 1e6 < 1000);
+});
