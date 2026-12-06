@@ -85,6 +85,11 @@ test('copy mode keys', () => {
   assert.deepEqual(k('C', { ctrlKey: true, shiftKey: true }), { action: 'ignore' }, 'Ctrl+Shift+C is not a copy-mode key');
   assert.equal(hostTag('mac'), 'MAC');
   assert.equal(hostTag('pc'), 'PC');
+  // Stage 12.2: a remote host other than mac is never tagged PC.
+  assert.equal(hostTag('vps'), 'VPS');
+  assert.equal(hostTag('vm'), 'VM');
+  assert.equal(hostTag(undefined), 'PC');
+  assert.equal(hostTag('<b>'), 'PC');
 });
 
 test('target bar: mac state from the tunnel or the [MAC] panes', async () => {

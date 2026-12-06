@@ -1,5 +1,6 @@
-// Signals board (stage 8): pinned hits from the output of bugbounty panes ([PC] and [MAC]) and
-// from BOLA diff results, shown in the drawer's Signals tab.
+// Signals board (stage 8): pinned hits from the output of bugbounty panes ([PC], [MAC] and, since
+// stage 12, any remote host such as [VPS]) and from BOLA diff results, shown in the drawer's
+// Signals tab. An entry's `host` is the pane's host id (a plain hosts.js id, never a host detail).
 //   - Patterns, matching and de-duplication come from cyber-base's app/lib/signalListener.js
 //     (loaded with createRequire, the source of truth); a small built-in copy is used when
 //     cyber-base is not there.
@@ -10,6 +11,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { HOST_ID, LOCAL_HOST_ID } from './hosts.js';
+
+const hostIdOf = (h) => (typeof h === 'string' && HOST_ID.test(h) ? h : LOCAL_HOST_ID);
 import { StringDecoder } from 'node:string_decoder';
 import { createRequire } from 'node:module';
 import { redactText, MASK } from './redact.js';
@@ -163,7 +167,7 @@ export class SignalBoard extends EventEmitter {
       try { L.inspect(line, `pane ${info.id}`); } catch { continue; }
       if (L.signals.length === before) continue;
       for (const s of L.signals.splice(before)) {
-        this._add({ pattern: String(s.pattern), label: s.label, line: s.line, source: 'pane', pane: info.id, host: info.host === 'mac' ? 'mac' : 'pc' });
+        this._add({ pattern: String(s.pattern), label: s.label, line: s.line, source: 'pane', pane: info.id, host: hostIdOf(info.host) });
       }
       L.signals.length = 0;
       if (++this.created >= RENEW_AT) this._newListener();

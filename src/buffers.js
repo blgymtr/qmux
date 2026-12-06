@@ -95,8 +95,9 @@ export class BufferRing {
   }
 }
 
-// What a paste would write, by the [MAC] secret rule of send-to-pane / send-keys: a buffer that
-// redact.js would mask needs mode 'masked' or 'raw' for a [MAC] pane.
+// What a paste would write, by the remote secret rule of send-to-pane / send-keys: a buffer that
+// redact.js would mask needs mode 'masked' or 'raw' for a pane on any remote host ([MAC], [VM],
+// [VPS], ...; every host but the local pc).
 // -> { ok: true, name, bytes, chars, raw } | { ok: false, warn: 'secret', name } | { ok: false, error }
 export function pastePlan(ring, { name, host, mode, bracketed = false }) {
   const e = ring.get(name);

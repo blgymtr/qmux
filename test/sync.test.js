@@ -344,7 +344,8 @@ test('hub: send-to-pane into a synchronized [PC]+[MAC] window asks once, masks f
   const na = a.pty.writes.length;
   const nm = m.pty.writes.length;
   let x = await send({ pane: a.id, text: SECRET });
-  assert.deepEqual(x, { t: 'sent', pane: a.id, ok: false, warn: 'secret', host: 'pc', execute: false, mac: [m.id], synced: 2, req });
+  // Stage 12: label and remote [{ pane, label }] were added; mac stays as the stage 11 alias.
+  assert.deepEqual(x, { t: 'sent', pane: a.id, ok: false, warn: 'secret', host: 'pc', label: 'PC', execute: false, remote: [{ pane: m.id, label: 'MAC' }], mac: [m.id], synced: 2, req });
   assert.equal(a.pty.writes.length, na, 'nothing written to the [PC] pane either');
   assert.equal(m.pty.writes.length, nm);
   x = await send({ pane: a.id, text: SECRET, mode: 'masked' });

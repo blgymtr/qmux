@@ -23,6 +23,11 @@ function workspaceList(layout, workspaces) {
   return list;
 }
 
+// A pane's host id as the hub sends it (pc, mac, vm, vps, ...); anything else counts as pc.
+const plainHostId = (h) => (typeof h === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(h) ? h : 'pc');
+// Default host label: the id in upper case (a hosts[] entry's default label; pc -> PC, mac -> MAC).
+const idLabel = (h) => plainHostId(h).toUpperCase().slice(0, 8);
+
 // The visible rows. pane(id) -> pane info ({ host, title, state }) or null; base: base-index;
 // expanded: Set of open keys; all: every node open (the CLI's text tree).
 export function buildTree({ layout, workspaces = [], pane = () => null, base = 0, expanded = new Set(), all = false }) {
@@ -51,7 +56,7 @@ export function buildTree({ layout, workspaces = [], pane = () => null, base = 0
         const p = pane(id) || {};
         rows.push({
           key: paneKey(id), kind: 'pane', depth: 2, ws: ws.id, win: w.id, pane: id, n,
-          host: p.host === 'mac' ? 'mac' : 'pc', title: p.title || '', state: p.state || '',
+          host: plainHostId(p.host), title: p.title || '', state: p.state || '',
           active: id === w.active, current: w.id === cur && id === w.active, expandable: false, expanded: false,
         });
       });
@@ -159,13 +164,14 @@ export function previewPaneOf(layout, row) {
   return w ? w.active : null;
 }
 
-// One row as text (the CLI tree and the browser's row titles).
-export function rowText(row) {
+// One row as text (the CLI tree and the browser's row titles). labelOf(host id) -> host label
+// (the hub passes its host list's labels; by default the id in upper case).
+export function rowText(row, labelOf = idLabel) {
   if (row.kind === 'workspace') return `${row.ws} (${row.type}) - ${plural(row.windows, 'window')}${row.current ? ' (current)' : ''}`;
   if (row.kind === 'window') return `${row.index}: ${row.label}${row.current ? '*' : ''}${row.zoom ? 'Z' : ''} (${plural(row.panes, 'pane')}) @${row.win}`;
-  return `%${row.pane} [${row.host === 'mac' ? 'MAC' : 'PC'}] ${row.title} ${row.state}${row.active ? ' (active)' : ''}`;
+  return `%${row.pane} [${labelOf(row.host)}] ${row.title} ${row.state}${row.active ? ' (active)' : ''}`;
 }
 
-export function treeText(rows) {
-  return rows.map((r) => `${'  '.repeat(r.depth)}${rowText(r)}`).join('\n');
+export function treeText(rows, labelOf = idLabel) {
+  return rows.map((r) => `${'  '.repeat(r.depth)}${rowText(r, labelOf)}`).join('\n');
 }

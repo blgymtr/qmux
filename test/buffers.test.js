@@ -327,7 +327,8 @@ test('hub: buffer-paste into [PC] and [MAC] panes, secret rule and delete', asyn
   assert.equal(pc.pty.writes.at(-1), SECRET);
   const before = mac.pty.writes.length;
   m = await paste({ pane: mac.pane.id });
-  assert.deepEqual(m, { t: 'sent', pane: mac.pane.id, ok: false, warn: 'secret', host: 'mac', execute: false, buffer: 'buffer0', req });
+  // Stage 12: a warn names the host label and the remote panes ({ pane, label }).
+  assert.deepEqual(m, { t: 'sent', pane: mac.pane.id, ok: false, warn: 'secret', host: 'mac', label: 'MAC', execute: false, buffer: 'buffer0', remote: [{ pane: mac.pane.id, label: 'MAC' }], req });
   assert.equal(mac.pty.writes.length, before, 'nothing written before the answer');
   m = await paste({ pane: mac.pane.id, name: 'buffer0', mode: 'masked' });
   assert.equal(m.ok, true);

@@ -99,7 +99,8 @@ test('hub: a secret for a [MAC] pane waits for the sender; masked or raw on requ
   const before = pty.writes.length;
   const text = `curl -H "Authorization: Bearer ${JWT}" https://x.example`;
   let m = await sendTo(pane, { text });
-  assert.deepEqual(m, { t: 'sent', pane: pane.id, ok: false, warn: 'secret', host: 'mac', execute: false });
+  // Stage 12: a warn names the host label and the remote panes ({ pane, label }).
+  assert.deepEqual(m, { t: 'sent', pane: pane.id, ok: false, warn: 'secret', host: 'mac', label: 'MAC', execute: false, remote: [{ pane: pane.id, label: 'MAC' }] });
   assert.equal(pty.writes.length, before, 'nothing was written');
   m = await sendTo(pane, { text, mode: 'masked' });
   assert.equal(m.ok, true);

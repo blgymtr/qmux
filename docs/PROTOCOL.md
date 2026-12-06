@@ -29,13 +29,13 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `shortlist-sync` | - | Copy the active target's `shortlist.json` from the Mac (one way). Reply `shortlist`, or a broadcast `shortlist` when the file changed |
 | `git-status` | `workspace`, `req?` | Stage 9, `general` workspaces only: read-only `git status` in the workspace's PC folder. Reply `gitstatus` |
 | `git-diff` | `workspace`, `file` (a name from `gitstatus`), `req?` | Staged and unstaged diff of that file, masked. Reply `gitdiff` |
-| `workspace-add` | `name` (`[a-z0-9_-]{1,32}`), `type` (`general` / `bugbounty`), `cwd` (existing PC folder: full path or `~`, no UNC), `macCwd?` (`~`, `~/...` or `/...`), `req?` | Save to `run/workspaces.json` (never `config.json`). Reply `wsresult`; broadcast `workspaces` |
+| `workspace-add` | `name` (`[a-z0-9_-]{1,32}`), `type` (`general` / `bugbounty`), `cwd` (existing PC folder: full path or `~`, no UNC), `macCwd?` (`~`, `~/...` or `/...`), `hostCwds?` (stage 12: `{ <remote host id>: folder }`, each `~`, `~/...` or `/...` without `..`; only defined remote hosts, never `pc`; empty folders are dropped), `req?` | Save to `run/workspaces.json` (never `config.json`). Reply `wsresult`; broadcast `workspaces` |
 | `workspace-remove` | `name`, `req?` | Only a runtime workspace that is not the default and has no panes. Reply `wsresult`; broadcast `workspaces` |
-| `send-to-pane` | `pane`, `text` (at most 16 kB), `execute?` (only `true` presses Enter), `mode?` (`masked` / `raw`), `req?` | Write the text to another pane. Control characters are dropped; without `execute` line breaks never run a line (bracketed paste when the program asked for it, else spaces). A `[MAC]` target whose text `redact.js` would mask gets nothing until `mode` is given. Reply `sent` |
+| `send-to-pane` | `pane`, `text` (at most 16 kB), `execute?` (only `true` presses Enter), `mode?` (`masked` / `raw`), `req?` | Write the text to another pane. Control characters are dropped; without `execute` line breaks never run a line (bracketed paste when the program asked for it, else spaces). A remote target (any host but `pc`: `[MAC]`, `[VM]`, `[VPS]`, ...) whose text `redact.js` would mask gets nothing until `mode` is given. Reply `sent` |
 | `cmd` | `line` (one command line, at most 4,096 characters) or `argv [string]`, `req?` | Stage 10: run a tmux-style command with the shared engine (`src/commands.js`), as `Ctrl+B :` does. Reply `cmd-result`; changes it makes go out as the usual broadcasts (`layout`, `options`, `pane`, ...) |
 | `preview` | `pane` (an integer pane id), `req?` | Stage 11, choose-tree: the pane's current screen as masked plain text. Reply `preview`. Unknown panes are refused; one request per client every 150 ms at most (a faster one gets `limited: true`) |
 | `buffer-set` | `text` (a string, at most 64 kB of UTF-8 after cleaning), `req?` | Stage 11: keep the text as a new paste buffer (copy mode's `y` / `Enter`, a mouse selection in copy mode, `Ctrl+Shift+C`). Control characters other than tab and line breaks are dropped. Reply `buffer-saved`; broadcast `buffers` |
-| `buffer-paste` | `pane`, `name?` (default: the newest buffer), `mode?` (`masked` / `raw`), `delete?` (only `true` deletes the buffer after the paste), `req?` | Stage 11: write a paste buffer into the pane like `send-to-pane` without `execute` (no Enter; bracketed paste when the program asked for it, else line breaks become spaces). A `[MAC]` pane and a buffer `redact.js` would mask: nothing is written until `mode` is given. Reply `sent` |
+| `buffer-paste` | `pane`, `name?` (default: the newest buffer), `mode?` (`masked` / `raw`), `delete?` (only `true` deletes the buffer after the paste), `req?` | Stage 11: write a paste buffer into the pane like `send-to-pane` without `execute` (no Enter; bracketed paste when the program asked for it, else line breaks become spaces). A remote pane and a buffer `redact.js` would mask: nothing is written until `mode` is given. Reply `sent` |
 | `ping` | `id` | Reply `pong` |
 
 ## Hub -> client
@@ -64,7 +64,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `gitdiff` | `workspace`, `ok`, `file`, `diff` (masked text, at most 256 kB), `truncated`, `note?` (secret file, untracked, binary); or `error` |
 | `workspaces` | `workspaces [{id, type, runtime?}]` - broadcast after an add or remove; never a folder |
 | `wsresult` | `action` (`add` / `remove`), `ok`, `name` or `error` |
-| `sent` | `pane`, `ok`, `chars`, `execute`, `host`; or `warn: "secret"` (a `[MAC]` target, nothing written yet); or `error`. Never echoes the text. A reply to `buffer-paste` adds `buffer` (the buffer's name), also with `warn`. When the pane is in a synchronized window and the send reaches more than one pane: `synced` (panes reached; on success, panes that took it) and, with `warn`, `mac [paneId]` (see Synchronized panes) |
+| `sent` | `pane`, `ok`, `chars`, `execute`, `host`; or `warn: "secret"` (a remote target, nothing written yet) with `host`, `label` (stage 12: the aimed pane's host label, e.g. `"VPS"`) and `remote [{pane, label}]` (stage 12: every remote pane the secret would reach, with its host label); or `error`. Never echoes the text. A reply to `buffer-paste` adds `buffer` (the buffer's name), also with `warn`. When the pane is in a synchronized window and the send reaches more than one pane: `synced` (panes reached; on success, panes that took it) and, with `warn`, `mac [paneId]` (the stage 11 name, kept for older pages: the pane ids of `remote`, whatever their host; see Synchronized panes) |
 | `buffers` | `buffers [BufferInfo]` - broadcast after any buffer change (set, delete, eviction) |
 | `buffer-saved` | `req`, `ok`, `name`, `size` (bytes); or `error` (empty, too big). Never the text |
 | `cmd-result` | `req`, `ok`, `output` (text, may be several lines) or `error` - redacted, at most 512 kB; `action?`, `mode?` (see choose-tree below) |
@@ -81,7 +81,9 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 `cmd-result` and `preview` text must be fully masked and every `file` relative. A `BufferInfo`
 (in `buffers` and `hello.buffers`) may hold only `name`, `size`, `lines` and `preview`, its preview
 must be fully masked and its name a plain buffer name; `buffer-saved` may hold only `req`, `ok`,
-`name`, `size` and `error`; a `buffer` name in `sent` must be a plain buffer name. `popup` (and
+`name`, `size` and `error`; a `buffer` name in `sent` must be a plain buffer name, its `host` a host
+id, its `label` a host label, `mac` a list of pane ids and `remote` a list of `{ pane, label }` with
+exactly those two keys (no host target, port or other detail). `popup` (and
 `hello.popup`) passes the interlock too: `null` or a Popup with exactly `pane`, `w`, `h` (whole numbers
 20-95) and `closeOnExit` (bool), and a `popup` message holds nothing else. `pipes` (and
 `hello.pipes`) holds PipeInfo entries `{ pane, name }` only: a pane id and a bare `*.log` file name
@@ -101,7 +103,7 @@ many clients are attached.
 ## Pane
 
 ```
-{ id, host: "pc" | "mac", workspace, workspaceType: "general" | "bugbounty",
+{ id, host: "pc" | "mac" | <any hosts[] id>, workspace, workspaceType: "general" | "bugbounty",
   profile, title, state: "running" | "idle" | "needs_input" | "reconnecting" | "exited",
   cols, rows, pid, exitCode, reconnects?, session?, popup? }
 ```
@@ -112,12 +114,16 @@ State rules: output within the last 2 s -> `running`; silence -> `idle`; a bell 
 notification -> `needs_input` until the next `input`; process gone -> `exited`. OSC 0 / OSC 2 set `title`.
 Panes belong to the hub: they keep running when every client disconnects.
 
-`[MAC]` panes (`host: "mac"`) are `ssh -tt` clients. When ssh exits with 255 (link lost) the pane goes to
+Remote panes (`host` is any host but `pc`: `"mac"`, and since stage 12 every `hosts[]` id such as
+`"vm"` or `"vps"`) are `ssh -tt` clients. When ssh exits with 255 (link lost) the pane goes to
 `reconnecting`: `input` is dropped, `resize` is remembered, and a new ssh starts in the same pane after
 1, 2, 4, 8, 15, then 30 s. Output sets it back to `running`. A try that does not stay up for 10 s counts
 as failed; after 12 failed tries in a row the pane is `exited`. `reconnects` counts the drops. A pane of
-a `persist: "tmux"` profile carries `session` (`"qmux-<id>"`), the tmux session it attaches to on the Mac;
-`kill` and `close` end that session, a hub shutdown does not. Setup: [MAC.md](MAC.md).
+a `persist: "tmux"` profile carries `session`, the tmux session it attaches to on its host:
+`"qmux-<id>"` on the mac host (unchanged), `"qmux-<host id>-<id>"` on any other (`"qmux-vps-4"`);
+`kill` and `close` end that session, a hub shutdown does not. A `spawn` for a profile whose host is not
+defined answers `error` (`profile x: host "y" is not defined ...`); a config with such a profile does
+not start at all. Setup: [MAC.md](MAC.md).
 
 ## Hosts (stage 12)
 
@@ -207,7 +213,9 @@ loaded from `cyberBaseDir` (a built-in copy of the same rules when it is missing
 "automated tooling ... not allowed" or "manual-only" sets `automatedAllowed: false`.
 
 New panes in a `bugbounty` workspace open in the active target: PC panes in `<targetsDir>/<name>`, `[MAC]`
-panes in `<macTargetsDir>/<name>` (created, session-less), both with `QMUX_TARGET` and `QMUX_MAX_RPS` set.
+panes in `<macTargetsDir>/<name>` (created, session-less), panes of another remote host with a
+`targetsDir` in `<that targetsDir>/<name>` (created; stage 12; without one, in the workspace's folder
+for that host), all with `QMUX_TARGET` and `QMUX_MAX_RPS` set.
 qmux only shows and passes the limit; cyber-base and the tools enforce it. Pane gets `target`.
 The active target is kept in `<run dir>/target.json` and restored when the hub starts. A `target` message
 with a name that is not a folder of `<targetsDir>` (or contains `..`, slashes, spaces) gets an `error`.
@@ -267,11 +275,11 @@ SignalEntry = { n, pattern, label, rank, line, source, pane, host, target, ts }
   lists are ordered by `rank`, then newest first.
 - `line`: the matching line with ANSI removed, masked (`redact.js`, secret-shaped query parameters,
   every `secret-leak` match, and for a `secret-leak` hit any long opaque token), at most 300 characters.
-- `source`: `pane` (then `pane` is its id and `host` is `pc` or `mac`) or `bola` (`pane` and `host` are
+- `source`: `pane` (then `pane` is its id and `host` its host id: `pc`, `mac`, or since stage 12 any hosts[] id) or `bola` (`pane` and `host` are
   `null`; `line` is `METHOD url -> A <status> / B <status> / unauth <status>`).
 - `target`: the active target when the hit was made; `ts`: ISO time.
 
-Only panes of a `bugbounty` workspace feed the board, `[PC]` and `[MAC]` alike; `general` panes never do.
+Only panes of a `bugbounty` workspace feed the board, `[PC]` and every remote host alike; `general` panes never do.
 Matching and de-duplication are cyber-base's `app/lib/signalListener.js` (loaded with `createRequire`),
 with a built-in copy when cyber-base is missing (`signalLib` says which). A BOLA diff adds an entry only
 for `LIKELY_BOLA` and `UNAUTH_ACCESS`. The board keeps 300 entries; when full, the least severe, oldest
@@ -309,8 +317,10 @@ sidebar, the digit keys and window targets; `mouse off` stops clicks from select
 (stored as `" "`); the browser checks bindings before its own keys, and `Space`, `{`, `}` run
 `next-layout`, `swap-pane -U`, `swap-pane -D` by default.
 
-Every `cmd-result` is redacted (`redact.js` plus a private-key mask). `send-keys` to a `[MAC]` pane
-refuses text `redact.js` would mask unless `--mask` or `--raw` is given. `capture-pane -p` returns
+Every `cmd-result` is redacted (`redact.js` plus a private-key mask). `send-keys` to a remote pane
+(any host but `pc`) refuses text `redact.js` would mask unless `--mask` or `--raw` is given; the error
+names the host label (`pane 4 is [VPS] and the text holds a secret ...`). `list-panes` and the CLI
+`choose-tree` tag each pane with its host label (`[PC]`, `[MAC]`, `[VPS]`, ...). `capture-pane -p` returns
 plain text (up to 2,000 lines with `-S -`); without `-p` it saves like `capture`.
 
 ### POST /api/cmd
@@ -354,7 +364,7 @@ adopt it (`orphanPanes` skips `popup: true`), `list-panes` / `choose-tree` leave
 lists it last as `popup: %<id> ... (popup)`, and `split-window`, `select-pane`, `swap-pane`,
 `resize-pane`, `break-pane` and `join-pane` refuse it (`pane %<id> is a popup; it is never placed in a
 window`). `send-keys`, `paste-buffer`, `send-to-pane` and `buffer-paste` reach it alone, under the
-`[MAC]` secret rule.
+remote secret rule.
 
 The popup closes when its pane is closed (`close`, `kill-pane -t <id>`); with `closeOnExit` (`-E`) the
 hub closes the pane as soon as its process exits. Without it an exited popup stays open (the pane is
@@ -413,8 +423,8 @@ the command engine like every `cmd-result`), `set-buffer [-a] [-b name] data`, `
 `cmd-result` with `action: "choose-buffer"`; the browser opens its list, the CLI prints the output).
 `save-buffer` and `load-buffer` are refused.
 
-The `[MAC]` secret rule applies to every paste: `buffer-paste` answers `sent` with `warn: "secret"`
-and `buffer` and writes nothing; the browser shows Send masked / Send as is / Cancel and sends the
+The remote secret rule (any host but `pc`) applies to every paste: `buffer-paste` answers `sent` with
+`warn: "secret"`, `label`, `remote` and `buffer` and writes nothing; the browser shows Send masked / Send as is / Cancel and sends the
 same `buffer-paste` again with `mode` and `name` set to that buffer. `paste-buffer` from the prompt,
 the CLI or `qmux.conf` fails instead unless `--mask` or `--raw` is given; `--raw` is logged by buffer
 name and pane, never with the text.
@@ -442,15 +452,16 @@ Fan-out happens on the hub, so every client agrees:
   window. Each pane gets its own bytes: a paste is planned per pane (bracketed paste only where that
   program asked for it).
 
-The `[MAC]` secret rule covers every pane a send reaches. If any `[MAC]` pane among them would get
-text `redact.js` masks, nothing is written to any pane: `send-to-pane` / `buffer-paste` answer `sent`
-with `warn: "secret"` plus `mac` (the ids of those `[MAC]` panes) and `synced` (how many panes the send
-reaches), and the browser shows the same Send masked / Send as is / Cancel sheet, naming those panes;
-`send-keys` / `paste-buffer` fail with `pane <id> is in a synchronized window with [MAC] pane <ids>
-...` unless `--mask` or `--raw` is given. With `mode: "masked"` / `--mask` the `[MAC]` panes get the
-masked text and the `[PC]` panes the text as is (the single-pane rule: a `[PC]` pane is never asked).
-With `mode: "raw"` / `--raw` the hub logs every `[MAC]` pane that got the unmasked text, never the
-text. A successful `sent` for a send that reached more than one pane adds `synced` (how many panes took
+The remote secret rule covers every pane a send reaches. If any remote pane (any host but `pc`) among
+them would get text `redact.js` masks, nothing is written to any pane: `send-to-pane` / `buffer-paste`
+answer `sent` with `warn: "secret"` plus `remote` (`[{pane, label}]` of those panes), `mac` (the same
+pane ids, the stage 11 field) and `synced` (how many panes the send reaches), and the browser shows
+the same Send masked / Send as is / Cancel sheet, naming those panes with their labels;
+`send-keys` / `paste-buffer` fail with `pane <id> is in a synchronized window with [VPS] pane <ids>
+...` (one group per label, e.g. `[MAC] pane 3, [VPS] pane 4`) unless `--mask` or `--raw` is given.
+With `mode: "masked"` / `--mask` the remote panes get the masked text and the `[PC]` panes the text as
+is (the single-pane rule: a `[PC]` pane is never asked). With `mode: "raw"` / `--raw` the hub logs
+every remote pane that got the unmasked text by label (`[VPS] pane 4`), never the text. A successful `sent` for a send that reached more than one pane adds `synced` (how many panes took
 it); a `cmd-result` says `sent to <n> synchronized panes` / `pasted into <n> synchronized panes`.
 
 The browser shows a `SYNC` chip in the status line for the current window and an `S` next to the

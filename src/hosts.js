@@ -119,6 +119,16 @@ export function hostById(hosts, id) {
 // Every defined host except the built-in local pc.
 export const isRemoteHost = (hosts, id) => id !== LOCAL_HOST_ID && hostById(hosts, id) !== null;
 
+// A host's label for messages and log lines ("VPS" in "[VPS] pane 4"). Without a host list (unit
+// tests, a fake command context) or for an id the list lacks, the label is the id in upper case,
+// which is what a hosts[] entry without a label gets anyway; anything else is "REMOTE".
+export function hostLabel(hosts, id) {
+  const h = Array.isArray(hosts) ? hostById(hosts, id) : null;
+  if (h) return h.label;
+  if (id === LOCAL_HOST_ID) return 'PC';
+  return typeof id === 'string' && HOST_ID.test(id) ? id.toUpperCase().slice(0, 8) : 'REMOTE';
+}
+
 // What a browser may know about the hosts: id, label, colour name and kind, pc first. Nothing else.
 export const publicHosts = (hosts) => hosts.map((h) => ({ id: h.id, label: h.label, color: h.color, kind: h.kind }));
 
@@ -155,6 +165,7 @@ export function hostRegistry(config) {
     warnings,
     hostById: (id) => hostById(hosts, id),
     isRemoteHost: (id) => isRemoteHost(hosts, id),
+    label: (id) => hostLabel(hosts, id),
     publicHosts: () => publicHosts(hosts),
     tunnelHost: () => tunnelHost(hosts),
   });

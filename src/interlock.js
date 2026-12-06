@@ -26,7 +26,7 @@ const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 // monitor-silence): `alerts` (and hello.alerts) is a list of { window, activity, silence } only.
 // Hosts (stage 12): a top-level `hosts` field (hello.hosts, or any later message) is a list of
 // { id, label, color, kind } only, pc first and the only local host: never an ssh target, port,
-// identity file, folder or tunnel flag.
+// identity file, folder or tunnel flag. `sent` names hosts by id and label only (checkSent).
 export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist',
   'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options', 'preview', 'buffers', 'buffer-saved', 'popup',
   'pipes', 'alerts']);
@@ -144,6 +144,29 @@ function checkHosts(list, where) {
   return null;
 }
 
+// `sent` (send-to-pane / buffer-paste answers): a buffer name only; the aimed pane's host as a host
+// id and label; `remote` (stage 12) a list of { pane, label } only; `mac` (stage 11) pane ids only.
+export const SENT_REMOTE_KEYS = ['pane', 'label'];
+const paneId = (v) => Number.isInteger(v) && v >= 1;
+function checkSent(msg) {
+  if (msg.buffer !== undefined && !plainBufferName(msg.buffer)) return 'msg.buffer is not a plain buffer name';
+  if (msg.host !== undefined && (typeof msg.host !== 'string' || !HOST_ID.test(msg.host))) return 'msg.host is not a host id';
+  if (msg.label !== undefined && (typeof msg.label !== 'string' || !HOST_LABEL.test(msg.label))) return 'msg.label is not a host label';
+  if (msg.mac !== undefined && (!Array.isArray(msg.mac) || !msg.mac.every(paneId))) return 'msg.mac is not a list of pane ids';
+  if (msg.remote !== undefined) {
+    if (!Array.isArray(msg.remote)) return 'msg.remote is not a list';
+    for (let i = 0; i < msg.remote.length; i++) {
+      const e = msg.remote[i];
+      if (!isObj(e)) return `msg.remote[${i}] is not an object`;
+      const k = onlyKeys(e, SENT_REMOTE_KEYS);
+      if (k) return `msg.remote[${i}].${k} is not allowed`;
+      if (!paneId(e.pane)) return `msg.remote[${i}].pane is not a pane id`;
+      if (typeof e.label !== 'string' || !HOST_LABEL.test(e.label)) return `msg.remote[${i}].label is not a host label`;
+    }
+  }
+  return null;
+}
+
 const relName = (s) => typeof s === 'string' && !ABS_PATH.test(s) && !/(^|[\\/])\.\.([\\/]|$)/.test(s);
 
 function checkGit(msg) {
@@ -246,8 +269,9 @@ export function interlockCheck(msg) {
     const why = check(msg[kind], `msg.${kind}`);
     if (why) return { ok: false, why };
   }
-  if (isObj(msg) && msg.t === 'sent' && msg.buffer !== undefined && !plainBufferName(msg.buffer)) {
-    return { ok: false, why: 'msg.buffer is not a plain buffer name' };
+  if (isObj(msg) && msg.t === 'sent') {
+    const s = checkSent(msg);
+    if (s) return { ok: false, why: s };
   }
   if (isObj(msg) && isObj(msg.bindings)) {
     for (const [k, line] of Object.entries(msg.bindings)) {

@@ -1,11 +1,13 @@
 // Send-to-pane (stage 9): a selection or a few typed lines go from one pane to another
-// ([PC] <-> [MAC]). Nothing runs unless the sender ticks Execute: without it no Enter is added and
-// line breaks cannot submit a command either. Text bound for a [MAC] pane is checked with
-// redact.js first; if it holds a secret the hub asks the sender before anything goes (one-way
-// OPSEC: secrets stay on the PC unless the person says otherwise).
+// ([PC] <-> [MAC], [VM], [VPS], ...). Nothing runs unless the sender ticks Execute: without it no
+// Enter is added and line breaks cannot submit a command either. Text bound for a remote pane (any
+// host but the built-in local pc, stage 12) is checked with redact.js first; if it holds a secret
+// the hub asks the sender before anything goes (one-way OPSEC: secrets stay on the PC unless the
+// person says otherwise).
 import { redactText } from './redact.js';
 import { unmasked } from './interlock.js';
 import { maskKeyBlocks } from './gitdiff.js';
+import { LOCAL_HOST_ID, hostLabel } from './hosts.js';
 import { syncTargets } from '../public/layout.js';
 
 export const SEND_MAX = 16 * 1024;
@@ -17,14 +19,20 @@ export function cleanText(text) {
   return String(text).replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]/g, '');
 }
 
-// True when a [MAC] target would receive something redact.js masks, or a private key.
+// The remote secret rule applies to every pane whose host is not the built-in local pc. A pane's
+// host is always a defined host id; anything that is not exactly 'pc' counts as remote (safe side).
+export const remoteHostId = (host) => host !== LOCAL_HOST_ID;
+
+// True when a remote target would receive something redact.js masks, or a private key.
 export function needsWarning(text, host) {
-  return host === 'mac' && unmasked(text);
+  return remoteHostId(host) && unmasked(text);
 }
 
-export function maskForMac(text) {
+// What "Send masked" writes into a remote pane.
+export function maskForRemote(text) {
   return redactText(maskKeyBlocks(text));
 }
+export const maskForMac = maskForRemote; // the stage 9 name
 
 // Synchronize-panes (stage 11): the panes a send aimed at pane `id` reaches, as [{ id, host }].
 // The aimed pane first (the caller has checked it); while its window is synchronized, every other
@@ -39,12 +47,32 @@ export function sendTargets(layout, id, infoOf) {
   return out;
 }
 
-// The [MAC] panes among `targets` that would get text redact.js masks.
-export function secretMacPanes(targets, text) {
-  return targets.filter((t) => needsWarning(text, t.host)).map((t) => t.id);
+// The remote panes among `targets` that would get text redact.js masks, as [{ id, host }].
+export function secretRemotePanes(targets, text) {
+  return targets.filter((t) => needsWarning(text, t.host)).map((t) => ({ id: t.id, host: t.host }));
 }
 
-// "[MAC] pane 3" / "[MAC] panes 3, 5", for messages and log lines.
+// The same as pane ids only (the stage 11 name; any remote host counts since stage 12).
+export function secretMacPanes(targets, text) {
+  return secretRemotePanes(targets, text).map((t) => t.id);
+}
+
+// "[VPS] pane 4" / "[MAC] panes 3, 5" / "[MAC] pane 3, [VPS] pane 4", for messages and log lines.
+// list: [{ id, host }]; labelOf(host id) -> label (hosts.js hostLabel without a list by default).
+export function remotePanesText(list, labelOf = (h) => hostLabel(null, h)) {
+  const groups = new Map();
+  for (const t of list) {
+    const label = labelOf(t.host);
+    if (!groups.has(label)) groups.set(label, []);
+    groups.get(label).push(t.id);
+  }
+  return [...groups].map(([label, ids]) => `[${label}] ${ids.length === 1 ? 'pane' : 'panes'} ${ids.join(', ')}`).join(', ');
+}
+
+// What a `sent` reply carries about them: [{ pane, label }] (labels only, never a host detail).
+export const remoteList = (list, labelOf = (h) => hostLabel(null, h)) => list.map((t) => ({ pane: t.id, label: labelOf(t.host) }));
+
+// "[MAC] pane 3" / "[MAC] panes 3, 5" (stage 9 / 11; kept for callers that only know Mac ids).
 export function macPanesText(ids) {
   return ids.length === 1 ? `[MAC] pane ${ids[0]}` : `[MAC] panes ${ids.join(', ')}`;
 }

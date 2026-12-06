@@ -1,9 +1,11 @@
 // Pane registry. A pane is one process (a PTY) plus the metadata every client sees:
-//   id, host (pc | mac), workspace, workspaceType, profile, title,
+//   id, host (pc or a remote host id: mac, vm, vps, ...), workspace, workspaceType, profile, title,
 //   state (running | idle | needs_input | reconnecting | exited), cols, rows, pid, exitCode, target?.
-// A [MAC] pane is an ssh client; when ssh drops (exit 255) it reconnects in place (state reconnecting).
-// A [MAC] profile with persist: "tmux" runs inside the tmux session qmux-<id> on the Mac, so jobs
-// survive a drop; kill and close end that session, a hub shutdown leaves it running.
+// A remote pane ([MAC], and since stage 12 every hosts[] host) is an ssh client; when ssh drops
+// (exit 255) it reconnects in place (state reconnecting). A remote profile with persist: "tmux"
+// runs inside a tmux session on its host (qmux-<id> on the Mac, qmux-<host id>-<id> elsewhere), so
+// jobs survive a drop; kill and close end that session, a hub shutdown leaves it running.
+// A profile whose host is not a defined host is refused: it never falls back to the PC.
 // State rules (docs/DESIGN.md): output within idleMs = running; silence = idle;
 // a bell or an OSC 9 / OSC 777 notification = needs_input until the next input;
 // process gone = exited. Exited panes stay listed until a client closes them.
@@ -14,8 +16,10 @@ import os from 'node:os';
 import { Pty, clampSize } from './pty.js';
 import { Screen } from './screen.js';
 import { paneSshArgs, tmuxKillArgs, tmuxSessionName, checkPersist, findSsh, windowsCommandLine } from './remote.js';
+import { normaliseHosts, hostById, LOCAL_HOST_ID } from './hosts.js';
+import { remoteCwd } from './workspaces.js';
 
-// ssh exits with 255 when the connection fails or drops. A [MAC] pane then reconnects in place,
+// ssh exits with 255 when the connection fails or drops. A remote pane then reconnects in place,
 // keeping its id and scrollback, with a growing pause; it gives up after this many failed tries.
 // A try counts as failed unless ssh stayed up for LINK_STABLE_MS: output alone proves nothing,
 // since ConPTY writes its own start-up sequences and ssh prints its error before exiting.
@@ -26,7 +30,10 @@ export const LINK_STABLE_MS = 10_000;
 const MAX_OSC = 512;
 const CLEANUP_TIMEOUT_MS = 20_000;
 
-// Runs a short ssh command (no terminal) in the background; stops it if the Mac does not answer.
+// How notices in a remote pane name its host: "the Mac" as before stage 12, "[VPS]" elsewhere.
+const hostName = (host) => (host.id === 'mac' ? 'the Mac' : `[${host.label}]`);
+
+// Runs a short ssh command (no terminal) in the background; stops it if the host does not answer.
 function runSshDefault(exe, args) {
   const child = nodeSpawn(exe, args, { stdio: 'ignore', windowsHide: true });
   child.on('error', () => {});
@@ -86,12 +93,14 @@ export class SignalScanner {
 }
 
 export class PaneManager extends EventEmitter {
-  constructor({ profiles, workspaces, mac = null, spawnPty = (opts) => new Pty(opts), idleMs = 2000,
+  // hosts: the hub's host list (hosts.js records, pc first) or its registry. Without it the list is
+  // pc plus `mac` (the legacy config.mac block) when given, exactly as before stage 12.
+  constructor({ profiles, workspaces, mac = null, hosts = null, spawnPty = (opts) => new Pty(opts), idleMs = 2000,
     reconnectDelays = RECONNECT_DELAYS, runSsh = runSshDefault, stableMs = LINK_STABLE_MS }) {
     super();
     this.stableMs = stableMs;
     this.runSsh = runSsh;
-    this.mac = mac;
+    this.hosts = Array.isArray(hosts) ? hosts : hosts && Array.isArray(hosts.list) ? hosts.list : normaliseHosts({ mac }).hosts;
     this.reconnectDelays = reconnectDelays;
     this.profiles = profiles;
     this.workspaces = workspaces;
@@ -111,42 +120,52 @@ export class PaneManager extends EventEmitter {
 
   get(id) { return this.panes.get(Number(id)); }
 
-  // target (bugbounty workspaces only, chosen by the hub): { name, maxRPS, pcDir, macDir }.
-  // The pane then opens in the target's folder (PC) or its session-less recon folder (Mac),
-  // with QMUX_TARGET and QMUX_MAX_RPS set. Nothing from the PC folder goes to the Mac.
+  // target (bugbounty workspaces only, chosen by the hub): { name, maxRPS, pcDir, macDir, hostDirs? }.
+  // The pane then opens in the target's folder (PC) or its session-less recon folder on its remote
+  // host (macDir on the mac host, hostDirs[<host id>] on a host with a targetsDir), with QMUX_TARGET
+  // and QMUX_MAX_RPS set. Nothing from the PC folder goes to a remote host.
   // popup (stage 11, display-popup): the pane carries popup: true and is never placed in a window.
   spawn({ profile, workspace, cols, rows, target = null, popup = false }) {
     const prof = Object.hasOwn(this.profiles, profile) ? this.profiles[profile] : null;
     if (!prof) throw new Error(`unknown profile: ${profile}`);
-    // Never let a profile meant for another host run on the PC: hosts other than pc and mac get
-    // their pane runtime in stage 12.2 (hosts.js); until then such a profile is refused.
-    if (prof.host !== undefined && prof.host !== 'pc' && prof.host !== 'mac') throw new Error(`profile ${profile}: host ${String(prof.host).slice(0, 40)} cannot start panes yet`);
+    // Never let a profile meant for another host run on the PC: its host must be a defined host.
+    const hostId = prof.host === undefined ? LOCAL_HOST_ID : prof.host;
+    const host = hostById(this.hosts, hostId);
+    if (!host) throw new Error(`profile ${profile}: host ${JSON.stringify(String(hostId).slice(0, 40))} is not defined (pc, or an id from hosts[] / config.mac)`);
     const ws = Object.hasOwn(this.workspaces, workspace) ? this.workspaces[workspace] : null;
     if (!ws) throw new Error(`unknown workspace: ${workspace}`);
     if (cols === undefined || rows === undefined) throw new Error('cols and rows are required');
     const [c, r] = clampSize(cols, rows);
 
+    const remote = host.kind === 'remote';
+    const persist = remote ? checkPersist(prof.persist) : null;
     const id = this.nextId++;
     const info = {
-      id, host: prof.host === 'mac' ? 'mac' : 'pc', workspace, workspaceType: ws.type,
+      id, host: host.id, workspace, workspaceType: ws.type,
       profile, title: prof.label || profile, state: 'running', cols: c, rows: r, pid: null, exitCode: null,
     };
-    const remote = info.host === 'mac';
-    const session = remote && checkPersist(prof.persist) === 'tmux' ? tmuxSessionName(id) : undefined;
+    const session = persist === 'tmux' ? tmuxSessionName(id, host.id) : undefined;
     if (session) info.session = session;
     if (popup === true) info.popup = true;
     const vars = target ? { QMUX_TARGET: target.name, QMUX_MAX_RPS: String(target.maxRPS) } : null;
     if (target) info.target = target.name;
-    const launch = remote
-      ? {
-        command: windowsCommandLine(findSsh(this.mac || {}), paneSshArgs(this.mac, {
+    let launch;
+    if (remote) {
+      // A target's recon folder on this host, if the host has one; else the workspace's folder.
+      const targetDir = !target ? undefined
+        : target.hostDirs && Object.hasOwn(target.hostDirs, host.id) ? target.hostDirs[host.id]
+          : host.id === 'mac' ? target.macDir : undefined;
+      launch = {
+        command: windowsCommandLine(findSsh(host), paneSshArgs(host, {
           remote: prof.remote, session,
-          macCwd: target ? target.macDir : ws.macCwd, mkdir: Boolean(target), env: vars || undefined,
+          macCwd: targetDir !== undefined ? targetDir : remoteCwd(ws, host.id), mkdir: targetDir !== undefined, env: vars || undefined,
         })),
         cwd: os.homedir(),
-      }
-      : { command: prof.command, cwd: resolveCwd(target ? target.pcDir : ws.cwd), env: vars ? { ...process.env, ...vars } : undefined };
-    const pane = { info, launch, remote, session, pty: null, screen: null, scanner: new SignalScanner(), idleTimer: null,
+      };
+    } else {
+      launch = { command: prof.command, cwd: resolveCwd(target ? target.pcDir : ws.cwd), env: vars ? { ...process.env, ...vars } : undefined };
+    }
+    const pane = { info, launch, remote, host, session, pty: null, screen: null, scanner: new SignalScanner(), idleTimer: null,
       stopping: false, failures: 0, retryTimer: null, sessionEnded: false };
     pane.screen = new Screen(c, r, (reply) => { if (pane.pty && info.state !== 'exited' && info.state !== 'reconnecting') pane.pty.write(reply); });
     this.panes.set(id, pane);
@@ -186,18 +205,18 @@ export class PaneManager extends EventEmitter {
         const delay = this.reconnectDelays[Math.min(pane.failures, this.reconnectDelays.length - 1)];
         info.state = 'reconnecting';
         info.reconnects = (info.reconnects || 0) + 1;
-        this._notice(pane, `link to the Mac lost (ssh exit 255); reconnecting in ${Math.round(delay / 1000)} s`);
+        this._notice(pane, `link to ${hostName(pane.host)} lost (ssh exit 255); reconnecting in ${Math.round(delay / 1000)} s`);
         this._update(pane);
         pane.retryTimer = setTimeout(() => {
           pane.retryTimer = null;
           if (pane.stopping || !this.panes.has(info.id)) return;
-          this._notice(pane, 'reconnecting to the Mac');
+          this._notice(pane, `reconnecting to ${hostName(pane.host)}`);
           this._start(pane);
         }, delay);
         pane.retryTimer.unref?.();
         return;
       }
-      this._notice(pane, `giving up after ${pane.failures} failed connections; check ssh to the Mac and open a new pane`);
+      this._notice(pane, `giving up after ${pane.failures} failed connections; check ssh to ${hostName(pane.host)} and open a new pane`);
     }
     info.state = 'exited';
     this._update(pane);
@@ -233,11 +252,11 @@ export class PaneManager extends EventEmitter {
     return true;
   }
 
-  // Ends a persistent pane's tmux session on the Mac (once). Only on a deliberate kill or close.
+  // Ends a persistent pane's tmux session on its host (once). Only on a deliberate kill or close.
   _endSession(pane) {
     if (!pane.session || pane.sessionEnded) return;
     pane.sessionEnded = true;
-    try { this.runSsh(findSsh(this.mac || {}), tmuxKillArgs(this.mac, pane.session)); } catch {}
+    try { this.runSsh(findSsh(pane.host), tmuxKillArgs(pane.host, pane.session)); } catch {}
   }
 
   kill(id) {

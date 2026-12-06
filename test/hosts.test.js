@@ -177,13 +177,15 @@ test('hosts: profileHostProblems names profiles whose host is not defined', () =
   assert.deepEqual(profileHostProblems(undefined, hosts), []);
 });
 
-test('panes: a profile for a host other than pc / mac is refused, never run on the PC', () => {
+// Stage 12.2 replaced the 12.1 "cannot start panes yet" guard: a profile whose host is not defined
+// is refused (and never runs on the PC); a defined remote host runs it over ssh (hosts-runtime tests).
+test('panes: a profile for an undefined host is refused, never run on the PC', () => {
   const spawned = [];
   const pm = new PaneManager({
     profiles: { v: { host: 'vps', label: 'vps', remote: 'bash -l', command: 'cmd.exe' } },
     workspaces: { home: { type: 'general', cwd: '~' } }, spawnPty: (o) => { spawned.push(o); return new EventEmitter(); },
   });
-  assert.throws(() => pm.spawn({ profile: 'v', workspace: 'home', cols: 80, rows: 24 }), /host vps cannot start panes yet/);
+  assert.throws(() => pm.spawn({ profile: 'v', workspace: 'home', cols: 80, rows: 24 }), /profile v: host "vps" is not defined/);
   assert.equal(spawned.length, 0);
 });
 
@@ -280,17 +282,34 @@ test('hub: hosts[] plus config.mac -> hello.hosts lists pc, mac, vm, vps with no
   await withHub({
     mac: { target: 'mac' },
     hosts: [VM, VPS],
-    profiles: { sh: { host: 'pc', label: 'sh', command: 'x' }, v: { host: 'vps', label: 'vps', remote: 'bash -l' }, q: { host: 'nowhere', label: 'q', command: 'x' } },
-  }, async ({ hello, logs, c }) => {
+    profiles: { sh: { host: 'pc', label: 'sh', command: 'x' }, v: { host: 'vps', label: 'vps', remote: 'bash -l' } },
+  }, async ({ hello, logs, ptys, c }) => {
     assert.deepEqual(hello.hosts.map((h) => `${h.id}:${h.label}:${h.color}:${h.kind}`), ['pc:PC:blue:local', 'mac:MAC:violet:remote', 'vm:VM:amber:remote', 'vps:VPS:rose:remote']);
     const json = JSON.stringify(hello);
     for (const leak of ['vps.example', 'vm-box', '2222', 'qmux_vps', '~/recon', 'identityFile', 'targetsDir']) assert.ok(!json.includes(leak), leak);
-    assert.ok(logs.some((l) => /profile "q": host "nowhere" is not defined/.test(l)), logs.join('\n'));
-    // A [VPS] profile cannot start a pane before stage 12.2, and never falls back to the PC.
+    assert.deepEqual(logs.filter((l) => l.startsWith('hosts:')), []);
+    // Stage 12.2: a [VPS] profile starts its pane over ssh (12.1 refused it with "cannot start panes yet").
     c.send({ t: 'spawn', profile: 'v', workspace: 'home', cols: 80, rows: 24 });
-    const err = await c.waitFor((m) => m.t === 'error');
-    assert.match(err.message, /cannot start panes yet/);
+    const sp = await c.waitFor((m) => m.t === 'spawned');
+    assert.equal(sp.pane.host, 'vps');
+    assert.ok(/-- user@vps\.example /.test(ptys.at(-1).opts.command), ptys.at(-1).opts.command);
+    assert.ok(!JSON.stringify(sp).includes('vps.example'));
   });
+});
+
+// Stage 12.2: an undefined profile host was only logged in 12.1; now it stops the hub.
+test('hub: a profile whose host is not defined stops the hub at start with a clear message', () => {
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qmux-s12prof-'));
+  try {
+    assert.throws(() => startHub({ port, open: false, runDir, env: {}, config: { probes: false, burp: false, hosts: [VM],
+      profiles: { q: { host: 'nowhere', label: 'q', command: 'x' } } } }), /config: profile "q": host "nowhere" is not defined/);
+    // A mac profile without config.mac or a hosts[] mac entry is refused the same way.
+    assert.throws(() => startHub({ port, open: false, runDir, env: {}, config: { probes: false, burp: false,
+      profiles: { z: { host: 'mac', label: 'zsh', remote: 'zsh -l' } } } }), /profile "z": host "mac" is not defined/);
+  } finally {
+    fs.rmSync(runDir, { recursive: true, force: true });
+  }
 });
 
 test('hub: a hosts[] mac entry wins over config.mac (warning logged) and keeps its own tunnel', async () => {

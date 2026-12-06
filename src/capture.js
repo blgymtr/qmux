@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { redactText, MASK } from './redact.js';
 import { maskKeyBlocks } from './gitdiff.js';
+import { hostLabel } from './hosts.js';
 
 export const CAPTURE_LINES = 2000;
 
@@ -52,11 +53,13 @@ export function captureName(id, now = new Date()) {
 }
 
 // The file body: a short header, then the pane text. Everything goes through redactText.
-export function captureBody({ info, target, text, now = new Date() }) {
+// label: the pane's host label (stage 12, from the hub's host list); without it the host id in
+// upper case, which is the default label of a hosts[] entry.
+export function captureBody({ info, target, text, label, now = new Date() }) {
   const head = [
     '# qmux pane capture (redacted)',
     `# time: ${now.toISOString()}`,
-    `# pane: ${info.id} [${info.host === 'mac' ? 'MAC' : 'PC'}] ${info.title} - ${info.profile} in ${info.workspace} (${info.workspaceType})`,
+    `# pane: ${info.id} [${label || hostLabel(null, info.host)}] ${info.title} - ${info.profile} in ${info.workspace} (${info.workspaceType})`,
     `# target: ${target || '-'}`,
     '',
   ];

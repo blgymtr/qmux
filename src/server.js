@@ -24,8 +24,8 @@ import { SignalBoard, loadSignalLib } from './signals.js';
 import { CAPTURE_LINES, captureBody, writeCapture, previewText, PREVIEW_CONTEXT, PREVIEW_GAP_MS } from './capture.js';
 import { syncShortlist } from './handoff.js';
 import { gitStatus, gitDiff, publicStatus, workspaceDir } from './gitdiff.js';
-import { checkNewWorkspace, loadRuntime, saveRuntime, WS_NAME } from './workspaces.js';
-import { SEND_MAX, maskForMac, sendBytes, sendTargets, secretMacPanes, macPanesText } from './sendpane.js';
+import { checkNewWorkspace, checkHostCwds, loadRuntime, saveRuntime, WS_NAME } from './workspaces.js';
+import { SEND_MAX, maskForRemote, sendBytes, sendTargets, secretRemotePanes, remotePanesText, remoteList } from './sendpane.js';
 import { emptyLayout, sanitizeLayout, removePane, syncTargets } from '../public/layout.js';
 import { execute, runLine, sourceText, defaultOptions, commandNames } from './commands.js';
 import { BufferRing, BufferError, pastePlan } from './buffers.js';
@@ -122,11 +122,20 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   const url = `http://${BIND}:${port}/?t=${token}`;
   const tailscaleUrl = tailscale ? `http://${tailscale}:${port}/?t=${token}` : null;
   // Hosts (stage 12, hosts.js): pc plus config.hosts[] and / or the legacy config.mac. A bad hosts[]
-  // entry stops the hub here. macHost is the record every Mac feature gets (panes, tunnel, shortlist);
-  // for a mac-only config it carries exactly the fields of config.mac. hello sends publicHosts() only.
+  // entry, a profile whose host is not defined, or a bad workspace hostCwds stops the hub here.
+  // Every remote host runs panes over ssh (panes.js). macHost is the record the Mac-only features
+  // get (shortlist, the bugbounty recon folder); for a mac-only config it carries exactly the
+  // fields of config.mac. hello sends publicHosts() only.
   const hosts = hostRegistry(config);
   for (const w of hosts.warnings) log(`hosts: ${w}`);
-  for (const p of profileHostProblems(config.profiles, hosts.list)) log(`hosts: ${p}`);
+  const hostProblems = profileHostProblems(config.profiles, hosts.list);
+  if (hostProblems.length) throw new Error(`config: ${hostProblems.join('; ')}`);
+  const remoteIds = hosts.list.filter((h) => h.kind === 'remote').map((h) => h.id);
+  for (const [name, w] of Object.entries(config.workspaces || {})) {
+    const why = w && typeof w === 'object' ? checkHostCwds(w.hostCwds, remoteIds) : null;
+    if (why) throw new Error(`config: workspace ${JSON.stringify(String(name).slice(0, 32))}: ${why}`);
+  }
+  const labelOf = (id) => hosts.label(id);
   const macHost = hosts.hostById('mac');
   const macTargetsDir = () => (macHost && macHost.targetsDir) || dirs.macTargetsDir;
   // Reverse tunnel to the Mac (tunnel: true), so the Mac's own 127.0.0.1:<port> reaches the hub.
@@ -137,10 +146,10 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   // config.json's workspaces plus the runtime ones from run/workspaces.json (stage 9). One object,
   // shared with the PaneManager, so a workspace added at run time can open panes at once.
   const configWs = config.workspaces || {};
-  const runtimeWs = loadRuntime(runDir, configWs, log);
+  const runtimeWs = loadRuntime(runDir, configWs, log, remoteIds);
   const workspaces = { ...configWs, ...runtimeWs };
   const wsCatalog = () => Object.entries(workspaces).map(([id, w]) => ({ id, type: w.type, ...(Object.hasOwn(runtimeWs, id) ? { runtime: true } : {}) }));
-  const panes = new PaneManager({ profiles: config.profiles || {}, workspaces, mac: macHost, ...(spawnPty ? { spawnPty } : {}) });
+  const panes = new PaneManager({ profiles: config.profiles || {}, workspaces, hosts: hosts.list, ...(spawnPty ? { spawnPty } : {}) });
 
   // Targets (stage 6): cyber-base's targets folder, its scope matcher, the active target kept in
   // the run dir, and loopback status probes for the top bar. Folder paths never leave the hub.
@@ -183,7 +192,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
 
   if (monitor) monitor.on('change', (status) => broadcast({ t: 'status', status }));
 
-  // Signals (stage 8): bugbounty panes ([PC] and [MAC]) and BOLA diff hits, masked in signals.js and
+  // Signals (stage 8): bugbounty panes ([PC] and every remote host) and BOLA diff hits, masked in signals.js and
   // checked again by the interlock on the way out. General panes never feed the board.
   const signalLib = loadSignalLib(dirs.cyberBaseDir);
   const signals = new SignalBoard({ lib: signalLib.lib, target: activeTarget });
@@ -417,7 +426,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     return new Promise((resolve) => panes.plainText(info.id, CAPTURE_LINES, (text) => {
       try {
         const now = new Date();
-        const file = writeCapture(dest, info, captureBody({ info, target: dest.target, text, now }), now);
+        const file = writeCapture(dest, info, captureBody({ info, target: dest.target, text, label: labelOf(info.host), now }), now);
         resolve({ ok: true, pane: info.id, file });
       } catch (err) {
         log(`capture of pane ${info.id} failed: ${err.message}`);
@@ -455,6 +464,18 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     let n = 1;
     for (const t of targets.slice(1)) if (panes.input(t.id, bytesFor(t))) n++;
     return n;
+  }
+
+  // The `sent` answer when a send or paste would carry a secret into remote panes: the aimed pane's
+  // host id and label, `remote` [{ pane, label }] for every remote pane the secret would reach and,
+  // for a synchronized window, `synced` plus `mac` (the stage 11 name, kept for older pages: the
+  // pane ids of `remote`, whatever their host). Labels only, never a host's connection detail.
+  function secretWarn(pane, targets, secret, extra) {
+    return {
+      ok: false, warn: 'secret', host: pane.info.host, label: labelOf(pane.info.host), ...extra,
+      remote: remoteList(secret, labelOf),
+      ...(targets.length > 1 ? { mac: secret.map((t) => t.id), synced: targets.length } : {}),
+    };
   }
 
   const cmdCtx = {
@@ -495,19 +516,28 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     },
     pipes,
     alerts: () => alerts,
+    hostLabel: labelOf, // [PC], [MAC], [VPS] ... in list-panes, choose-tree and secret messages
     log,
   };
 
   // New panes in a bugbounty workspace open under the active target; other workspaces never do.
+  // Remote recon folders: macDir on the mac host (as before stage 12), and hostDirs[<id>] on any
+  // other remote host that has a targetsDir in hosts[] (without one, its panes open in the
+  // workspace's folder for that host).
   function spawnTarget(workspace) {
     const ws = Object.hasOwn(workspaces, workspace) ? workspaces[workspace] : null;
     if (!ws || ws.type !== 'bugbounty' || !activeTarget) return null;
     const info = readTarget(dirs.targetsDir, activeTarget, scope.lib);
     if (!info) throw new Error(`active target ${activeTarget} is gone from the targets folder; pick another`);
+    const hostDirs = {};
+    for (const h of hosts.list) {
+      if (h.kind === 'remote' && h.id !== 'mac' && h.targetsDir) hostDirs[h.id] = `${h.targetsDir.replace(/\/+$/, '')}/${info.name}`;
+    }
     return {
       name: info.name, maxRPS: info.rules.maxRPS,
       pcDir: path.join(dirs.targetsDir, info.name),
       macDir: `${macTargetsDir().replace(/\/+$/, '')}/${info.name}`,
+      hostDirs,
     };
   }
 
@@ -644,7 +674,8 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         return;
       case 'send-to-pane': {
         // Stage 9: text from one pane (or the send box) to another. No Enter unless execute is set.
-        // A secret bound for a [MAC] pane needs the sender's answer first: mode 'masked' or 'raw'.
+        // A secret bound for a remote pane ([MAC], [VM], [VPS], ...) needs the sender's answer
+        // first: mode 'masked' or 'raw'.
         const id = Number(msg.pane);
         const pane = panes.get(id);
         const sent = (obj) => reply({ t: 'sent', pane: Number.isInteger(id) ? id : null, ...obj });
@@ -655,18 +686,19 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         if (!text) { sent({ ok: false, error: 'nothing to send' }); return; }
         if (text.length > SEND_MAX) { sent({ ok: false, error: `too long (at most ${SEND_MAX} characters)` }); return; }
         const execute = msg.execute === true;
-        // A synchronized window (stage 11): every live pane of it gets the text, and the [MAC]
-        // secret rule covers each [MAC] pane reached. 'masked' masks for [MAC] panes only.
+        // A synchronized window (stage 11): every live pane of it gets the text, and the remote
+        // secret rule covers each remote pane reached. 'masked' masks for remote panes only.
         const targets = sendTargets(layout, id, infoOf);
-        const mac = secretMacPanes(targets, text);
-        if (mac.length) {
+        const secret = secretRemotePanes(targets, text);
+        const masked = new Set(secret.map((t) => t.id));
+        if (secret.length) {
           if (msg.mode !== 'masked' && msg.mode !== 'raw') {
-            sent({ ok: false, warn: 'secret', host: pane.info.host, execute, ...(targets.length > 1 ? { mac, synced: targets.length } : {}) });
+            sent(secretWarn(pane, targets, secret, { execute }));
             return;
           }
-          if (msg.mode === 'raw') log(`send-to-pane: unmasked text sent to ${macPanesText(mac)} on request`);
+          if (msg.mode === 'raw') log(`send-to-pane: unmasked text sent to ${remotePanesText(secret, labelOf)} on request`);
         }
-        const textFor = (t) => (msg.mode === 'masked' && mac.includes(t.id) ? maskForMac(text) : text);
+        const textFor = (t) => (msg.mode === 'masked' && masked.has(t.id) ? maskForRemote(text) : text);
         const n = writeAll(targets, (t) => sendBytes(textFor(t), { execute, bracketed: panes.bracketedPaste(t.id) }));
         sent(n ? { ok: true, chars: textFor(targets[0]).length, execute, host: pane.info.host, ...(targets.length > 1 ? { synced: n } : {}) } : { ok: false, error: `pane ${id} does not take input` });
         return;
@@ -685,7 +717,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       }
       case 'buffer-paste': {
         // Stage 11: Ctrl+B ] (newest) and choose-buffer's Enter (by name). Written like send-to-pane
-        // (no Enter); a buffer with a secret for a [MAC] pane waits for mode 'masked' or 'raw'.
+        // (no Enter); a buffer with a secret for a remote pane waits for mode 'masked' or 'raw'.
         const id = Number(msg.pane);
         const pane = panes.get(id);
         const sent = (obj) => reply({ t: 'sent', pane: Number.isInteger(id) ? id : null, ...obj });
@@ -700,10 +732,10 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
         const plan = plans.get(id);
         const many = targets.length > 1;
         if (!plan.ok && !plan.warn) { sent({ ok: false, error: plan.error }); return; }
-        const mac = [...plans].filter(([, x]) => x.warn).map(([k]) => k);
-        if (mac.length) { sent({ ok: false, warn: 'secret', host: pane.info.host, execute: false, buffer: plan.name, ...(many ? { mac, synced: targets.length } : {}) }); return; }
-        const raw = [...plans].filter(([, x]) => x.raw).map(([k]) => k);
-        if (raw.length) log(`paste-buffer: unmasked ${plan.name} pasted into ${macPanesText(raw)} on request`);
+        const warned = targets.filter((t) => plans.get(t.id).warn);
+        if (warned.length) { sent(secretWarn(pane, targets, warned, { execute: false, buffer: plan.name })); return; }
+        const raw = targets.filter((t) => plans.get(t.id).raw);
+        if (raw.length) log(`paste-buffer: unmasked ${plan.name} pasted into ${remotePanesText(raw, labelOf)} on request`);
         const n = writeAll(targets, (t) => plans.get(t.id).bytes);
         if (n && msg.delete === true) buffers.delete(plan.name);
         sent(n ? { ok: true, chars: plan.chars, execute: false, host: pane.info.host, buffer: plan.name, ...(many ? { synced: n } : {}) } : { ok: false, error: `pane ${id} does not take input` });
@@ -711,7 +743,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       }
       case 'workspace-add': {
         // + Workspace (stage 9): saved to run/workspaces.json, never config.json. Folders stay here.
-        const r = checkNewWorkspace(msg, workspaces);
+        const r = checkNewWorkspace(msg, workspaces, remoteIds);
         if (!r.ok) { reply({ t: 'wsresult', action: 'add', ok: false, error: r.why }); return; }
         runtimeWs[r.name] = r.ws;
         try { saveRuntime(runDir, runtimeWs); } catch (err) {

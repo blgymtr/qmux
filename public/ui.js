@@ -149,8 +149,11 @@ export function resizeRequest(proposed, info, pending) {
   return { cols: proposed.cols, rows: proposed.rows };
 }
 
+// A pane's host tag. Stage 12.2: any remote host id shows as its id in upper case (vps -> VPS), so a
+// [VPS] pane is never tagged [PC]; stage 12.3 takes the labels and colours from hello.hosts.
 export function hostTag(host) {
-  return host === 'mac' ? 'MAC' : 'PC';
+  if (host === 'mac') return 'MAC';
+  return typeof host === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(host) ? host.toUpperCase().slice(0, 8) : 'PC';
 }
 
 // synchronize-panes (stage 11): the badge for a window, or null when it is not synchronized.

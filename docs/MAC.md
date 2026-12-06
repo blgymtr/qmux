@@ -23,6 +23,13 @@ Since stage 12 the Mac can also be written as a `hosts[]` entry with `"id": "mac
 `tunnel`, optional `port`, `identityFile`, `targetsDir`); the `mac` block keeps working unchanged.
 When both are given the `hosts[]` entry wins. See the Hosts section of the [README](../README.md#hosts).
 
+Other ssh hosts (`[VM]`, `[VPS]`, ...) work like the Mac for panes: the same key-only ssh options,
+in-place reconnect, `persist: "tmux"` (session `qmux-<host id>-<pane id>` there; the Mac keeps
+`qmux-<pane id>`), per-workspace folders through `hostCwds`, and the same secret rule for anything
+qmux writes into their panes. The setup steps below (an alias in `~/.ssh/config`, a key, the host in
+`known_hosts`, password login off, optional tmux) apply to each of them; the reverse tunnel and the
+shortlist hand-off stay Mac-only.
+
 ## First setup
 
 Do the steps in this order: key login must work before password login is switched off.

@@ -1221,7 +1221,7 @@ function closePopup() {
 // ---------------------------------------------------------------- paste buffers (stage 11)
 // The hub keeps them (memory only); this page knows names, sizes and a masked first line.
 
-// Ctrl+B ] (newest) or choose-buffer's Enter (by name). The hub writes the text; a [MAC] pane
+// Ctrl+B ] (newest) or choose-buffer's Enter (by name). The hub writes the text; a remote pane
 // with a secret in the buffer answers warn: 'secret' and confirmSecretSend asks first.
 function pasteBuffer(paneId, name) {
   if (paneId === null || paneId === undefined || !state.panes.get(paneId)) { flash('no pane to paste into'); return; }
@@ -1499,7 +1499,7 @@ function openSendSheet(fromId) {
   exec.checked = false;
   const lab = el('label');
   lab.append(exec, 'Execute (press Enter after the text)');
-  const note = el('p', '', 'Without Execute the text waits at the prompt. A [MAC] target is checked for secrets first.');
+  const note = el('p', '', 'Without Execute the text waits at the prompt. A remote target ([MAC], [VPS], ...) is checked for secrets first.');
   const go = el('button', 'primary', 'Send');
   go.type = 'button';
   go.addEventListener('click', () => {
@@ -1521,7 +1521,8 @@ function openSendSheet(fromId) {
   (text.value ? sel : text).focus();
 }
 
-// The hub found a secret in text bound for a [MAC] pane (send-to-pane, or a paste buffer): ask
+// The hub found a secret in text bound for a remote pane ([MAC], [VM], [VPS], ...; send-to-pane,
+// or a paste buffer): ask
 // before anything leaves the PC, then send the same message again with the chosen mode.
 function confirmSecretSend(msg) {
   const p = state.sendPending;
@@ -1539,14 +1540,20 @@ function confirmSecretSend(msg) {
   cancel.addEventListener('click', () => { state.sendPending = null; hideSheet(); });
   const actions = el('div', 'actions');
   actions.append(masked, raw, cancel);
-  // A synchronized window (stage 11): the send reaches every pane of it; name each [MAC] pane.
-  const mac = Array.isArray(msg.mac) ? msg.mac.filter(Number.isInteger) : [];
+  // The remote panes the secret would reach, with their real host labels (stage 12: `remote`
+  // [{ pane, label }]; an older hub sends only `mac` ids). A synchronized window (stage 11) names
+  // each of them.
+  const remote = Array.isArray(msg.remote)
+    ? msg.remote.filter((r) => r && Number.isInteger(r.pane) && typeof r.label === 'string')
+    : (Array.isArray(msg.mac) ? msg.mac.filter(Number.isInteger) : []).map((pane) => ({ pane, label: 'MAC' }));
+  const label = typeof msg.label === 'string' ? msg.label : (remote[0] && remote[0].label) || 'MAC';
   const where = msg.synced > 1
-    ? `pane ${msg.pane} and the other panes of its synchronized window (${msg.synced} panes; [MAC]: ${mac.map((id) => `pane ${id}`).join(', ') || '-'})`
-    : `pane ${msg.pane} [MAC]`;
+    ? `pane ${msg.pane} and the other panes of its synchronized window (${msg.synced} panes; remote: ${remote.map((r) => `[${r.label}] pane ${r.pane}`).join(', ') || '-'})`
+    : `pane ${msg.pane} [${label}]`;
+  const labels = [...new Set(remote.map((r) => `[${r.label}]`))].join(' ') || '[remote]';
   showSheet([el('h2', '', 'secret in the text'),
     el('p', 'warn', `${p.t === 'buffer-paste' ? `Paste buffer ${msg.buffer || ''}` : 'The text'} for ${where} holds something redact.js masks (a token, key or secret header).`),
-    el('p', '', `Secrets stay on the PC by default. "Send masked" replaces them with ****${msg.synced > 1 ? ' in the [MAC] panes; [PC] panes get the text as is' : ''}.`), actions]);
+    el('p', '', `Secrets stay on the PC by default. "Send masked" replaces them with ****${msg.synced > 1 ? ` in the ${labels} panes; [PC] panes get the text as is` : ''}.`), actions]);
   masked.focus();
 }
 

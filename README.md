@@ -91,9 +91,38 @@ Compatibility with the `mac` block (still the shipped default):
 - `hosts` with a `mac` entry: that entry wins and `config.mac` is ignored as a whole (the hub logs
   `config.mac is ignored`); its `targetsDir` falls back to `macTargetsDir`.
 
-The `mac` block itself is carried over as it is and checked where it is used, as before. Today
-`[PC]` and `[MAC]` panes run; a profile for another host is listed but refused when started (never
-run on the PC), and a profile whose `host` is not defined is logged at start.
+The `mac` block itself is carried over as it is and checked where it is used, as before.
+
+### Remote hosts at run time (stage 12)
+
+- **Every remote host runs panes.** A profile's `host` names `pc` or any host id (`"host": "vps"`);
+  its pane is an ssh terminal on that host, built from the same fixed options plus that host's
+  `-p` / `-i`. A profile whose `host` is not defined stops the hub at start (`config: profile "x":
+  host "y" is not defined`) and is refused at pane start too: it never falls back to the PC.
+- **Reconnect** works for every remote host exactly as for `[MAC]`: ssh exit 255 keeps the pane, its
+  id and scrollback, shows `[qmux] link to [VPS] lost ... reconnecting` (`the Mac` for the mac
+  host) and tries again with a growing pause; it gives up after 12 failed tries.
+- **`persist: "tmux"`** works on every remote host. The session is `qmux-<pane id>` on the mac host
+  (unchanged) and `qmux-<host id>-<pane id>` elsewhere (`qmux-vps-4`); kill and close end it, a hub
+  shutdown leaves it running. Without tmux on the host the plain program runs.
+- **Workspace folders per host:** a workspace may carry `hostCwds`, `{ "<host id>": "<folder>" }`
+  (`~`, `~/...` or `/...`, letters, digits, space `. _ - /`, no `..`), checked at start (a bad one
+  stops the hub) and in `run/workspaces.json`. The mac host falls back to `macCwd`; a host without
+  an entry starts in the login folder.
+
+```json
+"workspaces": {
+  "home": { "type": "general", "cwd": "~", "macCwd": "~", "hostCwds": { "vps": "~/work", "vm": "/srv/lab" } }
+}
+```
+
+- **Bugbounty target folders:** the mac host keeps `macTargetsDir/<target>` (or its `targetsDir`);
+  another host with a `targetsDir` gets `<targetsDir>/<target>` (created first), a host without one
+  opens its pane in the workspace folder. `QMUX_TARGET` / `QMUX_MAX_RPS` are set on every host. The
+  shortlist hand-off and the reverse tunnel stay with the mac host.
+- **The remote secret rule covers every remote host** (below): send-to-pane, `send-keys`,
+  `paste-buffer`, `Ctrl+B ]` / `Ctrl+B #` pastes and synchronized windows, with the real label in
+  every message (`pane 4 is [VPS] and the text holds a secret ...`).
 
 ## Using it
 
@@ -113,10 +142,12 @@ Windows and splits are shared: a split made on the PC shows up on the Mac.
   `tokens.json`, `headers.json`, keys) never show their diff. A folder that is not a repository says so.
 - **+ Workspace** (under the workspace list) adds a `general` or `bugbounty` workspace with a PC
   folder that must exist and an optional Mac folder. It is saved in `run/workspaces.json`, never in
-  `config.json`; `x` next to it removes it once its panes are closed.
+  `config.json`; `x` next to it removes it once its panes are closed. (The `workspace-add` message
+  also takes `hostCwds` for defined remote hosts, checked like config.json's.)
 - **Send to pane** (arrow button in a pane head) sends the selection or typed text to another pane.
-  `Execute` is off by default: the text waits at the prompt and no line runs. Text for a `[MAC]` pane
-  that holds a token or secret header asks first: Send masked, Send as is, or Cancel.
+  `Execute` is off by default: the text waits at the prompt and no line runs. Text for a pane on any
+  remote host (`[MAC]`, `[VM]`, `[VPS]`, ...; every host but `[PC]`) that holds a token or secret
+  header asks first: Send masked, Send as is, or Cancel. The question names the real host label.
 
 ### Bugbounty workspaces: target and scope bar
 
@@ -239,7 +270,7 @@ The page only ever gets a buffer's name, size, line count and its first line mas
 the text stays on the hub until a paste writes it into a pane. A paste works like send-to-pane:
 control characters are dropped, no Enter is pressed, and a multi-line buffer goes in as one bracketed
 paste when the program asked for it (else its lines are joined with spaces). A buffer that holds a
-secret goes into a `[MAC]` pane only after you pick **Send masked** or **Send as is** (or `Cancel`),
+secret goes into a remote pane (`[MAC]`, `[VM]`, `[VPS]`, ...) only after you pick **Send masked** or **Send as is** (or `Cancel`),
 the same sheet as send-to-pane; the CLI and the prompt need `--mask` or `--raw`.
 
 #### Synchronized panes (`synchronize-panes`)
@@ -257,12 +288,13 @@ There is no default key (tmux has none either); bind one if you like, for exampl
 
 Typed keys are not scanned for secrets, the same as typing into a single pane. Text that qmux writes
 for you is: `send-keys`, `paste-buffer` (`Ctrl+B ]`, `Ctrl+B #` and the commands) and send-to-pane
-aimed at a pane of a synchronized window reach every live pane of it, and if any `[MAC]` pane among
-them would get text that `redact.js` masks, the whole send waits for one choice: **Send masked**,
-**Send as is** or **Cancel** in the page, `--mask` or `--raw` in the CLI and the prompt. Nothing is
-written to any pane before that choice. **Send masked** / `--mask` masks the text for the `[MAC]`
-panes only; the `[PC]` panes get it as is, the same as a single `[PC]` pane always does. **Send as is**
-/ `--raw` is logged on the hub with every `[MAC]` pane that got the unmasked text (never the text).
+aimed at a pane of a synchronized window reach every live pane of it, and if any remote pane (any
+host but `[PC]`) among them would get text that `redact.js` masks, the whole send waits for one
+choice: **Send masked**, **Send as is** or **Cancel** in the page, `--mask` or `--raw` in the CLI and
+the prompt. Nothing is written to any pane before that choice. **Send masked** / `--mask` masks the
+text for the remote panes only; the `[PC]` panes get it as is, the same as a single `[PC]` pane always
+does. **Send as is** / `--raw` is logged on the hub with every remote pane that got the unmasked text,
+by label (`[VPS] pane 4`, never the text). A `[PC]`+`[VPS]` window works the same way.
 
 #### Activity and silence (`monitor-activity`, `monitor-silence`)
 
@@ -336,7 +368,7 @@ argument like tmux's: an extra word is refused, an unknown profile too. One popu
   `list-panes` and `choose-tree` do not show it; `list-panes -a` lists it last, marked `(popup)`.
   Commands that move panes between windows (`split-window`, `select-pane`, `swap-pane`, `resize-pane`,
   `break-pane`, `join-pane`) refuse it; `send-keys`, `paste-buffer`, `capture-pane` and
-  `kill-pane -t <id>` work on it like on any pane, with the same `[MAC]` secret rule.
+  `kill-pane -t <id>` work on it like on any pane, with the same remote secret rule.
 
 ### Commands: `Ctrl+B :`, the `qmux` CLI and `qmux.conf`
 
@@ -407,11 +439,12 @@ Safety rules:
 - **Safe options only:** `prefix` (`C-<letter>`), `history-limit` (100-50000), `mouse` (`on` / `off`),
   `base-index` (0-9) and `escape-time` (0-5000). Anything else is refused.
 - **Bindings** use the prefix table only and must parse; a binding that holds a secret is refused.
-- **`send-keys`** to a `[MAC]` pane refuses text that `redact.js` would mask unless `--mask` (send it
-  masked) or `--raw` (send it as is, logged) is given.
+- **`send-keys`** to a remote pane (`[MAC]`, `[VM]`, `[VPS]`, ...) refuses text that `redact.js` would
+  mask unless `--mask` (send it masked) or `--raw` (send it as is, logged) is given; the error names
+  the label (`pane 4 is [VPS] and the text holds a secret ...`).
 - **`capture-pane`** without `-p` saves to disk like `Ctrl+Shift+S`; every answer is redacted.
 - **Paste buffers** never touch the disk (`save-buffer` and `load-buffer` are refused). `list-buffers`,
-  `show-buffer` and the page's list show masked text only. `paste-buffer` into a `[MAC]` pane refuses a
+  `show-buffer` and the page's list show masked text only. `paste-buffer` into a remote pane refuses a
   buffer `redact.js` would mask unless `--mask` or `--raw` (logged, without the text) is given.
   `set-buffer` lines are never saved in the prompt's history (`localStorage`), however the command
   word is quoted.
@@ -420,9 +453,9 @@ Safety rules:
   it never runs a command. Bad names and extra words are refused.
 - **Window options:** `synchronize-panes`, `monitor-activity` (`on` / `off`) and `monitor-silence`
   (0-86400 whole seconds) only; anything else is refused. In a synchronized
-  window `send-keys`, `paste-buffer` and send-to-pane apply the `[MAC]` rule above to every `[MAC]` pane
-  they reach: one secret for any of them refuses the whole send unless `--mask` (masked for `[MAC]`
-  panes, as is for `[PC]` panes) or `--raw` (logged with every `[MAC]` pane it reached) is given.
+  window `send-keys`, `paste-buffer` and send-to-pane apply the remote rule above to every remote pane
+  they reach: one secret for any of them refuses the whole send unless `--mask` (masked for remote
+  panes, as is for `[PC]` panes) or `--raw` (logged with every remote pane it reached) is given.
 - **The choose-tree preview** is built on the hub from the pane's screen rows only, masked
   (`redact.js` plus private keys, even one whose first line scrolled off), at most 8 kB, and at most one
   request per page every 150 ms. Unmasked text never reaches the page.
@@ -447,8 +480,8 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 | `src/server.js` | Hub entry point: HTTP, static files, WebSocket upgrade |
 | `src/security.js` | Token, `Host`/`Origin` checks, security headers |
 | `src/ws.js` | Minimal RFC 6455 WebSocket server |
-| `src/panes.js` | Pane registry: metadata, state rules, title and notification scanning, `[MAC]` reconnects |
-| `src/remote.js` | ssh command lines for `[MAC]` panes, tmux and the tunnel; transport bind rules |
+| `src/panes.js` | Pane registry: metadata, state rules, title and notification scanning, remote-host reconnects |
+| `src/remote.js` | ssh command lines for remote panes (every host), tmux sessions and the Mac tunnel; transport bind rules |
 | `src/hosts.js` | Hosts model: `pc` plus `hosts[]` / the legacy `mac` block, validation, the compatibility rule, ssh options per host, the browser-safe host list |
 | `src/tunnel.js` | Reverse-tunnel supervisor (`mac.tunnel`) |
 | `src/pty.js` | Node side of the ConPTY bridge |
@@ -464,7 +497,7 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 | `src/bola.js` | BOLA runner: cyber-base's `bola_diff.auditEndpoint` with the target's A/B tokens, kept on the hub |
 | `src/commands.js` | tmux command engine shared by `Ctrl+B :`, the CLI and `qmux.conf`: tokenizer, getopt, commands, safe options, bindings |
 | `src/cli.js` | `qmux <command>`: sends the words to the running hub (`POST /api/cmd`) and prints the answer |
-| `src/buffers.js` | Paste buffers: the in-memory ring (20, 64 kB each), masked previews, the `[MAC]` paste rule |
+| `src/buffers.js` | Paste buffers: the in-memory ring (20, 64 kB each), masked previews, the remote-host paste rule |
 | `src/redact.js` | Masks secret headers, cookies, JWTs and key formats in text that leaves a pane |
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
 | `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel; or `hosts`, see [Hosts](#hosts)), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`), workspaces (`general`, `bugbounty`, with `macCwd`), `cyberBaseDir`, `targetsDir`, `macTargetsDir`, `probes`, `burp`, `shortlist` |
@@ -495,8 +528,11 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
   would a terminal log and delete them when done.
 - Paste buffers live in the hub's memory only (20 buffers, 64 kB each, gone when the hub stops);
   lists, previews and `show-buffer` are masked, and `set-buffer` lines never enter the prompt history.
-- Pastes and sends into a `[MAC]` pane that would carry a secret need an explicit choice (masked / as
-  is / cancel; `--mask` / `--raw` in the CLI). In a synchronized window this covers every `[MAC]`
-  pane the send reaches; typed keys and `Ctrl+Shift+V` clipboard pastes are not scanned.
+- Pastes and sends into a pane on any remote host (`[MAC]`, `[VM]`, `[VPS]`, ...) that would carry a
+  secret need an explicit choice (masked / as is / cancel; `--mask` / `--raw` in the CLI). In a
+  synchronized window this covers every remote pane the send reaches; typed keys and `Ctrl+Shift+V`
+  clipboard pastes are not scanned.
+- A profile runs only on a defined host; an undefined host stops the hub at start and is refused at
+  pane start, never run on the PC. Workspace `hostCwds` folders are checked like `macCwd` (no `..`).
 - `display-popup` starts `config.json` profiles only and never runs a command; `pipe-pane` writes
   only bare file names under `run/pipes/` and never pipes into a program.
