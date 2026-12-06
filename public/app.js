@@ -416,10 +416,8 @@ function renderTree() {
       if (sync) { const s = el('span', `synced ${sync.cls}`, sync.short); s.title = `${sync.text}: ${sync.title}`; wr.append(s); }
       wr.title = 'Click to show, double-click to rename';
       wr.addEventListener('click', () => { commitLayout(L.selectWindow(state.layout, win.id)); focusActive(true); });
-      wr.addEventListener('dblclick', () => {
-        const name = prompt('Window name (empty = follow the pane title)', win.name || '');
-        if (name !== null) commitLayout(L.renameWindow(state.layout, win.id, name.trim()));
-      });
+      // Stage 14: the same inline prompt as Ctrl+B , (no window.prompt()).
+      wr.addEventListener('dblclick', () => openRename(L.findWindow(state.layout, win.id)));
       box.append(wr);
       if (ids.length > 1) {
         for (const id of ids) {
@@ -1768,6 +1766,8 @@ function command(r) {
       focusActive(true);
       break;
     case 'kill-pane': if (active !== null) askClose(active); break;
+    case 'kill-window': askKillWindow(win); break;      // stage 14: Ctrl+B &
+    case 'rename-window': openRename(win); break;       // stage 14: Ctrl+B ,
     case 'new-window': newWindow(win ? win.workspace : undefined); break;
     case 'next-window': commitLayout(L.cycleWindow(state.layout, 1)); focusActive(true); break;
     case 'prev-window': commitLayout(L.cycleWindow(state.layout, -1)); focusActive(true); break;
@@ -1799,6 +1799,40 @@ function runCommand(line) {
   const req = ++state.req;
   state.cmdReq.set(req, line);
   send({ t: 'cmd', line, req });
+}
+
+// A command as words (no quoting to get wrong, e.g. a window name with quotes or blanks).
+function runArgv(argv) {
+  const req = ++state.req;
+  state.cmdReq.set(req, argv.join(' '));
+  send({ t: 'cmd', argv, req });
+}
+
+// Ctrl+B , and a double-click in the sidebar (stage 14): the prompt line, pre-filled with the
+// window's name, then rename-window on the hub. An empty name follows the active pane's title again.
+function openRename(win) {
+  if (!win) { flash('no window open'); return; }
+  const id = win.id;
+  const index = state.layout.windows.findIndex((w) => w.id === id) + baseIndex();
+  openLine({
+    lead: '(rename-window)', value: win.name || '', label: 'window name',
+    hint: `window ${index}: Enter renames - an empty name follows the pane title - Esc cancels`,
+    onEnter: (name) => {
+      if (!L.findWindow(state.layout, id)) { flash(`window ${index} is closed`); return; }
+      runArgv(['rename-window', '-t', `@${id}`, name.trim()]);
+    },
+  });
+}
+
+// Ctrl+B & (stage 14): y/n first, like x for a pane; then kill-window on the hub.
+function askKillWindow(win) {
+  if (!win) { flash('no window open'); return; }
+  const id = win.id;
+  const index = state.layout.windows.findIndex((w) => w.id === id) + baseIndex();
+  const n = L.leaves(win.root).length;
+  ask(`close window ${index} (${windowLabel(win, titleOf)}) and its ${n} pane${n === 1 ? '' : 's'}? y/n`, () => {
+    if (L.findWindow(state.layout, id)) runArgv(['kill-window', '-t', `@${id}`]);
+  });
 }
 
 function loadHistory() {
@@ -1834,22 +1868,24 @@ function openPrompt() {
   });
 }
 
-// The prompt line above the status bar: Ctrl+B : (lead ':') and copy mode's / and ? searches.
-function openLine({ lead, hint: hintText, history = false, complete = false, onEnter }) {
+// The prompt line above the status bar: Ctrl+B : (lead ':'), copy mode's / and ? searches and
+// (stage 14) Ctrl+B , with the window name already in the field (value, selected).
+function openLine({ lead, hint: hintText, history = false, complete = false, value = '', label, onEnter }) {
   if (state.promptOpen) return;
   state.promptOpen = true;
   const box = $('prompt');
   const input = $('prompt-input');
   const hint = $('prompt-hint');
   box.querySelector('.prompt-colon').textContent = lead;
-  input.setAttribute('aria-label', lead === ':' ? 'qmux command' : 'search');
+  input.setAttribute('aria-label', label || (lead === ':' ? 'qmux command' : 'search'));
   const hist = history ? loadHistory() : [];
   let pos = hist.length;
   let draft = '';
-  input.value = '';
+  input.value = value;
   hint.textContent = hintText;
   box.hidden = false;
   input.focus();
+  if (value) input.select();
   const close = () => {
     state.promptOpen = false;
     box.hidden = true;

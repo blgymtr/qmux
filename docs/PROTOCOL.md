@@ -167,11 +167,23 @@ locally (split, zoom, select, drag a divider, rename) and sends the whole result
 and broadcasts it back. Closing a pane prunes it on the hub, collapsing empty splits and windows.
 
 ```
-{ windows: [Window], current: windowId | null, nextId }
+{ windows: [Window], current: windowId | null, nextId, lastWindow?: windowId, lastWorkspace?: string }
 Window = { id, name, workspace, root: Node, active: paneId, zoom: bool, layout?: string, sync?: true,
-           monitorActivity?: true, monitorSilence?: seconds }
+           monitorActivity?: true, monitorSilence?: seconds, lastActive?: paneId }
 Node   = { pane: id } | { dir: "row" | "col", children: [Node], sizes: [fractions summing to 1] }
 ```
+
+Focus memory (stage 14): `lastWindow` is the window that was current before the current one
+(`last-window`, `Ctrl+B l`, the window target `!`), `lastWorkspace` the workspace that was current
+before the last switch to another workspace (`switch-client -l`), and a window's `lastActive` the pane
+that was active in it before its active pane (`last-pane`, `Ctrl+B ;`). Every operation in
+`public/layout.js` that changes `current` or a window's `active` (select, cycle, split, new window,
+zoom, break / join, restore with select) records them, on the hub and in the browser alike; `-d`
+(`keepFocus`) keeps them as they were. Each is left out when there is none. The sanitizer keeps them
+only when they still point at a window / a workspace that has windows / a pane of that window and are
+not the current window / workspace / active pane themselves, so a closed window or pane is forgotten
+and a client cannot plant a stale or forged value. `removePane` drops them the same way.
+`session-state.json` (save-layout) never stores them.
 
 `sync: true` (stage 11) means the window option `synchronize-panes` is on; the field is left out when
 it is off, and the hub's sanitizer keeps it only when it is exactly `true`. It travels with the layout
@@ -234,6 +246,10 @@ depth; `Target` carries exactly the fields above (no folder paths) and its `rule
 `maxRPS`, `notes`. `SignalEntry` objects carry only their own fields (below) and their `line`, `label`
 and `pattern` must already be masked; a `file` field anywhere must be a relative name, never a full
 local path. A message that fails is replaced by `{t: "error"}` and logged.
+Since stage 14 the `layout` broadcast passes the interlock too (`GUARDED` has `layout`): the
+forbidden-key walk, a `layout` message carries exactly `t` and `layout`, and in it (and in
+`hello.layout`) `lastWindow` must be a window id, every window's `lastActive` a pane id and
+`lastWorkspace` a plain workspace name (a string of at most 40 characters that `redact.js` leaves alone).
 
 The target bar is drawn only while the current window belongs to a `bugbounty` workspace; `general`
 workspaces get the full height for their panes.
@@ -323,7 +339,9 @@ sidebar, the digit keys and window targets; `mouse off` stops clicks from select
 `history-limit` sets the browser scrollback. A binding key is one printable character or `Space`
 (stored as `" "`); the browser checks bindings before its own keys, and `Space`, `{`, `}`, `P` and
 `r` (stage 13) run `next-layout`, `swap-pane -U`, `swap-pane -D`, `display-popup` and `reload-config`
-by default. Two fixed Ctrl keys after the prefix (stage 13, `CTRL_LINES` in `public/keys.js`, checked
+by default, and (stage 14) `l`, `;`, `!`, `(` and `)` run `last-window`, `last-pane`, `break-pane`,
+`switch-client -p` and `switch-client -n`. `,` (rename prompt, then `rename-window -t @id name` as
+`argv`) and `&` (y/n, then `kill-window -t @id`) are browser keys that send a `cmd`. Two fixed Ctrl keys after the prefix (stage 13, `CTRL_LINES` in `public/keys.js`, checked
 before bindings and plain letters) run `save-layout` (`Ctrl+S`) and `restore-layout` (`Ctrl+R`); see
 Session state below.
 

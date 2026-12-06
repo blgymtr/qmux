@@ -29,9 +29,12 @@ const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 // identity file, folder or tunnel flag. `sent` names hosts by id and label only (checkSent).
 // Stage 13: `cmd-result` takes a fixed set of fields; find-window's `matches` are exact, short and
 // masked (checkCmdResult), display-panes' `duration` a whole number.
+// Stage 14: `layout` (and hello.layout) passes too: the forbidden-key walk, and the focus memory
+// fields are ids only: lastWindow a window id, lastActive a pane id, lastWorkspace a plain
+// workspace name (checkLayout).
 export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist',
   'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options', 'preview', 'buffers', 'buffer-saved', 'popup',
-  'pipes', 'alerts']);
+  'pipes', 'alerts', 'layout']);
 export const PIPE_KEYS = ['pane', 'name'];
 export const ALERT_KEYS = ['window', 'activity', 'silence'];
 // A pipe-pane file name: a bare name ending in .log (src/pipes.js checks it before any file is opened).
@@ -119,6 +122,24 @@ function checkAlerts(list, where) {
     if (k) return `${where}[${i}].${k} is not allowed`;
     if (!Number.isInteger(e.window) || e.window < 1) return `${where}[${i}].window is not a window id`;
     if (typeof e.activity !== 'boolean' || typeof e.silence !== 'boolean') return `${where}[${i}] flags are not true or false`;
+  }
+  return null;
+}
+
+// The shared layout's focus memory (stage 14). The rest of the layout is checked by the walk.
+export const LAYOUT_NAME_MAX = 40;
+function checkLayout(lay, where) {
+  if (!isObj(lay)) return `${where} is not an object`;
+  if (lay.lastWindow !== undefined && !paneId(lay.lastWindow)) return `${where}.lastWindow is not a window id`;
+  if (lay.lastWorkspace !== undefined
+    && (typeof lay.lastWorkspace !== 'string' || lay.lastWorkspace.length > LAYOUT_NAME_MAX || unmasked(lay.lastWorkspace))) {
+    return `${where}.lastWorkspace is not a plain workspace name`;
+  }
+  if (!Array.isArray(lay.windows)) return `${where}.windows is not a list`;
+  for (let i = 0; i < lay.windows.length; i++) {
+    const w = lay.windows[i];
+    if (!isObj(w)) return `${where}.windows[${i}] is not an object`;
+    if (w.lastActive !== undefined && !paneId(w.lastActive)) return `${where}.windows[${i}].lastActive is not a pane id`;
   }
   return null;
 }
@@ -297,6 +318,14 @@ export function interlockCheck(msg) {
   if (isObj(msg) && msg.hosts !== undefined) {
     const h = checkHosts(msg.hosts, 'msg.hosts');
     if (h) return { ok: false, why: h };
+  }
+  if (isObj(msg) && (msg.t === 'layout' || msg.layout !== undefined)) {
+    if (msg.t === 'layout') {
+      const k = onlyKeys(msg, ['t', 'layout']);
+      if (k) return { ok: false, why: `msg.${k} is not allowed` };
+    }
+    const l = checkLayout(msg.layout, 'msg.layout');
+    if (l) return { ok: false, why: l };
   }
   for (const [kind, check] of [['pipes', checkPipes], ['alerts', checkAlerts]]) {
     if (!isObj(msg) || (msg.t !== kind && msg[kind] === undefined)) continue;

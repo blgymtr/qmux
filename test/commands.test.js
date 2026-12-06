@@ -367,3 +367,129 @@ test('replies never carry a secret', async () => {
   assert.equal((await execute(ctx, [])).ok, false);
   assert.equal((await execute(ctx, [1, 2])).ok, false);
 });
+
+// ---------------------------------------------------------------- stage 14: tmux navigation
+
+// Window 0 (@1, home) = panes 1 | 2; window 1 (@2, home) = pane 3; window 2 (@3, bb) = pane 4.
+// Window 0 is current, its active pane 2 (pane 1 is its last pane).
+async function navCtx() {
+  const ctx = fakeCtx({ n: 2 });
+  for (const line of ['new-window', 'new-window -t bb', 'select-window -t 0']) assert.equal((await run(ctx, line)).ok, true, line);
+  return ctx;
+}
+const cur = (ctx) => L.currentWindow(ctx.layout());
+
+test('last-window and last-pane: toggle back and forth; a clear error when there is none', async () => {
+  const ctx = await navCtx();
+  assert.equal(cur(ctx).id, 1);
+  let r = await run(ctx, 'last-window');
+  assert.equal(r.ok, true, r.error);
+  assert.equal(cur(ctx).id, 3, 'back to the window shown before select-window');
+  await run(ctx, 'last');
+  assert.equal(cur(ctx).id, 1, 'the alias, and twice is back');
+  assert.equal(cur(ctx).active, 2);
+  r = await run(ctx, 'last-pane');
+  assert.equal(r.ok, true, r.error);
+  assert.equal(cur(ctx).active, 1);
+  await run(ctx, 'lastp');
+  assert.equal(cur(ctx).active, 2);
+  r = await run(ctx, 'last-pane -t 1');
+  assert.equal(r.ok, false);
+  assert.match(r.error, /no last pane in window 1/);
+  const one = fakeCtx({ n: 1 });
+  assert.match((await run(one, 'last-window')).error, /no last window/);
+  assert.match((await run(one, 'select-window -t !')).error, /no last window/);
+  assert.match((await run(fakeCtx({ n: 0 }), 'last-pane')).error, /no window open/);
+  // ! names the last window; + / - count from the current one, wrapping.
+  await run(ctx, 'select-window -t 1');
+  await run(ctx, 'select-window -t !');
+  assert.equal(cur(ctx).id, 1);
+  await run(ctx, 'select-window -t -');
+  assert.equal(cur(ctx).id, 3, '- from the first window wraps to the last');
+  await run(ctx, 'select-window -t +2');
+  assert.equal(cur(ctx).id, 2);
+});
+
+test('swap-window: indexes trade; the current index stays current unless -d keeps the window', async () => {
+  const ctx = await navCtx();
+  const order = () => ctx.layout().windows.map((w) => w.id);
+  let r = await run(ctx, 'swap-window -t 2');
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.output, 'swapped windows 0 and 2');
+  assert.deepEqual(order(), [3, 2, 1]);
+  assert.equal(cur(ctx).id, 3, 'without -d: the window now at index 0 is shown');
+  r = await run(ctx, 'swapw -d -t 1');
+  assert.deepEqual(order(), [2, 3, 1]);
+  assert.equal(cur(ctx).id, 3, '-d keeps the current window, at its new index');
+  await run(ctx, 'swap-window -d -s 0 -t 2');
+  assert.deepEqual(order(), [1, 3, 2]);
+  assert.equal(cur(ctx).id, 2, '-d: the -s window is current at its new index');
+  assert.match((await run(ctx, 'swap-window')).error, /same window/);
+  assert.match((await run(ctx, 'swap-window -t 7')).error, /no window 7/);
+  // tmux's idiom: move the current window one place left, the focus following it.
+  await run(ctx, 'select-window -t @3');
+  await run(ctx, 'swap-window -d -t -1');
+  assert.deepEqual(order(), [3, 1, 2]);
+  assert.equal(cur(ctx).id, 3);
+});
+
+test('move-window: base-index aware, windows shift, -d keeps the current window', async () => {
+  const ctx = await navCtx();
+  const order = () => ctx.layout().windows.map((w) => w.id);
+  let r = await run(ctx, 'move-window -t 2');
+  assert.equal(r.ok, true, r.error);
+  assert.deepEqual(order(), [2, 3, 1]);
+  assert.equal(cur(ctx).id, 1);
+  r = await run(ctx, 'movew -d -s @3 -t 0');
+  assert.deepEqual(order(), [3, 2, 1]);
+  assert.equal(cur(ctx).id, 1, '-d: the current window stays');
+  await run(ctx, 'movew -s 0');
+  assert.deepEqual(order(), [2, 1, 3], 'no -t: to the end');
+  assert.equal(cur(ctx).id, 3, 'without -d the moved window becomes current');
+  assert.match((await run(ctx, 'move-window -t 3')).error, /from 0 to 2/);
+  await run(ctx, 'set -g base-index 1');
+  assert.match((await run(ctx, 'move-window -t 0')).error, /from 1 to 3/);
+  r = await run(ctx, 'move-window -t :1');
+  assert.equal(r.output, 'window @3 is now window 1');
+  assert.deepEqual(order(), [3, 2, 1]);
+  assert.match((await run(ctx, 'movew -r')).output, /without gaps/);
+});
+
+test('switch-client: -n / -p cycle workspaces with windows, -l the last one, -t a named one', async () => {
+  const ctx = await navCtx();
+  ctx.workspaces.push({ id: 'empty', type: 'general' });
+  let r = await run(ctx, 'switch-client -n');
+  assert.equal(r.ok, true, r.error);
+  assert.equal(cur(ctx).workspace, 'bb');
+  assert.equal(r.output, 'workspace bb: window 2');
+  await run(ctx, 'switchc -n');
+  assert.equal(cur(ctx).id, 1, 'wraps to home, back to the very window it left');
+  await run(ctx, 'switch-client -p');
+  assert.equal(cur(ctx).workspace, 'bb');
+  await run(ctx, 'switch-client -l');
+  assert.equal(cur(ctx).workspace, 'home');
+  await run(ctx, 'select-window -t 1');
+  await run(ctx, 'switch-client -l');
+  assert.equal(cur(ctx).workspace, 'bb', '-l remembers the workspace, not only the window');
+  await run(ctx, 'switch-client -t home');
+  assert.equal(cur(ctx).id, 2, 'the last window, which is in home');
+  assert.match((await run(ctx, 'switch-client -t home')).output, /already in workspace home/);
+  assert.match((await run(ctx, 'switch-client -t empty')).error, /has no windows \(new-window -t empty opens one\)/);
+  assert.match((await run(ctx, 'switch-client -t nope')).error, /unknown workspace: nope/);
+  assert.match((await run(ctx, 'switch-client')).error, /usage: switch-client/);
+  const solo = fakeCtx({ n: 1 });
+  assert.match((await run(solo, 'switch-client -n')).error, /only home has windows/);
+  assert.match((await run(solo, 'switch-client -l')).error, /no last workspace/);
+});
+
+test('stage 14 keys: list-keys shows them and bind-key can take them over', async () => {
+  const ctx = fakeCtx();
+  const keys = (await run(ctx, 'list-keys')).output;
+  for (const k of ['l', ';', ',', '&', '!']) assert.match(keys, new RegExp(`^prefix ${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} {12}`, 'm'), k);
+  assert.match(keys, /^prefix \( \/ \) {6}/m);
+  await run(ctx, 'bind l list-windows');
+  assert.match((await run(ctx, 'list-keys')).output, /^prefix l {12}list-windows$/m);
+  for (const name of ['last-window', 'last', 'last-pane', 'lastp', 'swap-window', 'swapw', 'move-window', 'movew', 'switch-client', 'switchc']) {
+    assert.ok(commandNames().includes(name), name);
+  }
+});

@@ -5,7 +5,8 @@ import {
   emptyLayout, addWindow, splitPane, removePane, computeRects, neighbor, setBoundary,
   selectPane, cycleWindow, toggleZoom, leaves, currentWindow, sanitizeLayout, MIN_SIZE,
 } from '../public/layout.js';
-import { PrefixHandler, parsePrefix } from '../public/keys.js';
+import * as L from '../public/layout.js';
+import { PrefixHandler, parsePrefix, KEY_HELP, DEFAULT_LINES, popupCommand } from '../public/keys.js';
 
 const near = (a, b) => Math.abs(a - b) < 1e-9;
 const key = (k, mods = {}) => ({ key: k, ctrlKey: false, altKey: false, metaKey: false, shiftKey: false, ...mods });
@@ -157,4 +158,175 @@ test('keys: prefix twice sends the real control byte', () => {
   assert.equal(a.keydown(key('a', { ctrlKey: true })).data, '\x01');
   assert.equal(new PrefixHandler('C-b').keydown(key('b', { ctrlKey: true, altKey: true })), null, 'AltGr is not the prefix');
   assert.throws(() => parsePrefix('M-x'), /unsupported prefix/);
+});
+
+// ---------------------------------------------------------------- stage 14: last window / pane
+
+// Window @1 (home) = panes 1 | 2, window @2 (home) = pane 3, window @3 (bb) = pane 4. @1 current.
+function three() {
+  let s = L.addWindow(L.emptyLayout(), { pane: 1, workspace: 'home' });
+  s = L.splitPane(s, 1, 2, 'row');
+  s = L.addWindow(s, { pane: 3, workspace: 'home' });
+  s = L.addWindow(s, { pane: 4, workspace: 'bb' });
+  return L.selectWindow(s, 1);
+}
+
+test('layout: every change of focus records lastWindow, lastWorkspace and lastActive', () => {
+  let s = L.addWindow(L.emptyLayout(), { pane: 1, workspace: 'home' });
+  assert.equal(s.lastWindow, undefined, 'the first window has no last window');
+  s = L.splitPane(s, 1, 2, 'row');
+  assert.equal(s.windows[0].active, 2);
+  assert.equal(s.windows[0].lastActive, 1, 'a split remembers the pane it left');
+  s = L.selectPane(s, 1);
+  assert.equal(s.windows[0].lastActive, 2);
+  s = L.addWindow(s, { pane: 3, workspace: 'home' });
+  assert.equal(s.lastWindow, 1, 'new-window remembers the window it left');
+  assert.equal(s.lastWorkspace, undefined, 'same workspace: no last workspace');
+  s = L.addWindow(s, { pane: 4, workspace: 'bb' });
+  assert.equal(s.lastWindow, 2);
+  assert.equal(s.lastWorkspace, 'home', 'a window in another workspace remembers the workspace');
+  s = L.cycleWindow(s, 1);
+  assert.equal(s.current, 1);
+  assert.equal(s.lastWindow, 3);
+  assert.equal(s.lastWorkspace, 'bb');
+  const same = L.selectWindow(s, 1);
+  assert.equal(same.lastWindow, 3, 'selecting the current window changes nothing');
+  const z = L.zoomPane(s, 2);
+  assert.equal(z.windows[0].active, 2);
+  assert.equal(z.windows[0].lastActive, 1, 'zooming in on another pane makes it active: the old one is the last');
+});
+
+test('layout: lastWindow and lastPane toggle; the same state comes back when there is none', () => {
+  const s = three();
+  assert.equal(s.lastWindow, 3);
+  const a = L.lastWindow(s);
+  assert.equal(a.current, 3);
+  assert.equal(a.lastWindow, 1);
+  assert.equal(L.lastWindow(a).current, 1, 'twice is back');
+  const fresh = L.addWindow(L.emptyLayout(), { pane: 1, workspace: 'home' });
+  assert.equal(L.lastWindow(fresh), fresh);
+  const p = L.lastPane(s, 1);
+  assert.equal(p.windows[0].active, 1);
+  assert.equal(p.windows[0].lastActive, 2);
+  assert.equal(p.current, 1);
+  assert.equal(L.lastPane(L.lastPane(s, 1), 1).windows[0].active, 2);
+  assert.equal(L.lastPane(s, 2), s, 'a window with one pane has no last pane');
+  assert.equal(L.lastPane(s, 99), s);
+  const zoomed = L.lastPane(L.toggleZoom(s, 1), 1);
+  assert.equal(zoomed.windows[0].zoom, false, 'last-pane leaves zoom like select-pane');
+  // The other window's last pane, without changing the current window.
+  let t = L.splitPane(s, 3, 5, 'col');
+  t = L.selectWindow(t, 1);
+  const q = L.lastPane(t, 2);
+  assert.equal(q.current, 1);
+  assert.equal(L.findWindow(q, 2).active, 3);
+});
+
+test('layout: removePane, keepFocus and sanitizeLayout keep the last fields consistent', () => {
+  const s = three();
+  // The last pane closes: it is forgotten.
+  const r = L.removePane(s, 1);
+  assert.equal(r.windows[0].lastActive, undefined);
+  // The last window closes: it is forgotten; so is a workspace without windows.
+  const gone = L.removePane(s, 4);
+  assert.equal(gone.lastWindow, undefined);
+  assert.equal(gone.lastWorkspace, undefined);
+  // The current window closes: the neighbour becomes current and the last window stays valid.
+  const c = L.removePane(L.selectWindow(three(), 2), 3);
+  assert.equal(c.current, 3, 'the neighbour, as before stage 14');
+  assert.equal(c.lastWindow, 1);
+  // -d: the focus and its memory stay as they were.
+  const before = three();
+  const added = L.addWindow(before, { pane: 9, workspace: 'bb' });
+  assert.equal(added.lastWindow, 1);
+  const kept = L.keepFocus(before, added);
+  assert.equal(kept.current, 1);
+  assert.equal(kept.lastWindow, before.lastWindow);
+  assert.equal(kept.lastWorkspace, before.lastWorkspace);
+  const split = L.splitPane(before, 1, 9, 'col');
+  assert.equal(split.windows[0].lastActive, 2);
+  const keptSplit = L.keepFocus(before, split, [1]);
+  assert.equal(keptSplit.windows[0].active, 2);
+  assert.equal(keptSplit.windows[0].lastActive, 1);
+  // sanitizeLayout keeps good values and drops stale or forged ones.
+  const ok = L.sanitizeLayout(before, new Set([1, 2, 3, 4]));
+  assert.equal(ok.lastWindow, 3);
+  assert.equal(ok.lastWorkspace, 'bb');
+  assert.equal(ok.windows[0].lastActive, 1);
+  const forged = L.sanitizeLayout({ ...before, lastWindow: 1, lastWorkspace: 'home',
+    windows: before.windows.map((w) => ({ ...w, lastActive: w.id === 1 ? 2 : 77 })) }, new Set([1, 2, 3, 4]));
+  assert.equal(forged.lastWindow, undefined, 'the current window is never the last');
+  assert.equal(forged.lastWorkspace, undefined, 'nor the current workspace');
+  assert.equal(forged.windows[0].lastActive, undefined, 'nor the active pane');
+  assert.equal(forged.windows[1].lastActive, undefined, 'a pane of another window is dropped');
+  const junk = L.sanitizeLayout({ ...before, lastWindow: '3', lastWorkspace: 5 }, new Set([1, 2, 3, 4]));
+  assert.equal(junk.lastWindow, undefined);
+  assert.equal(junk.lastWorkspace, undefined);
+  assert.equal(L.sanitizeLayout({ ...before, lastWindow: 42 }).lastWindow, undefined, 'a window that is not there');
+  // A cross-window swap carries the last pane along with the active one.
+  const sw = L.swapPanes(three(), 2, 3);
+  assert.equal(sw.windows[0].active, 3);
+  assert.equal(sw.windows[0].lastActive, 1);
+});
+
+test('layout: swapWindows and moveWindow reorder windows; ids, panes and the current window stay', () => {
+  const s = three();
+  const ids = (x) => x.windows.map((w) => w.id);
+  const sw = L.swapWindows(s, 1, 3);
+  assert.deepEqual(ids(sw), [3, 2, 1]);
+  assert.equal(sw.current, 1);
+  assert.deepEqual(L.leaves(L.findWindow(sw, 1).root), [1, 2]);
+  assert.equal(L.swapWindows(s, 2, 2), s);
+  assert.throws(() => L.swapWindows(s, 1, 9), /no such window/);
+  assert.deepEqual(ids(L.moveWindow(s, 1, 2)), [2, 3, 1]);
+  assert.deepEqual(ids(L.moveWindow(s, 3, 0)), [3, 1, 2]);
+  assert.equal(L.moveWindow(s, 2, 1), s);
+  assert.equal(L.moveWindow(s, 1, 2).current, 1);
+  assert.throws(() => L.moveWindow(s, 1, 3), /from 0 to 2/);
+  assert.throws(() => L.moveWindow(s, 1, -1), /from 0 to 2/);
+  assert.throws(() => L.moveWindow(s, 7, 0), /no such window/);
+});
+
+test('layout: workspaceOrder and selectWorkspace (switch-client)', () => {
+  const s = three();
+  assert.deepEqual(L.workspaceOrder(s), ['home', 'bb']);
+  assert.deepEqual(L.workspaceOrder(s, ['bb', 'empty', 'home']), ['bb', 'home'], 'the hub order, only workspaces with windows');
+  const b = L.selectWorkspace(s, 'bb');
+  assert.equal(b.current, 3);
+  assert.equal(b.lastWorkspace, 'home');
+  assert.equal(L.selectWorkspace(b, 'home').current, 1, 'back to the very window it left (the last window)');
+  const viaTwo = L.selectWorkspace(L.selectWindow(L.selectWindow(s, 2), 3), 'home');
+  assert.equal(viaTwo.current, 2);
+  const noLast = L.selectWorkspace(L.sanitizeLayout({ ...s, current: 3, lastWindow: undefined }), 'home');
+  assert.equal(noLast.current, 1, 'without a last window there: the first window of the workspace');
+  assert.equal(L.selectWorkspace(s, 'home'), s, 'already there');
+  assert.equal(L.selectWorkspace(s, 'nowhere'), s);
+});
+
+test('keys (stage 14): , & l ; ! ( ) are bound, listed in KEY_HELP and wait while a popup is open', () => {
+  const h = new PrefixHandler('C-b');
+  const press = (k) => { h.keydown(key('b', { ctrlKey: true })); return h.keydown(key(k)); };
+  assert.deepEqual(press(','), { cmd: 'rename-window' });
+  assert.deepEqual(press('&'), { cmd: 'kill-window' });
+  assert.deepEqual(press('l'), { cmd: 'run', line: 'last-window' });
+  assert.deepEqual(press(';'), { cmd: 'run', line: 'last-pane' });
+  assert.deepEqual(press('!'), { cmd: 'run', line: 'break-pane' });
+  assert.deepEqual(press('('), { cmd: 'run', line: 'switch-client -p' });
+  assert.deepEqual(press(')'), { cmd: 'run', line: 'switch-client -n' });
+  for (const k of [',', '&', 'l', ';', '!', '(', ')']) assert.equal(popupCommand(press(k)), 'blocked', k);
+  const listed = new Set(KEY_HELP.flatMap(([k]) => k.split(' / ')));
+  for (const k of [',', '&', 'l', ';', '!', '(', ')']) assert.ok(listed.has(k), `${k} is in KEY_HELP`);
+  // No stage 14 key took an older one.
+  for (const [k, cmd] of [['n', 'next-window'], ['p', 'prev-window'], ['x', 'kill-pane'], ['s', 'choose-tree-s'], ['w', 'choose-tree-w'],
+    ['q', 'display-panes'], ['f', 'find-window'], ['z', 'zoom'], ['o', 'next-pane'], [':', 'command-prompt']]) {
+    assert.equal(press(k).cmd, cmd, k);
+  }
+  assert.equal(DEFAULT_LINES.r, 'reload-config');
+  assert.equal(DEFAULT_LINES['{'], 'swap-pane -U');
+  // bind-key still wins over a stage 14 default.
+  const b = new PrefixHandler('C-b', { l: 'list-windows', ',': null });
+  b.keydown(key('b', { ctrlKey: true }));
+  assert.deepEqual(b.keydown(key('l')), { cmd: 'run', line: 'list-windows' });
+  b.keydown(key('b', { ctrlKey: true }));
+  assert.deepEqual(b.keydown(key(',')), { cmd: 'cancel' });
 });

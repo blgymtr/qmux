@@ -28,11 +28,17 @@ const COMMANDS = {
   q: 'display-panes', // stage 13: pane numbers on every pane of the window, a digit jumps
   f: 'find-window',   // stage 13: a prompt, then the hub's masked matches in a sheet
   Escape: 'close-popup', // closes an open popup (stage 11); without one it only cancels the prefix
+  ',': 'rename-window', // stage 14: an inline prompt with the window's name, then rename-window
+  '&': 'kill-window',   // stage 14: asks y/n first, like x
 };
 
 // Default keys that run a hub command (stage 10). bind-key / unbind-key can change any key.
 // r (stage 13): reload-config, the run folder's qmux.conf again.
-export const DEFAULT_LINES = { ' ': 'next-layout', '{': 'swap-pane -U', '}': 'swap-pane -D', P: 'display-popup', r: 'reload-config' };
+// Stage 14: l last-window, ; last-pane, ! break-pane, ( / ) the previous / next workspace.
+export const DEFAULT_LINES = {
+  ' ': 'next-layout', '{': 'swap-pane -U', '}': 'swap-pane -D', P: 'display-popup', r: 'reload-config',
+  l: 'last-window', ';': 'last-pane', '!': 'break-pane', '(': 'switch-client -p', ')': 'switch-client -n',
+};
 
 // Ctrl + letter after the prefix (stage 13, tmux-resurrect's keys): prefix Ctrl+S saves the layout,
 // prefix Ctrl+R restores it. They are fixed (bind-key takes one printable character) and checked
@@ -104,6 +110,12 @@ export const KEY_HELP = [
   ['x', 'close the pane (asks first)'],
   ['c', 'new window'],
   ['n / p', 'next / previous window'],
+  ['l', 'last window: back to the window shown before (last-window)'],
+  [';', 'last pane: back to the pane that was active before in this window (last-pane)'],
+  [',', 'rename the window (a prompt with its name; empty follows the pane title)'],
+  ['&', 'close the window and all its panes (asks first)'],
+  ['!', 'break the pane out into a window of its own (break-pane)'],
+  ['( / )', 'previous / next workspace that has windows (switch-client -p / -n)'],
   ['0-9', 'go to window (a mark # = output there, ~ = silence: setw monitor-activity / monitor-silence; going there clears it)'],
   ['s', 'choose a workspace, window or pane (tree with a masked preview)'],
   ['w', 'choose a window (the same tree, current window open)'],

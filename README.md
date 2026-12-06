@@ -253,7 +253,13 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 | `Ctrl+S` | Save the layout to `run/session-state.json` (`save-layout`): windows, splits, profile names and window options only, never pane text (see "Saving and restoring the layout" below) |
 | `Ctrl+R` | Restore the saved layout (`restore-layout`) into a hub with no windows; with windows open it refuses and tells you about `restore-layout -a` |
 | `x` | Close the pane (answer `y`) |
+| `&` | Close the window and every pane in it (answer `y`; `kill-window`) |
 | `c`, `n`, `p`, `0`-`9` | New window, next, previous, go to window (`base-index` applies). A window marked `#` had output, `~` went silent (`monitor-activity` / `monitor-silence`, see below); going to it clears the mark |
+| `l` | Last window: back to the window shown before this one (`last-window`); again goes back |
+| `;` | Last pane: back to the pane that was active before in this window (`last-pane`) |
+| `,` | Rename the window: a prompt line pre-filled with its name, `Enter` renames (`rename-window`), an empty name follows the active pane's title again, `Esc` cancels. A double click on a window in the sidebar opens the same prompt |
+| `!` | Break the pane out into a window of its own (`break-pane`) |
+| `(` / `)` | Previous / next workspace that has windows (`switch-client -p` / `-n`); qmux's workspaces are tmux's sessions |
 | `s` / `w` | Choose tree: every workspace, window and pane with a live, masked preview of the selected pane (`s` opens the current workspace, `w` the current window). `j`/`k` or arrows move, `h`/`l` close / open, `Enter` goes there, `x` closes the pane or window (answer `y`), `q`/`Esc` leaves; click selects, double click goes |
 | `Space` | Next layout (`even-horizontal`, `even-vertical`, `main-horizontal`, `main-vertical`, `tiled`) |
 | `{` / `}` | Swap the pane with the previous / next one |
@@ -517,7 +523,8 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
 `list-commands` prints every command. The main ones: `list-sessions` (`ls`), `list-windows`,
 `list-panes`, `list-keys`, `new-window`, `split-window`, `rename-window`, `kill-pane`, `kill-window`,
 `select-window`, `select-pane`, `select-layout`, `next-layout`, `previous-layout`, `swap-pane`,
-`rotate-window`, `resize-pane`, `break-pane`, `join-pane`, `send-keys`, `capture-pane`, `set-option`,
+`rotate-window`, `resize-pane`, `break-pane`, `join-pane`, `last-window`, `last-pane`, `swap-window`,
+`move-window`, `switch-client`, `send-keys`, `capture-pane`, `set-option`,
 `show-options`, `bind-key`, `unbind-key`, `source-file`, `choose-tree`, and the paste-buffer commands
 `list-buffers` (`lsb`), `show-buffer` (`showb`) `[-b name]`, `set-buffer` (`setb`) `[-a] [-b name] data`,
 `paste-buffer` (`pasteb`) `[-d] [-b name] [--mask|--raw] [-t pane]`, `delete-buffer` (`deleteb`)
@@ -541,6 +548,20 @@ sheet of the matches; the CLI prints `index: %pane [HOST] kind: snippet`; nothin
 `resize-pane -Z [-t pane]` is the same toggle as `Ctrl+B z`: zooming in zooms the target pane (it
 becomes its window's active pane) without changing the current window; a window with one pane
 answers `zoom needs two panes in the window`.
+Stage 14 adds tmux's navigation commands. `last-window` (`last`, `Ctrl+B l`) and `last-pane` (`lastp`,
+`Ctrl+B ;`) `[-t window]` go back to the window / pane that had the focus before (the shared layout
+remembers them, so every page and the CLI agree; `no last window` / `no last pane in window N` when
+there is none). `swap-window` (`swapw`) `[-d] [-s window] [-t window]` trades the two windows' indexes
+(`-s` and `-t` default to the current window); like tmux the current index stays current, so without
+`-d` the window that moved in is shown, and with `-d` the `-s` window stays current at its new index
+(`swap-window -d -t -1` moves the current window one place left). `move-window` (`movew`) `[-d] [-s
+window] [-t index]` moves a window to an index (`base-index` applies; default: the end); the windows
+between shift by one, since qmux window indexes never have gaps (`movew -r` has nothing to renumber).
+Without `-d` the moved window becomes current. `switch-client` (`switchc`) `[-n|-p|-l] [-t workspace]`
+goes to the next / previous workspace that has windows (`Ctrl+B )` / `(`, wrapping), the last
+workspace (`-l`) or a named one; it shows the last window when that is in the workspace, else the
+workspace's first window. Window targets also take tmux's `!` (the last window) and `+` / `-` / `+n` /
+`-n` (counted from the current window, wrapping).
 `list-windows` marks a synchronized window with `(synchronized)` and a flagged one with `#` / `~` after
 its name; `list-panes` marks a piped pane `(piped)`. Panes are named by id (`3` or `%3`), windows by index (`1`, `:1`) or
 `@id`. `choose-tree [-s|-w]` opens the tree of `Ctrl+B s` / `w` from the prompt or a bound key; from

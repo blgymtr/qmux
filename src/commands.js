@@ -158,6 +158,8 @@ function windowPane(ctx, spec) {
 }
 
 // Window targets: index as listed (base-index applies), :index or @id. Default: the current window.
+// Stage 14 (tmux's tokens): ! is the last window; + / - (or +n / -n) count from the current window,
+// wrapping around the list.
 function windowTarget(ctx, spec) {
   const lay = ctx.layout();
   if (spec === undefined) {
@@ -166,7 +168,16 @@ function windowTarget(ctx, spec) {
     return w;
   }
   const s = String(spec);
-  let m = /^@(\d{1,9})$/.exec(s);
+  if (s === '!') return (lay.lastWindow !== lay.current && L.findWindow(lay, lay.lastWindow)) || fail(L.NO_LAST_WINDOW);
+  let m = /^:?([+-])(\d{1,3})?$/.exec(s);
+  if (m) {
+    const i = lay.windows.findIndex((w) => w.id === lay.current);
+    if (i < 0) fail('no window open');
+    const n = lay.windows.length;
+    const d = (m[2] === undefined ? 1 : Number(m[2])) * (m[1] === '-' ? -1 : 1);
+    return lay.windows[(((i + d) % n) + n) % n];
+  }
+  m = /^@(\d{1,9})$/.exec(s);
   if (m) return L.findWindow(lay, Number(m[1])) || fail(`no window @${m[1]}`);
   m = /^:?(\d{1,4})$/.exec(s);
   if (!m) fail(`bad window target: ${s.slice(0, 40)} (use an index like 1, :1 or @id)`);
@@ -631,6 +642,97 @@ def('join-pane', 'joinp', '[-h|-v] [-d] [-p percent] -s pane -t pane', { bool: '
   if (flags.d) next = L.keepFocus(before, next, dwin ? [dwin.id] : []);
   ctx.setLayout(next);
   return `pane %${src} joined %${dst}`;
+});
+
+// ---------------------------------------------------------------- stage 14: tmux navigation
+// The layout remembers the last window (lastWindow), the last pane of each window (lastActive) and
+// the last workspace (lastWorkspace); layout.js keeps them in step with every change of focus.
+
+// last-window (Ctrl+B l): back to the window that was current before this one.
+def('last-window', 'last', '', {}, (ctx) => {
+  const lay = ctx.layout();
+  const next = L.lastWindow(lay);
+  if (next === lay) fail(L.NO_LAST_WINDOW);
+  ctx.setLayout(next);
+  return '';
+});
+
+// last-pane (Ctrl+B ;): back to the pane that was active before in the window (default: the
+// current window). The current window does not change.
+def('last-pane', 'lastp', '[-t window]', { value: 't' }, (ctx, { flags }) => {
+  const w = windowTarget(ctx, flags.t);
+  const lay = ctx.layout();
+  const next = L.lastPane(lay, w.id);
+  if (next === lay) fail(`${L.NO_LAST_PANE} in window ${windowIndex(ctx, w)}`);
+  ctx.setLayout(next);
+  return '';
+});
+
+// swap-window: the two windows trade indexes (-s and -t default to the current window). Like tmux,
+// the current index stays current, so without -d the window that moved in is shown; -d keeps the
+// -s window current at its new index (with the default -s: the current window stays current).
+def('swap-window', 'swapw', '[-d] [-s window] [-t window]', { bool: 'd', value: 'st' }, (ctx, { flags }) => {
+  const src = windowTarget(ctx, flags.s);
+  const dst = windowTarget(ctx, flags.t);
+  if (src.id === dst.id) fail('swap-window: -s and -t are the same window (name the other one with -t)');
+  const before = ctx.layout();
+  const a = windowIndex(ctx, src);
+  const b = windowIndex(ctx, dst);
+  let next = L.swapWindows(before, src.id, dst.id);
+  if (flags.d) next = L.selectWindow(next, src.id);
+  else if (before.current === src.id || before.current === dst.id) next = L.selectWindow(next, before.current === src.id ? dst.id : src.id);
+  ctx.setLayout(next);
+  return `swapped windows ${a} and ${b}`;
+});
+
+// move-window: the -s window (default: the current one) moves to index -t (base-index applies;
+// default: the end); the windows between shift by one, since qmux indexes have no gaps. Without -d
+// the moved window becomes current. -r (renumber) has nothing to do.
+def('move-window', 'movew', '[-d] [-r] [-s window] [-t index]', { bool: 'dr', value: 'st' }, (ctx, { flags }) => {
+  if (flags.r && flags.s === undefined && flags.t === undefined) return 'windows are always numbered without gaps in qmux; nothing to renumber';
+  const w = windowTarget(ctx, flags.s);
+  const lay = ctx.layout();
+  const b = baseIndex(ctx);
+  const n = lay.windows.length;
+  const to = flags.t === undefined ? n - 1 : int(String(flags.t).replace(/^:/, ''), 'move-window -t', b, b + n - 1) - b;
+  let next = L.moveWindow(lay, w.id, to);
+  if (!flags.d) next = L.selectWindow(next, w.id);
+  ctx.setLayout(next);
+  return `window @${w.id} is now window ${to + b}`;
+});
+
+// switch-client: qmux's workspaces are tmux's sessions. -n / -p go to the next / previous workspace
+// that has windows (in the hub's workspace order, wrapping), -l to the last workspace, -t to a named
+// one. The window shown there: the last window when it is in that workspace, else its first window.
+def('switch-client', 'switchc', '[-n|-p|-l] [-t workspace]', { bool: 'npl', value: 't' }, (ctx, { flags }) => {
+  const lay = ctx.layout();
+  const cur = L.currentWindow(lay);
+  const order = L.workspaceOrder(lay, ctx.workspaces.map((w) => w.id));
+  if (!order.length) fail('no window open');
+  let ws;
+  if (flags.t !== undefined) {
+    ws = String(flags.t);
+    if (!order.includes(ws)) {
+      fail(ctx.workspaces.some((w) => w.id === ws)
+        ? `workspace ${ws} has no windows (new-window -t ${ws} opens one)`
+        : `unknown workspace: ${ws.slice(0, 40)}`);
+    }
+  } else if (flags.l) {
+    ws = lay.lastWorkspace;
+    if (!order.includes(ws)) fail('no last workspace');
+  } else if (flags.n || flags.p) {
+    if (order.length < 2) fail(`no ${flags.p ? 'previous' : 'next'} workspace: only ${order[0]} has windows`);
+    const i = cur ? order.indexOf(cur.workspace) : 0;
+    const k = order.length;
+    ws = order[(((i + (flags.p ? -1 : 1)) % k) + k) % k];
+  } else {
+    fail('usage: switch-client [-n|-p|-l] [-t workspace]');
+  }
+  if (cur && cur.workspace === ws) return `already in workspace ${ws}`;
+  const next = L.selectWorkspace(lay, ws);
+  ctx.setLayout(next);
+  const w = L.currentWindow(next);
+  return `workspace ${ws}: window ${windowIndex(ctx, w)}`;
 });
 
 // The remote secret rule (stage 9 for [MAC], stage 12 for every remote host): text redact.js

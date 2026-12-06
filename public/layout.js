@@ -1,11 +1,15 @@
 // Window and split layout, shared by the hub and the browser. Pure functions:
 // every operation returns a new state and never touches the one it was given.
 //
-// state  = { windows: [Window], current: windowId | null, nextId }
+// state  = { windows: [Window], current: windowId | null, nextId, lastWindow?, lastWorkspace? }
 // Window = { id, name, workspace, root: Node, active: paneId, zoom: bool, layout?, sync?,
-//            monitorActivity?, monitorSilence? }
+//            monitorActivity?, monitorSilence?, lastActive? }
 //          sync: true while synchronize-panes is on (input to one pane reaches every pane).
 //          monitorActivity: true / monitorSilence: seconds (1-86400) are the monitor options.
+// lastWindow (stage 14): the window that was current before the current one (last-window, Ctrl+B l);
+// lastWorkspace: the workspace that was current before the last switch to another one
+// (switch-client -l); lastActive: the pane that was active in the window before its active pane
+// (last-pane, Ctrl+B ;). Each is left out when there is none; see setCurrent, setActive, tidyLast.
 // Node   = { pane: id } | { dir: 'row' | 'col', children: [Node], sizes: [fractions summing to 1] }
 // 'row' puts children side by side (tmux "%"), 'col' stacks them (tmux '"').
 
@@ -39,11 +43,122 @@ export function windowOfPane(state, pane) {
   return state.windows.find((w) => leaves(w.root).includes(pane)) || null;
 }
 
+// ---------------------------------------------------------------- stage 14: last window / pane
+// Every operation that changes the current window or a window's active pane goes through these two,
+// so lastWindow / lastWorkspace / lastActive always follow, on the hub and in the browser alike.
+// Both work on a clone (s, win are already copies).
+
+function setCurrent(s, id) {
+  if (id === s.current) return;
+  const was = findWindow(s, s.current);
+  const now = findWindow(s, id);
+  if (was) {
+    s.lastWindow = was.id;
+    if (now && was.workspace !== now.workspace) s.lastWorkspace = was.workspace;
+  }
+  s.current = id;
+}
+
+function setActive(win, pane) {
+  if (win.active !== pane && leaves(win.root).includes(win.active)) win.lastActive = win.active;
+  win.active = pane;
+}
+
+// Drops a lastWindow / lastWorkspace / lastActive that no longer points at a window, a workspace
+// with windows or a pane of its window, or that is the current one itself.
+function tidyLast(s) {
+  const cur = findWindow(s, s.current);
+  if (!Number.isInteger(s.lastWindow) || s.lastWindow === s.current || !findWindow(s, s.lastWindow)) delete s.lastWindow;
+  if (typeof s.lastWorkspace !== 'string' || !cur || s.lastWorkspace === cur.workspace
+    || !s.windows.some((w) => w.workspace === s.lastWorkspace)) delete s.lastWorkspace;
+  for (const w of s.windows) {
+    if (!Number.isInteger(w.lastActive) || w.lastActive === w.active || !leaves(w.root).includes(w.lastActive)) delete w.lastActive;
+  }
+  return s;
+}
+
+const copyField = (dst, src, key) => { if (src[key] === undefined) delete dst[key]; else dst[key] = src[key]; };
+
+export const NO_LAST_WINDOW = 'no last window';
+export const NO_LAST_PANE = 'no last pane';
+
+// last-window (Ctrl+B l): the last window becomes current, and the current one the last. The same
+// state object comes back when there is no last window.
+export function lastWindow(state) {
+  const id = state.lastWindow;
+  if (id === state.current || !findWindow(state, id)) return state;
+  const s = clone(state);
+  setCurrent(s, id);
+  return s;
+}
+
+// last-pane (Ctrl+B ;): the window's last active pane becomes its active pane (zoom off, as a
+// select-pane). The current window does not change. The same state comes back when there is none.
+export function lastPane(state, windowId) {
+  const win = findWindow(state, windowId);
+  if (!win || win.lastActive === win.active || !leaves(win.root).includes(win.lastActive)) return state;
+  const s = clone(state);
+  const w = findWindow(s, windowId);
+  setActive(w, w.lastActive);
+  w.zoom = false;
+  return s;
+}
+
+// swap-window: the two windows trade places in the list (their indexes). Ids, panes and the
+// current window stay; the command decides which window is current afterwards.
+export function swapWindows(state, idA, idB) {
+  const a = state.windows.findIndex((w) => w.id === idA);
+  const b = state.windows.findIndex((w) => w.id === idB);
+  if (a < 0 || b < 0) throw new Error('no such window');
+  if (a === b) return state;
+  const s = clone(state);
+  [s.windows[a], s.windows[b]] = [s.windows[b], s.windows[a]];
+  return s;
+}
+
+// move-window: the window moves to place `targetIndex` (0-based, in the list) and the windows
+// between shift by one. Window indexes never have gaps in qmux.
+export function moveWindow(state, id, targetIndex) {
+  const from = state.windows.findIndex((w) => w.id === id);
+  if (from < 0) throw new Error('no such window');
+  if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= state.windows.length) {
+    throw new Error(`window place must be from 0 to ${state.windows.length - 1}`);
+  }
+  if (from === targetIndex) return state;
+  const s = clone(state);
+  const [w] = s.windows.splice(from, 1);
+  s.windows.splice(targetIndex, 0, w);
+  return s;
+}
+
+// The workspaces that have windows: those in `known` (the hub's order) first, then any other in the
+// order their first window appears.
+export function workspaceOrder(state, known = []) {
+  const has = new Set(state.windows.map((w) => w.workspace));
+  const out = known.filter((ws) => has.has(ws));
+  for (const w of state.windows) if (!out.includes(w.workspace)) out.push(w.workspace);
+  return out;
+}
+
+// switch-client: makes a window of `workspace` current: the last window when it is there (so
+// switch-client -l returns to the very window it left), else the workspace's first window. The same
+// state comes back when the workspace has no windows or holds the current window already.
+export function selectWorkspace(state, workspace) {
+  const cur = currentWindow(state);
+  if (cur && cur.workspace === workspace) return state;
+  const last = findWindow(state, state.lastWindow);
+  const win = last && last.workspace === workspace ? last : state.windows.find((w) => w.workspace === workspace);
+  if (!win) return state;
+  const s = clone(state);
+  setCurrent(s, win.id);
+  return s;
+}
+
 export function addWindow(state, { pane, workspace, name = '' }) {
   const s = clone(state);
   const id = s.nextId++;
   s.windows.push({ id, name, workspace, root: { pane }, active: pane, zoom: false });
-  s.current = id;
+  setCurrent(s, id);
   return s;
 }
 
@@ -71,9 +186,9 @@ export function splitPane(state, target, pane, dir, frac = 0.5) {
   const win = windowOfPane(s, target);
   if (!win) throw new Error(`pane ${target} is not in any window`);
   win.root = splitNode(win.root, target, pane, dir, f);
-  win.active = pane;
+  setActive(win, pane);
   win.zoom = false;
-  s.current = win.id;
+  setCurrent(s, win.id);
   return s;
 }
 
@@ -124,7 +239,7 @@ export function removePane(state, pane) {
     }
     if (leaves(win.root).length === 1) win.zoom = false;
   }
-  return dropEmptyWindows(s, prevIndex);
+  return tidyLast(dropEmptyWindows(s, prevIndex));
 }
 
 // Fractional rectangles (0..1 of the window) for panes, and the gutters between siblings.
@@ -197,16 +312,16 @@ export function selectPane(state, pane) {
   const s = clone(state);
   const win = windowOfPane(s, pane);
   if (!win) return state;
-  win.active = pane;
+  setActive(win, pane);
   if (win.zoom) win.zoom = false;
-  s.current = win.id;
+  setCurrent(s, win.id);
   return s;
 }
 
 export function selectWindow(state, id) {
   if (!findWindow(state, id)) return state;
   const s = clone(state);
-  s.current = id;
+  setCurrent(s, id);
   return s;
 }
 
@@ -234,7 +349,7 @@ export function zoomPane(state, pane) {
   const s = clone(state);
   const win = windowOfPane(s, pane);
   if (!win || leaves(win.root).length < 2) return state;
-  if (!win.zoom) win.active = pane;
+  if (!win.zoom) setActive(win, pane);
   win.zoom = !win.zoom;
   return s;
 }
@@ -243,15 +358,24 @@ export function zoomPane(state, pane) {
 // change the current window, nor the active pane of the window it worked in. `next` is the state
 // after the command; `before` the state it started from; windowIds the windows whose active pane is
 // kept (when that pane is still in the window).
+// Stage 14: what stays also keeps its last window / last workspace / last pane as they were, since
+// -d never moved the focus.
 export function keepFocus(before, next, windowIds = []) {
   const s = clone(next);
-  if (findWindow(s, before.current)) s.current = before.current;
+  if (findWindow(s, before.current)) {
+    s.current = before.current;
+    copyField(s, before, 'lastWindow');
+    copyField(s, before, 'lastWorkspace');
+  }
   for (const id of windowIds) {
     const was = findWindow(before, id);
     const now = findWindow(s, id);
-    if (was && now && leaves(now.root).includes(was.active)) now.active = was.active;
+    if (was && now && leaves(now.root).includes(was.active)) {
+      now.active = was.active;
+      copyField(now, was, 'lastActive');
+    }
   }
-  return s;
+  return tidyLast(s);
 }
 
 // restore-layout (stage 13): a new window that holds a whole tree of panes at once (root is a Node
@@ -270,7 +394,7 @@ export function addWindowTree(state, { root, workspace, name = '', active, zoom 
     ...(monitorActivity === true ? { monitorActivity: true } : {}),
     ...(silenceOf({ monitorSilence }) ? { monitorSilence } : {}),
   });
-  if (select || s.current === null) s.current = id;
+  if (select || s.current === null) setCurrent(s, id);
   return s;
 }
 
@@ -343,10 +467,13 @@ export function swapPanes(state, a, b) {
   const swap = (p) => (p === a ? b : p === b ? a : p);
   for (const w of new Set([wa, wb])) {
     w.root = mapLeaves(w.root, swap);
-    if (wa !== wb) w.active = swap(w.active);
+    if (wa !== wb) {
+      w.active = swap(w.active);
+      if (w.lastActive !== undefined) w.lastActive = swap(w.lastActive);
+    }
     w.zoom = false;
   }
-  return s;
+  return tidyLast(s);
 }
 
 // The pane before (-1) or after (+1) `pane` in its window, wrapping around (swap-pane -U / -D).
@@ -520,11 +647,16 @@ export function sanitizeLayout(raw, alive) {
       ...(w.sync === true ? { sync: true } : {}),
       ...(w.monitorActivity === true ? { monitorActivity: true } : {}),
       ...(silenceOf(w) ? { monitorSilence: silenceOf(w) } : {}),
+      ...(Number.isInteger(w.lastActive) ? { lastActive: w.lastActive } : {}),
     });
     maxId = Math.max(maxId, w.id);
   }
   out.current = out.windows.some((w) => w.id === raw.current) ? raw.current : (out.windows[0] ? out.windows[0].id : null);
   const next = Number.isInteger(raw.nextId) ? Math.min(raw.nextId, 1e6) : 1;
   out.nextId = Math.max(maxId + 1, next);
-  return out;
+  // Stage 14: kept only when they point at a window / a workspace with windows / a pane of the
+  // window, and are not the current one (tidyLast).
+  if (Number.isInteger(raw.lastWindow)) out.lastWindow = raw.lastWindow;
+  if (typeof raw.lastWorkspace === 'string') out.lastWorkspace = raw.lastWorkspace.slice(0, 40);
+  return tidyLast(out);
 }
