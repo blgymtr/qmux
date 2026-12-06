@@ -323,7 +323,9 @@ sidebar, the digit keys and window targets; `mouse off` stops clicks from select
 `history-limit` sets the browser scrollback. A binding key is one printable character or `Space`
 (stored as `" "`); the browser checks bindings before its own keys, and `Space`, `{`, `}`, `P` and
 `r` (stage 13) run `next-layout`, `swap-pane -U`, `swap-pane -D`, `display-popup` and `reload-config`
-by default.
+by default. Two fixed Ctrl keys after the prefix (stage 13, `CTRL_LINES` in `public/keys.js`, checked
+before bindings and plain letters) run `save-layout` (`Ctrl+S`) and `restore-layout` (`Ctrl+R`); see
+Session state below.
 
 Every `cmd-result` is redacted (`redact.js` plus a private-key mask). `send-keys` to a remote pane
 (any host but `pc`) refuses text `redact.js` would mask unless `--mask` or `--raw` is given; the error
@@ -632,3 +634,55 @@ and repeats the message with `mode`. So a clipboard paste into a remote pane fol
 rules: control characters dropped, no Enter, bracketed paste when the program asked for it (else
 line breaks become spaces), at most 16 kB (a longer clipboard is refused in the page). With a popup
 open the paste goes to the popup pane.
+
+## Session state: save-layout / restore-layout (stage 13)
+
+Two commands (no new message type: the page sends `cmd`, the CLI `POST /api/cmd`, the answer is a
+plain `cmd-result` with `output` / `error` text, through the interlock like every reply). Keys:
+`Ctrl+B Ctrl+S` and `Ctrl+B Ctrl+R` (see Command engine). Neither takes a file argument: the file is
+always `<run dir>/session-state.json`, and answers name it `run/session-state.json`, never a folder.
+
+- `save-layout`: writes the file atomically (an exclusive temp file `.session-state.json.<pid>.<random>.tmp`
+  in the run folder, owner-only mode, then a rename; on any error the temp file is removed and the
+  old file stays). Answer: `saved <n> windows, <m> panes to run/session-state.json (layout and profile
+  names only, no pane text)`, plus one line per thing left out (a pane whose profile name is not a
+  plain name, a window name that looks like a path). No window: `ok: false`, nothing written.
+- `restore-layout [-a]`: reads the file (a regular file, at most 256 kB), checks the schema below and
+  opens new panes from `config.json` profiles by name. Answer: `restored <n> windows, <m> panes from
+  run/session-state.json (saved <time>)`, then `options: base-index <n>, mouse <on|off>` (empty hub
+  only) and one `skipped: ...` line per pane or window left out.
+
+The restore rule: with **no windows** open, the saved windows, the current window, `base-index` and
+`mouse` come back. With windows open, `restore-layout` answers `ok: false` (`<n> windows open; nothing
+restored. restore-layout -a adds the saved windows after them (nothing open is closed)`) and opens
+nothing. `restore-layout -a` appends the saved windows after the open ones (new window ids) and changes
+nothing open: no pane closes, the current window and every active pane stay, and the saved options are
+not applied. Open plus saved windows above 64 is refused.
+
+Skipped (and listed), never an error for the rest: a pane whose profile is not in `config.json`, a pane
+whose profile now runs on another host than the saved host id, a window whose workspace is not defined,
+a pane whose spawn fails. Splits that lose a pane collapse; a window that loses its active pane makes
+its first pane active.
+
+```
+SessionState = { qmux: "qmux-session-state", version: 1, savedAt: "<ISO time, Z>",
+                 options: { "base-index"?: 0-9, mouse?: "on" | "off" },
+                 workspaces: [Name],                  // at most 128
+                 current: <window index> | null,
+                 windows: [Window] }                   // at most 64
+Window       = { name: WindowName | "", workspace: Name, active: <leaf index>, zoom?: bool,
+                 layout?: <preset layout>, sync?: bool, monitorActivity?: bool, monitorSilence?: 0-86400,
+                 root: Node }
+Node         = { profile: Name, host: <host id> }
+             | { dir: "row" | "col", sizes: [fraction > 0, <= 1], children: [Node] }   // 2-32 children, depth <= 16
+Name         = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,39}$/ without ".."
+WindowName   = at most 60 characters; no control, zero-width or bidi characters; no / or \, no "..",
+               no "C:" or "~" at the start; nothing redact.js would mask
+```
+
+The schema is strict: an unknown key at any level (`__proto__` included), a missing or mistyped
+field, a bad name, more than 128 panes in all, or a file over 256 kB refuses the whole file
+(`restore-layout: run/session-state.json refused (<why>); nothing restored`). The file never holds
+pane output, scrollback, titles, command history, buffer contents, pipe files, tokens, folders, ssh
+targets, ports, identity files or other connection details; window names are masked before they are
+saved.

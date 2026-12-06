@@ -248,6 +248,8 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 | `q` | Pane numbers: a large number (the pane's index in the window, from 0) on every pane of the current window; a digit jumps to that pane, any other key or `display-panes-time` (1 s) closes them (`display-panes`) |
 | `f` | Find a window: type a pattern, `Enter` searches window names, pane titles and every pane's screen text (`find-window`); the matches open in a sheet with masked snippets. `j`/`k` or arrows move, `Enter` goes there, `q`/`Esc` leaves |
 | `r` | Reload `run/qmux.conf` (`reload-config`): good lines run, bad ones are listed with their line numbers |
+| `Ctrl+S` | Save the layout to `run/session-state.json` (`save-layout`): windows, splits, profile names and window options only, never pane text (see "Saving and restoring the layout" below) |
+| `Ctrl+R` | Restore the saved layout (`restore-layout`) into a hub with no windows; with windows open it refuses and tells you about `restore-layout -a` |
 | `x` | Close the pane (answer `y`) |
 | `c`, `n`, `p`, `0`-`9` | New window, next, previous, go to window (`base-index` applies). A window marked `#` had output, `~` went silent (`monitor-activity` / `monitor-silence`, see below); going to it clears the mark |
 | `s` / `w` | Choose tree: every workspace, window and pane with a live, masked preview of the selected pane (`s` opens the current workspace, `w` the current window). `j`/`k` or arrows move, `h`/`l` close / open, `Enter` goes there, `x` closes the pane or window (answer `y`), `q`/`Esc` leaves; click selects, double click goes |
@@ -413,6 +415,48 @@ argument like tmux's: an extra word is refused, an unknown profile too. One popu
   `break-pane`, `join-pane`) refuse it; `send-keys`, `paste-buffer`, `capture-pane` and
   `kill-pane -t <id>` work on it like on any pane, with the same remote secret rule.
 
+#### Saving and restoring the layout (`save-layout`, `restore-layout`)
+
+Stage 13, in the spirit of tmux-resurrect. `Ctrl+B Ctrl+S` (or `save-layout`, or `qmux save-layout`)
+writes `run/session-state.json`; after a hub restart `Ctrl+B Ctrl+R` (or `restore-layout`) opens the
+same windows and splits again with **new** panes. The programs, their output and their history are
+not brought back: only the shape of the session.
+
+- **What is saved:** the workspace names, every window's name, workspace, split tree (direction and
+  sizes), active pane, zoom, preset layout name and window options (`synchronize-panes`,
+  `monitor-activity`, `monitor-silence`), each pane's `config.json` **profile name** and host id
+  (`pc`, `mac`, `vps`, ...), the current window, and the options `base-index` and `mouse`.
+- **What is never saved:** pane output, scrollback, pane titles, command history, paste buffers,
+  pipe-pane files, tokens, folders, ssh targets, ports, identity files or any other connection
+  detail. Window names are masked with `redact.js` first; a name that looks like a path (`/`, `\`,
+  `..`, `C:` or `~` at the start) or has control characters is left out (the save says so). A popup is
+  never saved.
+- **Written atomically:** a temp file next to it, then a rename; a failed save leaves the old file as
+  it was.
+- **Read strictly:** at most 256 kB, a plain file (no folder or link), and a strict schema: an unknown
+  key anywhere, a profile / workspace name that is not a plain word (letters, digits, `_ . -`, no
+  `..`, so never a path), a host that is not a host id, a bad window name, more than 64 windows or 128
+  panes, or a wrong type refuses the **whole** file (`run/session-state.json refused (...); nothing
+  restored`).
+- **Profiles by name only:** a restore starts `config.json` profiles, picked by the saved name, like
+  `new-window`. A pane whose profile is not in `config.json` any more, or whose profile now runs on
+  another host than the saved one, is skipped; a window whose workspace is not defined is skipped
+  whole. Every skip is listed in the answer (`skipped: window 1 (editor) pane 1: profile zsh is not in
+  config.json`).
+- **The restore rule:** into a hub with **no windows** everything comes back, including the current
+  window, `base-index` and `mouse`. With windows open, `restore-layout` **refuses** and opens nothing
+  (`2 windows open; nothing restored. restore-layout -a adds the saved windows after them`).
+  `restore-layout -a` **appends** the saved windows after the open ones and changes nothing that is
+  open: no pane is closed, the current window stays, and the saved options are not applied. More than
+  64 windows in all is refused.
+- **Keys:** `Ctrl+S` and `Ctrl+R` after the prefix are checked before the plain letters, so they never
+  run `s` (choose-tree) or `r` (reload-config). The page swallows every key after the prefix
+  (`preventDefault`), so the browser's own `Ctrl+S` (save page) and `Ctrl+R` (reload) do not run.
+  Without the prefix `Ctrl+S` / `Ctrl+R` still go to the program (XOFF, shell history search). They
+  are fixed keys (`bind-key` takes one printable character). With a prefix of `C-s` or `C-r` that key is
+  the prefix itself; use `save-layout` / `restore-layout` from `Ctrl+B :` then. While a popup is open
+  they wait, like the other prefix keys.
+
 ### Commands: `Ctrl+B :`, the `qmux` CLI and `qmux.conf`
 
 One engine (`src/commands.js`) runs tmux-style commands from three places, with the same rules:
@@ -442,6 +486,8 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
   qmux find-window -C "npm test"
   qmux display-panes
   qmux reload-config
+  qmux save-layout
+  qmux restore-layout -a
   ```
 
   `qmux` without arguments (or with `--port` / `--no-open` / `--run-dir`) still starts the hub. The CLI
@@ -478,8 +524,8 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
 and `show-window-options` (`showw`) `[-t window] [option]`, `pipe-pane` (`pipep`) `[-o] [-t pane] [name]`,
 and `display-popup` (`popup`) `[-E] [-w percent] [-h percent] [-p profile]`.
 Stage 13 adds `display-panes` (`displayp`) `[-d milliseconds]` (the pane numbers of `Ctrl+B q`; the
-CLI prints `index: %id [HOST] title`), `find-window` (`findw`) `[-C] [-N] [-T] [-i] match` and
-`reload-config`.
+CLI prints `index: %id [HOST] title`), `find-window` (`findw`) `[-C] [-N] [-T] [-i] match`,
+`reload-config`, `save-layout` and `restore-layout [-a]` (see "Saving and restoring the layout").
 `find-window` searches window names (`-N`), pane titles (`-T`) and the panes' screen text (`-C`; none of
 the three means all of them): a plain substring, or a glob with `*` and `?`, case-insensitive unless
 the pattern has a capital letter (`-i` always ignores case; `-r` regular expressions are refused). The
@@ -528,6 +574,9 @@ Safety rules:
 - **The choose-tree preview** is built on the hub from the pane's screen rows only, masked
   (`redact.js` plus private keys, even one whose first line scrolled off), at most 8 kB, and at most one
   request per page every 150 ms. Unmasked text never reaches the page.
+- **`save-layout` / `restore-layout`** take no file argument: `run/session-state.json` only, structure
+  and profile names only (no pane text, history, buffers or connection details), schema-checked and
+  size-capped on load; a restore starts `config.json` profiles by name and never closes an open pane.
 - **The CLI endpoint** (`POST /api/cmd`) answers loopback peers only and takes the token from the
   `X-Qmux-Token` header only, never a cookie or the URL.
 
@@ -567,11 +616,12 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 | `src/commands.js` | tmux command engine shared by `Ctrl+B :`, the CLI and `qmux.conf`: tokenizer, getopt, commands, safe options, bindings |
 | `src/cli.js` | `qmux <command>`: sends the words to the running hub (`POST /api/cmd`) and prints the answer |
 | `src/buffers.js` | Paste buffers: the in-memory ring (20, 64 kB each), masked previews, the remote-host paste rule |
+| `src/session.js` | `save-layout` / `restore-layout`: the safe session state, its strict schema, the restore plan, the atomic write |
 | `src/redact.js` | Masks secret headers, cookies, JWTs and key formats in text that leaves a pane |
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
 | `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel; or `hosts`, see [Hosts](#hosts)), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`), workspaces (`general`, `bugbounty`, with `macCwd`), `cyberBaseDir`, `targetsDir`, `macTargetsDir`, `probes`, `burp`, `shortlist` |
 | `public/layout.js` | Window and split model shared by the hub and the browser |
-| `public/keys.js` | Prefix, default key commands, copy-mode, choose-buffer, display-panes, find-window and `Ctrl+Shift+S` keys |
+| `public/keys.js` | Prefix, default key commands, prefix `Ctrl+S` / `Ctrl+R`, copy-mode, choose-buffer, display-panes, find-window and `Ctrl+Shift+S` keys |
 | `public/ui.js`, `public/app.js` | Browser client: helpers and the page itself |
 | `public/tree.js` | Choose-tree model (`Ctrl+B s` / `w`, `choose-tree`): rows, moves, open / close, jump targets |
 | `public/copymode.js` | vi copy mode model: word / line / page motions, counts, `f`/`t`, smart-case search, `v` / `V` ranges |

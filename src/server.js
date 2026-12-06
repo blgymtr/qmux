@@ -31,6 +31,7 @@ import { execute, runLine, sourceText, defaultOptions, commandNames } from './co
 import { BufferRing, BufferError, pastePlan } from './buffers.js';
 import { PipeManager, PIPE_MAX_BYTES } from './pipes.js';
 import { emptyMonitor, stepMonitor, windowOutputAt, publicAlerts } from './monitor.js';
+import { writeState, readState } from './session.js';
 
 const MONITOR_TICK_MS = 1000;
 const MONITOR_SOON_MS = 100; // after output, the alerts are checked this soon
@@ -527,6 +528,9 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     pipes,
     alerts: () => alerts,
     hostLabel: labelOf, // [PC], [MAC], [VPS] ... in list-panes, choose-tree and secret messages
+    // save-layout / restore-layout (stage 13): run/session-state.json only, structure only
+    // (src/session.js), written atomically and read back under a size cap and a strict schema.
+    sessionFile: { write: (state) => writeState(runDir, state), read: () => readState(runDir) },
     log,
   };
 

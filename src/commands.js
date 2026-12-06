@@ -16,6 +16,8 @@
 //   clients() -> attached pages, popup() -> { pane, w, h, closeOnExit } | null,
 //   openPopup({ profile, workspace, cols, rows, w, h, closeOnExit }) -> info   (display-popup)
 //   pipes (a PipeManager: get / start / stop, pipe-pane), alerts() -> [{ window, activity, silence }]
+//   sessionFile { write(state) -> { bytes }, read() -> state }   (save-layout / restore-layout, stage 13)
+//   profileHost(name) -> host id of a config.json profile
 //   log(line)
 // Every reply is passed through redact.js (and the private-key mask) before it leaves.
 import * as L from '../public/layout.js';
@@ -30,6 +32,7 @@ import { hostLabel } from './hosts.js';
 import { CAPTURE_LINES, previewText } from './capture.js';
 import { BufferError, pastePlan } from './buffers.js';
 import { PipeError, pipeName, defaultPipeName, capText } from './pipes.js';
+import { StateError, STATE_REL, STATE_MAX_WINDOWS, buildState, planRestore, plannedLeaves, paneTree } from './session.js';
 
 export const LINE_MAX = 4096;
 export const CONF_MAX_LINES = 1000;
@@ -888,6 +891,85 @@ def('reload-config', null, '', {}, async (ctx, parsed, env) => {
   for (const e of r.errors) ctx.log?.(e);
   if (r.errors.length) fail([head, ...r.errors].join('\n'));
   return head;
+});
+
+// ---------------------------------------------------------------- session state (stage 13)
+// save-layout (prefix Ctrl+S) writes run/session-state.json: structure only (src/session.js lists
+// what is kept); never pane text, history, buffers, pipes, tokens, folders or connection details.
+// restore-layout (prefix Ctrl+R) reads it back under a strict schema and opens new panes from
+// config.json profiles by name; unknown profiles, moved profiles and undefined workspaces are
+// skipped and listed.
+// The restore rule: into a hub with no windows, the saved windows, the current window, base-index
+// and mouse come back. With windows open, restore-layout refuses (nothing is opened); -a appends
+// the saved windows after the open ones, and then nothing open is changed: no pane is closed, the
+// current window stays, and the saved options are not applied.
+
+def('save-layout', null, '', {}, (ctx) => {
+  if (!ctx.sessionFile) fail('save-layout is not available here');
+  const { state, notes } = buildState({ layout: ctx.layout(), pane: ctx.pane, options: ctx.options, workspaces: ctx.workspaces.map((w) => w.id) });
+  if (!state.windows.length) fail(['save-layout: no window to save; nothing written', ...notes].join('\n'));
+  try { ctx.sessionFile.write(state); } catch (err) {
+    fail(`save-layout: could not save ${STATE_REL} (${err instanceof StateError ? err.message : err.code || 'write error'})`);
+  }
+  const panes = state.windows.reduce((n, w) => n + plannedLeaves(w.root).length, 0);
+  return [`saved ${plural(state.windows.length, 'window')}, ${plural(panes, 'pane')} to ${STATE_REL} (layout and profile names only, no pane text)`, ...notes].join('\n');
+});
+
+def('restore-layout', null, '[-a]', { bool: 'a' }, (ctx, { flags }) => {
+  if (!ctx.sessionFile) fail('restore-layout is not available here');
+  let state;
+  try { state = ctx.sessionFile.read(); } catch (err) {
+    if (err instanceof StateError) fail(`restore-layout: ${STATE_REL} refused (${err.message}); nothing restored`);
+    fail(err.code === 'ENOENT'
+      ? `restore-layout: no saved layout (${STATE_REL}); save one with save-layout (prefix Ctrl+S)`
+      : `restore-layout: ${STATE_REL} cannot be read; nothing restored`);
+  }
+  const open = ctx.layout().windows.length;
+  if (open && !flags.a) {
+    fail(`restore-layout: ${plural(open, 'window')} open; nothing restored. restore-layout -a adds the saved windows after them (nothing open is closed)`);
+  }
+  const fresh = open === 0;
+  const workspaces = ctx.workspaces.map((w) => w.id);
+  const profileHost = (p) => (ctx.profiles.includes(p) ? (typeof ctx.profileHost === 'function' ? ctx.profileHost(p) : 'pc') : null);
+  const plan = planRestore(state, { profileHost, workspaces });
+  const skipped = [...plan.skipped];
+  if (!plan.windows.length) fail([`restore-layout: nothing to restore from ${STATE_REL}`, ...skipped.map((s) => `skipped: ${s}`)].join('\n'));
+  if (open + plan.windows.length > STATE_MAX_WINDOWS) {
+    fail(`restore-layout: ${open} open + ${plan.windows.length} saved windows is more than ${STATE_MAX_WINDOWS}; nothing restored`);
+  }
+  const cur = L.currentWindow(ctx.layout());
+  const size = cur ? windowCells(ctx, cur) : { cols: 120, rows: 32 };
+  let next = ctx.layout();
+  let panes = 0;
+  let windows = 0;
+  for (const w of plan.windows) {
+    const where = `window ${w.index + (state.options['base-index'] ?? 0)}${w.name ? ` (${w.name})` : ''}`;
+    const leaves = plannedLeaves(w.root);
+    const ids = new Map();
+    leaves.forEach(({ leaf, w: fw, h: fh }, i) => {
+      try {
+        const info = ctx.spawn({ profile: leaf.profile, workspace: w.workspace, cols: Math.max(10, Math.round(size.cols * fw)), rows: Math.max(4, Math.round(size.rows * fh)) });
+        ids.set(leaf, info.id);
+      } catch (err) {
+        skipped.push(`${where} pane ${i}: ${err.message}`);
+      }
+    });
+    const root = paneTree(w.root, ids);
+    if (!root) { skipped.push(`${where}: no pane could be opened`); continue; }
+    const want = leaves[w.active] ? ids.get(leaves[w.active].leaf) : undefined;
+    next = L.addWindowTree(next, { ...w, root, active: want }, { select: fresh && w.index === state.current });
+    panes += ids.size;
+    windows++;
+  }
+  if (fresh) {
+    for (const [name, v] of Object.entries(state.options)) if (ctx.options[name] !== v) ctx.setOption(name, v);
+  }
+  ctx.setLayout(next);
+  return [
+    `restored ${plural(windows, 'window')}, ${plural(panes, 'pane')} from ${STATE_REL} (saved ${state.savedAt})${fresh ? '' : ' after the open windows'}`,
+    ...(fresh ? [`options: base-index ${ctx.options['base-index']}, mouse ${ctx.options.mouse}`] : []),
+    ...skipped.map((s) => `skipped: ${s}`),
+  ].join('\n');
 });
 
 // ---------------------------------------------------------------- executor

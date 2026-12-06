@@ -34,6 +34,22 @@ const COMMANDS = {
 // r (stage 13): reload-config, the run folder's qmux.conf again.
 export const DEFAULT_LINES = { ' ': 'next-layout', '{': 'swap-pane -U', '}': 'swap-pane -D', P: 'display-popup', r: 'reload-config' };
 
+// Ctrl + letter after the prefix (stage 13, tmux-resurrect's keys): prefix Ctrl+S saves the layout,
+// prefix Ctrl+R restores it. They are fixed (bind-key takes one printable character) and checked
+// before the plain letters, so Ctrl+S is never s (choose-tree) and Ctrl+R never r (reload-config).
+// The page consumes every key after the prefix (preventDefault), so the browser's own Ctrl+S (save
+// page) and Ctrl+R (reload) never run. With a prefix of C-s or C-r that key is the prefix itself
+// (twice sends it to the program); save-layout / restore-layout then run from the : prompt.
+export const CTRL_LINES = { s: 'save-layout', r: 'restore-layout' };
+
+// The letter of a Ctrl+letter key: ev.key, or ev.code (KeyS) on layouts where Ctrl changes ev.key.
+function ctrlLetter(ev) {
+  if (!ev.ctrlKey || ev.altKey || ev.metaKey || ev.shiftKey) return null;
+  if (typeof ev.key === 'string' && /^[a-z]$/i.test(ev.key)) return ev.key.toLowerCase();
+  const m = typeof ev.code === 'string' ? /^Key([A-Z])$/.exec(ev.code) : null;
+  return m ? m[1].toLowerCase() : null;
+}
+
 // display-panes (stage 13): the numbers stay this long (option display-panes-time, milliseconds).
 export const DISPLAY_PANES_MS = 1000;
 export const DISPLAY_PANES_MIN = 100;
@@ -94,6 +110,8 @@ export const KEY_HELP = [
   ['q', 'show pane numbers; a digit jumps to that pane (display-panes)'],
   ['f', 'find a window by name, pane title or screen text (find-window; masked results)'],
   ['r', 'reload run/qmux.conf (reload-config; bad lines are listed with their numbers)'],
+  ['Ctrl+S', 'save the layout to run/session-state.json (save-layout; structure and profile names only)'],
+  ['Ctrl+R', 'restore the saved layout into an empty hub (restore-layout; -a from the : prompt appends)'],
   ['Space', 'next layout (next-layout)'],
   ['{ / }', 'swap the pane with the previous / next one'],
   [':', 'command prompt (tmux commands; list-commands shows them)'],
@@ -251,6 +269,8 @@ export class PrefixHandler {
     if (MODIFIERS.has(ev.key)) return { cmd: 'wait' }; // e.g. Shift on the way to '%'
     this.armed = false;
     if (this.isPrefix(ev)) return { cmd: 'send-prefix', data: String.fromCharCode(this.prefix.code) };
+    const ctrl = ctrlLetter(ev);
+    if (ctrl && Object.hasOwn(CTRL_LINES, ctrl)) return { cmd: 'run', line: CTRL_LINES[ctrl] };
     if (Object.hasOwn(this.bindings, ev.key)) {
       const line = this.bindings[ev.key];
       return typeof line === 'string' ? { cmd: 'run', line } : { cmd: 'cancel' };

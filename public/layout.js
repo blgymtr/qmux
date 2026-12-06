@@ -254,6 +254,26 @@ export function keepFocus(before, next, windowIds = []) {
   return s;
 }
 
+// restore-layout (stage 13): a new window that holds a whole tree of panes at once (root is a Node
+// whose panes already exist). The current window changes only with select: true.
+export function addWindowTree(state, { root, workspace, name = '', active, zoom = false, layout, sync, monitorActivity, monitorSilence }, { select = false } = {}) {
+  const ids = leaves(root);
+  if (!ids.length) throw new Error('a window needs at least one pane');
+  const s = clone(state);
+  const id = s.nextId++;
+  s.windows.push({
+    id, name: String(name).slice(0, 60), workspace, root: clone(root),
+    active: ids.includes(active) ? active : ids[0],
+    zoom: zoom === true && ids.length > 1,
+    ...(LAYOUTS.includes(layout) ? { layout } : {}),
+    ...(sync === true ? { sync: true } : {}),
+    ...(monitorActivity === true ? { monitorActivity: true } : {}),
+    ...(silenceOf({ monitorSilence }) ? { monitorSilence } : {}),
+  });
+  if (select || s.current === null) s.current = id;
+  return s;
+}
+
 export function renameWindow(state, windowId, name) {
   const s = clone(state);
   const win = findWindow(s, windowId);

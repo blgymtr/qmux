@@ -18,6 +18,8 @@ const USAGE = `usage: qmux <command> [arguments]     (no arguments: start the hu
   qmux split-window [-h|-v] [-p percent] [-t pane] [profile]
   qmux send-keys -t 1 "dir" Enter
   qmux capture-pane -t 1 -p
+  qmux save-layout                 windows, splits and profile names to run/session-state.json
+  qmux restore-layout [-a]         reopen them (an empty hub; -a appends after open windows)
   qmux list-commands               every command
 The hub must be running. The token is read from QMUX_TOKEN or run/hub.json.`;
 
