@@ -12,6 +12,7 @@ import { PaneManager } from './panes.js';
 import { windowsPtyInfo } from './screen.js';
 import { bindAddresses } from './remote.js';
 import { TunnelSupervisor } from './tunnel.js';
+import { hostRegistry, profileHostProblems } from './hosts.js';
 import { resolveDirs, listTargets, readTarget, checkTargetHost, isTargetName, publicTarget, publicTargetList } from './targets.js';
 import { loadScopeLib } from './scope.js';
 import { StatusMonitor } from './status.js';
@@ -120,9 +121,18 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   const clients = new Set();
   const url = `http://${BIND}:${port}/?t=${token}`;
   const tailscaleUrl = tailscale ? `http://${tailscale}:${port}/?t=${token}` : null;
-  // Reverse tunnel to the Mac (mac.tunnel: true), so the Mac's own 127.0.0.1:<port> reaches the hub.
-  const tunnel = config.mac && config.mac.tunnel === true
-    ? new TunnelSupervisor({ mac: config.mac, port, ...(tunnelSpawn ? { spawn: tunnelSpawn } : {}) })
+  // Hosts (stage 12, hosts.js): pc plus config.hosts[] and / or the legacy config.mac. A bad hosts[]
+  // entry stops the hub here. macHost is the record every Mac feature gets (panes, tunnel, shortlist);
+  // for a mac-only config it carries exactly the fields of config.mac. hello sends publicHosts() only.
+  const hosts = hostRegistry(config);
+  for (const w of hosts.warnings) log(`hosts: ${w}`);
+  for (const p of profileHostProblems(config.profiles, hosts.list)) log(`hosts: ${p}`);
+  const macHost = hosts.hostById('mac');
+  const macTargetsDir = () => (macHost && macHost.targetsDir) || dirs.macTargetsDir;
+  // Reverse tunnel to the Mac (tunnel: true), so the Mac's own 127.0.0.1:<port> reaches the hub.
+  const tunnelHost = hosts.tunnelHost();
+  const tunnel = tunnelHost
+    ? new TunnelSupervisor({ mac: tunnelHost, port, ...(tunnelSpawn ? { spawn: tunnelSpawn } : {}) })
     : null;
   // config.json's workspaces plus the runtime ones from run/workspaces.json (stage 9). One object,
   // shared with the PaneManager, so a workspace added at run time can open panes at once.
@@ -130,7 +140,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
   const runtimeWs = loadRuntime(runDir, configWs, log);
   const workspaces = { ...configWs, ...runtimeWs };
   const wsCatalog = () => Object.entries(workspaces).map(([id, w]) => ({ id, type: w.type, ...(Object.hasOwn(runtimeWs, id) ? { runtime: true } : {}) }));
-  const panes = new PaneManager({ profiles: config.profiles || {}, workspaces, mac: config.mac || null, ...(spawnPty ? { spawnPty } : {}) });
+  const panes = new PaneManager({ profiles: config.profiles || {}, workspaces, mac: macHost, ...(spawnPty ? { spawnPty } : {}) });
 
   // Targets (stage 6): cyber-base's targets folder, its scope matcher, the active target kept in
   // the run dir, and loopback status probes for the top bar. Folder paths never leave the hub.
@@ -204,11 +214,11 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     const at = new Date().toISOString();
     const fail = (error) => Promise.resolve({ t: 'shortlist', target, ok: false, error, at });
     if (!target) return fail('no active target');
-    if (!config.mac) return fail('no Mac configured (config.mac)');
+    if (!macHost) return fail('no Mac configured (config.mac or a hosts[] entry with id mac)');
     if (!readTarget(dirs.targetsDir, target, scope.lib)) return fail(`target ${target} is gone from the targets folder`);
     if (shortBusy) return shortBusy;
     shortBusy = syncShortlist({
-      mac: config.mac, macTargetsDir: dirs.macTargetsDir, targetDir: path.join(dirs.targetsDir, target), target,
+      mac: macHost, macTargetsDir: macTargetsDir(), targetDir: path.join(dirs.targetsDir, target), target,
       ...(handoffSpawn ? { spawn: handoffSpawn } : {}),
     })
       .catch((err) => ({ ok: false, error: `could not save shortlist.json (${err.code || 'write error'})` }))
@@ -225,7 +235,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
 
   if (shortPollMs) {
     shortTimer = setInterval(() => {
-      if (activeTarget && config.mac && clients.size) runShortlistSync().then((m) => { if (!m.ok && !m.missing) log(`shortlist sync: ${m.error}`); });
+      if (activeTarget && macHost && clients.size) runShortlistSync().then((m) => { if (!m.ok && !m.missing) log(`shortlist sync: ${m.error}`); });
     }, shortPollMs);
     shortTimer.unref?.();
   }
@@ -497,7 +507,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     return {
       name: info.name, maxRPS: info.rules.maxRPS,
       pcDir: path.join(dirs.targetsDir, info.name),
-      macDir: `${dirs.macTargetsDir.replace(/\/+$/, '')}/${info.name}`,
+      macDir: `${macTargetsDir().replace(/\/+$/, '')}/${info.name}`,
     };
   }
 
@@ -835,7 +845,7 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     ws.sendJSON(outgoing({
       t: 'hello', name: 'qmux', version: VERSION, prefix: options.prefix,
       options: { ...options }, bindings: { ...bindings }, commands: commandNames(),
-      defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
+      defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace }, hosts: hosts.publicHosts(),
       windowsPty: windowsPtyInfo(), transport, tunnel: tunnel ? tunnel.status() : null,
       ...panes.catalog(), workspaces: wsCatalog(), panes: panes.list(), layout,
       ...targetState(), status: monitor ? monitor.status() : null, scopeLib: scope.source,

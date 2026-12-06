@@ -53,6 +53,48 @@ least 32 URL-safe characters before starting: `set QMUX_TOKEN=...`.
 For the Mac (ssh key, alias, tunnel or Tailscale, tmux, and the after-reset checklist) see
 [docs/MAC.md](docs/MAC.md).
 
+## Hosts
+
+`[PC]` is always the built-in local host (ConPTY on the PC). Remote ssh hosts go in `config.json` as
+`hosts`, a list (at most 16) of:
+
+```json
+"hosts": [
+  { "id": "mac", "label": "MAC", "color": "violet", "target": "mac", "tunnel": false },
+  { "id": "vm",  "label": "VM",  "color": "teal",   "target": "vm-box" },
+  { "id": "vps", "label": "VPS", "color": "rose",   "target": "user@vps.example", "port": 2222,
+    "identityFile": "~/.ssh/qmux_vps", "targetsDir": "~/bugbounty-recon" }
+]
+```
+
+| Field | Rule |
+| --- | --- |
+| `id` | required; `[a-z][a-z0-9-]{0,15}`, unique; never `pc`. Profiles name it in `host` |
+| `label` | badge text, `[A-Z0-9-]{1,8}`, unique, never `PC`; default: the id in upper case |
+| `color` | one of `amber`, `teal`, `blue`, `violet`, `rose`, `emerald` (never a CSS value); default: the first one nobody uses yet (`[PC]` has `blue`, a `mac` host prefers `violet`) |
+| `target` | required; an ssh alias from `~/.ssh/config` or `user@host` (letters, digits, `. _ -`) |
+| `port` | optional, whole number 1..65535, passed as `-p <port>` |
+| `identityFile` | optional plain path (no quotes, shell characters or leading `-`), passed as `-i <path> -o IdentitiesOnly=yes` |
+| `tunnel` | optional `true` / `false`; only the `mac` host may have it (the reverse tunnel for the Mac's browser, [docs/MAC.md](docs/MAC.md)) |
+| `targetsDir` | optional remote folder (`~`, `~/...` or `/...`, no `..`) for bugbounty target folders on that host |
+
+Any other key in an entry is refused, and a bad entry stops the hub at start with a message naming
+the entry. Every ssh keeps the fixed options (`BatchMode=yes`, `StrictHostKeyChecking=yes`, nothing
+forwarded); `port` and `identityFile` are separate argv elements, never a shell string. The browser
+only ever learns `{ id, label, color, kind }` per host (`hello.hosts`, [docs/PROTOCOL.md](docs/PROTOCOL.md#hosts-stage-12)).
+
+Compatibility with the `mac` block (still the shipped default):
+
+- no `hosts`: `config.mac` becomes the host `{ id: "mac", label: "MAC", color: "violet" }` with its
+  `target`, `tunnel`, `port`, `identityFile` and `macTargetsDir` - nothing changes for a mac-only config;
+- `hosts` without a `mac` entry: `config.mac` is still added as that `mac` host (listed right after `[PC]`);
+- `hosts` with a `mac` entry: that entry wins and `config.mac` is ignored as a whole (the hub logs
+  `config.mac is ignored`); its `targetsDir` falls back to `macTargetsDir`.
+
+The `mac` block itself is carried over as it is and checked where it is used, as before. Today
+`[PC]` and `[MAC]` panes run; a profile for another host is listed but refused when started (never
+run on the PC), and a profile whose `host` is not defined is logged at start.
+
 ## Using it
 
 The page has three columns: workspaces, windows and panes on the left; the panes of the current window
@@ -407,6 +449,7 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 | `src/ws.js` | Minimal RFC 6455 WebSocket server |
 | `src/panes.js` | Pane registry: metadata, state rules, title and notification scanning, `[MAC]` reconnects |
 | `src/remote.js` | ssh command lines for `[MAC]` panes, tmux and the tunnel; transport bind rules |
+| `src/hosts.js` | Hosts model: `pc` plus `hosts[]` / the legacy `mac` block, validation, the compatibility rule, ssh options per host, the browser-safe host list |
 | `src/tunnel.js` | Reverse-tunnel supervisor (`mac.tunnel`) |
 | `src/pty.js` | Node side of the ConPTY bridge |
 | `src/screen.js` | Hub-side screen per pane (headless xterm.js): snapshots and query answers |
@@ -424,7 +467,7 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 | `src/buffers.js` | Paste buffers: the in-memory ring (20, 64 kB each), masked previews, the `[MAC]` paste rule |
 | `src/redact.js` | Masks secret headers, cookies, JWTs and key formats in text that leaves a pane |
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
-| `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`), workspaces (`general`, `bugbounty`, with `macCwd`), `cyberBaseDir`, `targetsDir`, `macTargetsDir`, `probes`, `burp`, `shortlist` |
+| `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel; or `hosts`, see [Hosts](#hosts)), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`), workspaces (`general`, `bugbounty`, with `macCwd`), `cyberBaseDir`, `targetsDir`, `macTargetsDir`, `probes`, `burp`, `shortlist` |
 | `public/layout.js` | Window and split model shared by the hub and the browser |
 | `public/keys.js` | Prefix, default key commands, copy-mode, choose-buffer and `Ctrl+Shift+S` keys |
 | `public/ui.js`, `public/app.js` | Browser client: helpers and the page itself |
@@ -443,6 +486,8 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
   (`0.0.0.0`, a LAN address) is refused before listening.
 - Do not expose the port with `GatewayPorts`; the tunnel must stay loopback-to-loopback.
 - ssh to the Mac uses keys only and known hosts only, and forwards nothing to the Mac.
+- A host's ssh `target`, `port`, `identityFile`, `targetsDir` and `tunnel` never reach the browser:
+  hosts are sent as `{ id, label, color, kind }` only, and the leak interlock refuses anything more.
 - Target secrets (`headers.json`, `tokens.json`, `.env`) are never read by qmux and never sent to the
   browser or the Mac; the browser sees target names, scope counts and `automatedAllowed`, `maxRPS`, `notes`.
 - `pipe-pane` files (`run/pipes/*.log`, git-ignored) hold pane output masked line by line by

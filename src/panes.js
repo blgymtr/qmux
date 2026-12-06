@@ -118,6 +118,9 @@ export class PaneManager extends EventEmitter {
   spawn({ profile, workspace, cols, rows, target = null, popup = false }) {
     const prof = Object.hasOwn(this.profiles, profile) ? this.profiles[profile] : null;
     if (!prof) throw new Error(`unknown profile: ${profile}`);
+    // Never let a profile meant for another host run on the PC: hosts other than pc and mac get
+    // their pane runtime in stage 12.2 (hosts.js); until then such a profile is refused.
+    if (prof.host !== undefined && prof.host !== 'pc' && prof.host !== 'mac') throw new Error(`profile ${profile}: host ${String(prof.host).slice(0, 40)} cannot start panes yet`);
     const ws = Object.hasOwn(this.workspaces, workspace) ? this.workspaces[workspace] : null;
     if (!ws) throw new Error(`unknown workspace: ${workspace}`);
     if (cols === undefined || rows === undefined) throw new Error('cols and rows are required');

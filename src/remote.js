@@ -37,7 +37,7 @@ export function bindAddresses(config = {}, ifaces) {
 
 // ---------------------------------------------------------------- ssh
 
-const SAFE_TARGET = /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+export const SAFE_TARGET = /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9_][A-Za-z0-9._-]*$/; // also checks hosts[] (stage 12)
 const SAFE_REMOTE = /^[A-Za-z0-9 _./=:,+-]+$/;
 export const SAFE_CWD = /^(~|~\/[A-Za-z0-9 _./-]*|\/[A-Za-z0-9 _./-]*)$/; // also checks runtime workspaces (stage 9)
 
@@ -59,16 +59,23 @@ function checkMac(mac) {
   if (typeof mac.target !== 'string' || !SAFE_TARGET.test(mac.target)) {
     throw new Error('mac.target must be an ssh host alias or user@host (letters, digits, . _ -)');
   }
+  return hostSshOptions(mac, 'mac');
+}
+
+// The per-host ssh options after SSH_BASE: `-p <port>` and `-i <identityFile> -o IdentitiesOnly=yes`,
+// each value its own argv element (never a shell string), checked first. `where` names the host in
+// errors (mac.port, hosts[vps].port). hosts[] entries pass the stricter checks of hosts.js first.
+export function hostSshOptions(host, where = 'mac') {
   const out = [];
-  if (mac.port !== undefined) {
-    if (!Number.isInteger(mac.port) || mac.port < 1 || mac.port > 65535) throw new Error('mac.port must be 1..65535');
-    out.push('-p', String(mac.port));
+  if (host.port !== undefined) {
+    if (!Number.isInteger(host.port) || host.port < 1 || host.port > 65535) throw new Error(`${where}.port must be 1..65535`);
+    out.push('-p', String(host.port));
   }
-  if (mac.identityFile !== undefined) {
-    if (typeof mac.identityFile !== 'string' || !mac.identityFile || /["\r\n]/.test(mac.identityFile) || mac.identityFile.startsWith('-')) {
-      throw new Error('mac.identityFile must be a plain path');
+  if (host.identityFile !== undefined) {
+    if (typeof host.identityFile !== 'string' || !host.identityFile || /["\r\n]/.test(host.identityFile) || host.identityFile.startsWith('-')) {
+      throw new Error(`${where}.identityFile must be a plain path`);
     }
-    out.push('-i', mac.identityFile.replace(/^~(?=[\\/])/, os.homedir()), '-o', 'IdentitiesOnly=yes');
+    out.push('-i', host.identityFile.replace(/^~(?=[\\/])/, os.homedir()), '-o', 'IdentitiesOnly=yes');
   }
   return out;
 }

@@ -19,6 +19,10 @@ and the port exactly, and the token is still required.
 
 `config.json` holds no names or addresses: `mac.target` is an alias from the PC's `~/.ssh/config`.
 
+Since stage 12 the Mac can also be written as a `hosts[]` entry with `"id": "mac"` (same `target`,
+`tunnel`, optional `port`, `identityFile`, `targetsDir`); the `mac` block keeps working unchanged.
+When both are given the `hosts[]` entry wins. See the Hosts section of the [README](../README.md#hosts).
+
 ## First setup
 
 Do the steps in this order: key login must work before password login is switched off.

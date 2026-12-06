@@ -42,7 +42,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`), `signals [SignalEntry]` (most severe first), `signalLib` (`"cyber-base"` or `"built-in"`), `options` (Options), `bindings` (Bindings), `commands [string]` (command names and aliases, for `Tab` completion), `buffers [BufferInfo]` (paste buffers, newest first), `popup` (Popup or `null`), `pipes [PipeInfo]` (piped panes), `alerts [Alert]` (flagged windows) |
+| `hello` | `version`, `prefix`, `defaults {profile, workspace}`, `hosts [HostInfo]` (pc first, see Hosts), `profiles [{id, host, label}]`, `workspaces [{id, type}]`, `panes [Pane]`, `layout`, `windowsPty` (`{backend: "conpty", buildNumber}` on a Windows hub, else `null`), `transport` (`"loopback"` or `"tailscale"`), `tunnel` (Tunnel, or `null` when `mac.tunnel` is off), `target`, `targets`, `status`, `scopeLib` (`"cyber-base"` or `"built-in"`), `signals [SignalEntry]` (most severe first), `signalLib` (`"cyber-base"` or `"built-in"`), `options` (Options), `bindings` (Bindings), `commands [string]` (command names and aliases, for `Tab` completion), `buffers [BufferInfo]` (paste buffers, newest first), `popup` (Popup or `null`), `pipes [PipeInfo]` (piped panes), `alerts [Alert]` (flagged windows) |
 | `snapshot` | `pane`, `cols`, `rows`, `data` - the pane's screen plus up to 5,000 lines of scrollback, serialized by the hub's headless xterm.js. Sent for every pane right after `hello` and when a lagging client catches up; output frames for that pane that arrived meanwhile follow it in order |
 | `clients` | `n` (attached clients) |
 | `panes` | `panes [Pane]` |
@@ -87,7 +87,8 @@ must be fully masked and its name a plain buffer name; `buffer-saved` may hold o
 `hello.pipes`) holds PipeInfo entries `{ pane, name }` only: a pane id and a bare `*.log` file name
 (`[A-Za-z0-9_.-]`, no `..`, nothing `redact.js` would mask), never a folder and never piped text.
 `alerts` (and `hello.alerts`) holds Alert entries `{ window, activity, silence }` only: a window id
-and two booleans. A `pipes` / `alerts` message holds nothing but its list.
+and two booleans. A `pipes` / `alerts` message holds nothing but its list. A top-level `hosts` field
+(`hello.hosts`, or any later message) holds HostInfo entries only (see Hosts).
 
 **Output** is a binary frame: `0x01` | pane id (u32, big endian) | raw terminal bytes.
 All clients receive the output of all panes. A client that falls more than 8 MiB behind stops
@@ -117,6 +118,25 @@ Panes belong to the hub: they keep running when every client disconnects.
 as failed; after 12 failed tries in a row the pane is `exited`. `reconnects` counts the drops. A pane of
 a `persist: "tmux"` profile carries `session` (`"qmux-<id>"`), the tmux session it attaches to on the Mac;
 `kill` and `close` end that session, a hub shutdown does not. Setup: [MAC.md](MAC.md).
+
+## Hosts (stage 12)
+
+```
+HostInfo = { id, label, color, kind: "local" | "remote" }
+```
+
+`hello.hosts` lists every host the hub knows: first `{ id: "pc", label: "PC", color: "blue", kind:
+"local" }` (the built-in ConPTY host), then each remote host of `config.hosts[]` / the legacy
+`config.mac` block (README, Hosts), e.g. `{ id: "mac", label: "MAC", color: "violet", kind: "remote" }`.
+`id` is `[a-z][a-z0-9-]{0,15}` (the value a profile's `host` and a Pane's `host` use), `label` is the
+badge text `[A-Z0-9-]{1,8}`, `color` is a name from the fixed palette `amber`, `teal`, `blue`,
+`violet`, `rose`, `emerald` (the browser maps it to a fixed class, never to a style value).
+
+Never sent: a host's ssh `target`, `port`, `identityFile`, `targetsDir`, `tunnel` flag, the legacy
+`ssh` program, or any other connection detail. The leak interlock (`src/interlock.js`) checks every
+message with a top-level `hosts` field: a non-empty list of objects with exactly the four HostInfo
+keys, unique ids, a host id and label of the forms above, a palette colour, `pc` first and only `pc`
+with `kind: "local"`. Anything else replaces the message with `{t: "error"}`.
 
 ## Tunnel
 

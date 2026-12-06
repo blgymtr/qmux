@@ -3,6 +3,7 @@
 // field may appear anywhere in it, a target carries only names and numbers, and its rules carry
 // only automatedAllowed, maxRPS and notes.
 import { redactText } from './redact.js';
+import { PUBLIC_HOST_KEYS, HOST_COLORS, HOST_ID, HOST_LABEL, LOCAL_HOST_ID } from './hosts.js';
 
 const FORBIDDEN_KEY = /^(cfg|config|api[-_]?keys?|\.?env|dotenv|secrets?|passwords?|passwd|tokens?|headers|cookies?|authorization|credentials?)$/i;
 export const RULE_KEYS = ['automatedAllowed', 'maxRPS', 'notes'];
@@ -23,6 +24,9 @@ const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 // pipe-pane (stage 11): `pipes` (and hello.pipes) is a list of { pane, name } only: a pane id and a
 // bare *.log file name, never a folder or the piped text. Window alerts (monitor-activity /
 // monitor-silence): `alerts` (and hello.alerts) is a list of { window, activity, silence } only.
+// Hosts (stage 12): a top-level `hosts` field (hello.hosts, or any later message) is a list of
+// { id, label, color, kind } only, pc first and the only local host: never an ssh target, port,
+// identity file, folder or tunnel flag.
 export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist',
   'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options', 'preview', 'buffers', 'buffer-saved', 'popup',
   'pipes', 'alerts']);
@@ -117,6 +121,29 @@ function checkAlerts(list, where) {
   return null;
 }
 
+function checkHosts(list, where) {
+  if (!Array.isArray(list)) return `${where} is not a list`;
+  if (list.length === 0) return `${where} is empty (pc is always there)`;
+  const ids = new Set();
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (!isObj(e)) return `${where}[${i}] is not an object`;
+    const k = onlyKeys(e, PUBLIC_HOST_KEYS);
+    if (k) return `${where}[${i}].${k} is not allowed`;
+    const missing = PUBLIC_HOST_KEYS.find((f) => e[f] === undefined);
+    if (missing) return `${where}[${i}].${missing} is missing`;
+    if (typeof e.id !== 'string' || (e.id !== LOCAL_HOST_ID && !HOST_ID.test(e.id))) return `${where}[${i}].id is not a host id`;
+    if (ids.has(e.id)) return `${where}[${i}].id is used twice`;
+    ids.add(e.id);
+    if (typeof e.label !== 'string' || !HOST_LABEL.test(e.label)) return `${where}[${i}].label is not a host label`;
+    if (!HOST_COLORS.includes(e.color)) return `${where}[${i}].color is not a palette colour`;
+    const local = i === 0;
+    if (local !== (e.id === LOCAL_HOST_ID)) return `${where}[${i}]: pc must come first, once`;
+    if (e.kind !== (local ? 'local' : 'remote')) return `${where}[${i}].kind must be ${local ? 'local' : 'remote'}`;
+  }
+  return null;
+}
+
 const relName = (s) => typeof s === 'string' && !ABS_PATH.test(s) && !/(^|[\\/])\.\.([\\/]|$)/.test(s);
 
 function checkGit(msg) {
@@ -205,6 +232,10 @@ export function interlockCheck(msg) {
     }
     const p = checkPopup(msg.popup, 'msg.popup');
     if (p) return { ok: false, why: p };
+  }
+  if (isObj(msg) && msg.hosts !== undefined) {
+    const h = checkHosts(msg.hosts, 'msg.hosts');
+    if (h) return { ok: false, why: h };
   }
   for (const [kind, check] of [['pipes', checkPipes], ['alerts', checkAlerts]]) {
     if (!isObj(msg) || (msg.t !== kind && msg[kind] === undefined)) continue;
