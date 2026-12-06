@@ -276,6 +276,15 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 Selecting text with the mouse copies it at once. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste
 (also in copy mode; a paste leaves copy mode first); `Ctrl+Shift+S` captures the active pane.
 
+Terminal ergonomics (stage 14.3): `set -g theme paper-light` (or `warm-dark`, the default,
+`slate-dark`, `high-contrast`) recolours every page and pane at once; `set -g font-size 15` sets the
+default font size (10-24). With a terminal focused, `Ctrl+=` / `Ctrl+-` change the font size of every
+pane in this browser only (kept in localStorage), `Ctrl+0` goes back to the hub's `font-size`; the
+page never zooms. `http://` / `https://` links in a pane (and OSC 8 hyperlinks) are underlined on hover
+and open in a new tab only with `Ctrl+Click` (`Cmd+Click` on macOS); a plain click still selects.
+Other schemes (`javascript:`, `data:`, `file:` ...), links with `user:pass@`, control characters, over
+2048 characters, or qmux's own `?t=` token URL never open.
+
 `Ctrl+Shift+V` into a `[PC]` pane pastes as before. When the paste reaches a remote pane (stage 13:
 the active pane is on `[MAC]`, `[VPS]`, ..., or it is in a synchronized window with any remote pane)
 the page hands the clipboard text to the hub as a send-to-pane without Enter: control characters
@@ -581,8 +590,9 @@ Safety rules:
 - **No OS programs.** There is no `run-shell`, `if-shell` or `respawn-pane`; new panes start only
   `config.json` profiles, picked by name. `display-popup` takes a profile too (`-p`), never a command.
 - **Safe options only:** `prefix` (`C-<letter>`), `history-limit` (100-50000), `mouse` (`on` / `off`),
-  `base-index` (0-9), `escape-time` (0-5000) and `display-panes-time` (100-10000 ms, default 1000;
-  stage 13). Anything else is refused.
+  `base-index` (0-9), `escape-time` (0-5000), `display-panes-time` (100-10000 ms, default 1000;
+  stage 13), `font-size` (10-24, default 14) and `theme` (`warm-dark`, `slate-dark`, `high-contrast`
+  or `paper-light`; stage 14.3). Anything else is refused.
 - **Bindings** use the prefix table only and must parse; a binding that holds a secret is refused.
 - **`send-keys`** to a remote pane (`[MAC]`, `[VM]`, `[VPS]`, ...) refuses text that `redact.js` would
   mask unless `--mask` (send it masked) or `--raw` (send it as is, logged) is given; the error names

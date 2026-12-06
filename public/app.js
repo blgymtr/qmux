@@ -3,29 +3,22 @@
 // asks for sizes and proposes layout changes. Authentication rides on the HttpOnly cookie set by the hub.
 import * as L from './layout.js';
 import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_KEY_HELP, COPY_HELP, TREE_HELP, BUFFER_HELP, FIND_HELP, copyModeKey, treeKey, bufferKey, findKey, displayPanesKey,
-  isCaptureKey, popupCommand, DISPLAY_PANES_MS, DISPLAY_PANES_MIN, DISPLAY_PANES_MAX } from './keys.js';
+  isCaptureKey, popupCommand, fontSizeKey, DISPLAY_PANES_MS, DISPLAY_PANES_MIN, DISPLAY_PANES_MAX } from './keys.js';
 import * as T from './tree.js';
 import * as CM from './copymode.js';
 import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, remoteStates, showTargetBar,
   sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel, syncBadge, popupRect,
   alertMarks, alertTitle, hostCatalog, hostColorClass, hostBadgeClass, profileGroups, clipboardRoute, paneAtIndex, findJump,
-  dropScrollback } from './ui.js';
+  dropScrollback, THEMES, themeName, FONT_SIZE_KEY, validFontSize, effectiveFontSize, fontSizeStep, safeLinkUrl, findLineLinks,
+  bufferLineText, linkClick } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
 
-const THEME = {
-  background: '#15110e', foreground: '#e9dfd1', cursor: '#f2a65a', cursorAccent: '#15110e',
-  selectionBackground: '#f2a65a55',
-  black: '#1d1814', red: '#e5674f', green: '#9fc46a', yellow: '#f2c14e',
-  blue: '#6fa8dc', magenta: '#c58ad8', cyan: '#5fc1b6', white: '#d9cbb8',
-  brightBlack: '#6b5d52', brightRed: '#ff8a70', brightGreen: '#b8dc85', brightYellow: '#ffd77a',
-  brightBlue: '#92c1ec', brightMagenta: '#dba8ea', brightCyan: '#86dcd2', brightWhite: '#fff5e8',
-};
-const SEARCH_DECOR = {
-  matchBackground: '#5a3d1f', matchBorder: '#8a5a2a', matchOverviewRuler: '#f2a65a',
-  activeMatchBackground: '#f2a65a', activeMatchBorder: '#ffd77a', activeMatchColorOverviewRuler: '#ffd77a',
-};
+// Stage 14.3: colours come from the hub's `theme` option (one of the ui.js THEMES presets).
+const currentTheme = () => THEMES[themeName(state.options.theme)];
+const IS_MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || '');
+const LINK_KEY = IS_MAC ? 'Cmd' : 'Ctrl';
 const ICONS = {
   zoom: '<svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 6V2h-4M2 10v4h4M14 10v4h-4"/></svg>',
   row: '<svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 2.5v11"/></svg>',
@@ -97,8 +90,8 @@ const HIST_KEY = 'qmux.cmdhist';
 const HIST_MAX = 100;
 const COMPLETE_ARGS = {
   'select-layout': L.LAYOUTS, selectl: L.LAYOUTS,
-  'set-option': ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time', 'display-panes-time'],
-  set: ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time', 'display-panes-time'],
+  'set-option': ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time', 'display-panes-time', 'font-size', 'theme'],
+  set: ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time', 'display-panes-time', 'font-size', 'theme'],
   'set-window-option': ['synchronize-panes', 'monitor-activity', 'monitor-silence'], setw: ['synchronize-panes', 'monitor-activity', 'monitor-silence'],
 };
 const baseIndex = () => Number(state.options['base-index']) || 0;
@@ -159,6 +152,121 @@ function muteQueries(term) {
   for (const n of [4, 10, 11, 12]) p.registerOscHandler(n, (data) => data.includes('?')); // colour queries
 }
 
+// ---------------------------------------------------------------- stage 14.3: theme, font size, links
+
+// The `theme` option: <html data-theme> for theme.css, and every open xterm (popups too) at once.
+function applyTheme() {
+  const name = themeName(state.options.theme);
+  if (document.documentElement.dataset.theme !== name) document.documentElement.dataset.theme = name;
+  const t = THEMES[name];
+  for (const pane of state.panes.values()) {
+    if (pane.themeName === name) continue;
+    pane.term.options.theme = { ...t.xterm };
+    pane.term.options.minimumContrastRatio = t.minimumContrastRatio;
+    pane.themeName = name;
+  }
+}
+
+// Font size: this browser's own size (localStorage qmux.fontSize, 10 to 24) when set, else the
+// hub's `font-size` option. An invalid stored value is removed.
+function storedFontSize() {
+  let raw = null;
+  try { raw = localStorage.getItem(FONT_SIZE_KEY); } catch { return null; }
+  if (raw === null) return null;
+  const v = validFontSize(raw);
+  if (v === null) { try { localStorage.removeItem(FONT_SIZE_KEY); } catch { /* private mode */ } }
+  return v;
+}
+const currentFontSize = () => effectiveFontSize(storedFontSize(), state.options['font-size']);
+
+// Every pane takes the size; the visible ones are fitted and their new cell counts go to the hub
+// like any other resize (the rest fit when they are shown).
+function applyFontSize() {
+  const size = currentFontSize();
+  let changed = false;
+  for (const pane of state.panes.values()) {
+    if (pane.term.options.fontSize === size) continue;
+    pane.term.options.fontSize = size;
+    changed = true;
+  }
+  if (changed) scheduleFit();
+  return size;
+}
+
+// Ctrl+= / Ctrl+- / Ctrl+0 in a terminal.
+function fontSizeAction(action) {
+  const step = fontSizeStep(currentFontSize(), action, state.options['font-size']);
+  try {
+    if (step.store === null) localStorage.removeItem(FONT_SIZE_KEY);
+    else localStorage.setItem(FONT_SIZE_KEY, String(step.store));
+  } catch { /* private mode: this page only */ }
+  const size = applyFontSize();
+  flash(step.store === null ? `font size ${size} (the hub's font-size)` : `font size ${size} (this browser; Ctrl+0 resets)`);
+}
+
+// Links. The hint follows the mouse over a link; only Ctrl+Click (Cmd+Click on macOS) opens it,
+// in a new tab without opener or referrer. A plain click stays a terminal click / selection.
+function linkHint(ev, url, refused = false) {
+  let hint = $('link-hint');
+  if (!hint) {
+    hint = el('div');
+    hint.id = 'link-hint';
+    document.body.append(hint);
+  }
+  hint.className = refused ? 'refused' : '';
+  if (refused) hint.textContent = 'link not opened: only plain http / https links (no credentials, no qmux token)';
+  else hint.replaceChildren(el('span', 'key', `${LINK_KEY}+Click`), ` to open ${url.length > 160 ? `${url.slice(0, 160)}...` : url}`);
+  hint.hidden = false;
+  const x = Math.min(ev.clientX + 12, window.innerWidth - 40);
+  const y = ev.clientY + 18 > window.innerHeight - 24 ? ev.clientY - 28 : ev.clientY + 18;
+  hint.style.left = `${Math.max(4, x)}px`;
+  hint.style.top = `${Math.max(4, y)}px`;
+}
+function hideLinkHint() { const h = $('link-hint'); if (h) h.hidden = true; }
+
+function openLink(ev, raw) {
+  if (!linkClick(ev, IS_MAC)) return;
+  const url = safeLinkUrl(raw, { hubOrigin: location.origin });
+  if (!url) { flash('link not opened: only plain http / https links (no credentials, no qmux token)'); return; }
+  if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+  hideLinkHint();
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+// OSC 8 hyperlinks (xterm's linkHandler option): the target goes through safeLinkUrl too, and the
+// hint shows the real target, not the text the program printed over it.
+const OSC_LINKS = {
+  allowNonHttpProtocols: false,
+  activate: (ev, uri) => openLink(ev, uri),
+  hover: (ev, uri) => { const url = safeLinkUrl(uri, { hubOrigin: location.origin }); linkHint(ev, url || '', !url); },
+  leave: () => hideLinkHint(),
+};
+
+// http(s) links in the pane text (findLineLinks on one buffer line); refused ones are not links.
+function textLinks(term) {
+  return {
+    provideLinks(y, done) {
+      const line = term.buffer.active.getLine(y - 1);
+      if (!line) { done(undefined); return; }
+      const { text, cols } = bufferLineText(line);
+      const links = [];
+      for (const m of findLineLinks(text)) {
+        const url = safeLinkUrl(m.url, { hubOrigin: location.origin });
+        if (!url) continue;
+        links.push({
+          text: m.url,
+          range: { start: { x: cols[m.start] + 1, y }, end: { x: cols[m.end - 1] + 1, y } },
+          decorations: { pointerCursor: false, underline: true },
+          activate: (ev) => openLink(ev, m.url),
+          hover: (ev) => linkHint(ev, url),
+          leave: () => hideLinkHint(),
+        });
+      }
+      done(links.length ? links : undefined);
+    },
+  };
+}
+
 function toolButton(icon, title, onClick, extra = '') {
   const b = el('button', extra);
   b.type = 'button';
@@ -209,9 +317,12 @@ function ensurePane(info) {
   slot.append(card);
   $('cards').append(slot);
 
+  const theme = currentTheme();
   const term = new Terminal({
-    cols: info.cols, rows: info.rows, scrollback: Number(state.options['history-limit']) || 5000, allowProposedApi: true, theme: THEME,
-    fontFamily: '"Cascadia Mono", Consolas, Menlo, "SF Mono", monospace', fontSize: 14, cursorBlink: true,
+    cols: info.cols, rows: info.rows, scrollback: Number(state.options['history-limit']) || 5000, allowProposedApi: true,
+    theme: { ...theme.xterm }, minimumContrastRatio: theme.minimumContrastRatio,
+    fontFamily: '"Cascadia Mono", Consolas, Menlo, "SF Mono", monospace', fontSize: currentFontSize(), cursorBlink: true,
+    linkHandler: OSC_LINKS, // OSC 8 hyperlinks: safeLinkUrl + Ctrl+Click, like the links found in the text
     ...(state.windowsPty ? { windowsPty: state.windowsPty } : {}), // same resize rules as the hub's screen
   });
   const fit = new FitAddon.FitAddon();
@@ -222,6 +333,7 @@ function ensurePane(info) {
   term.unicode.activeVersion = '11';
   muteQueries(term);
   term.open(termHost);
+  term.registerLinkProvider(textLinks(term));
   term.onData((data) => { if (state.copy !== id) send({ t: 'input', pane: id, data }); });
 
   // Clicking a pane makes it the active one; a mouse selection is copied as soon as it ends
@@ -241,7 +353,8 @@ function ensurePane(info) {
     }
   }, 0));
 
-  pane = { id, info, term, fit, search, slot, card, head: { host, dot, pin, title, size, pipe }, body, bar: null, exitNote: null };
+  pane = { id, info, term, fit, search, slot, card, head: { host, dot, pin, title, size, pipe }, body, bar: null, exitNote: null,
+    themeName: themeName(state.options.theme) };
   state.panes.set(id, pane);
   updateHead(pane);
   if (state.popup && state.popup.pane === id) mountPopup();
@@ -999,7 +1112,7 @@ function openSearch(id) {
     const next = el('button', '', 'next');
     const close = el('button', 'icon', 'x');
     prev.type = next.type = close.type = 'button';
-    const opts = (incremental) => ({ incremental, decorations: SEARCH_DECOR });
+    const opts = (incremental) => ({ incremental, decorations: { ...currentTheme().search } });
     input.addEventListener('input', () => pane.search.findNext(input.value, opts(true)));
     input.addEventListener('keydown', (ev) => {
       if (ev.key === 'Enter') { ev.preventDefault(); if (ev.shiftKey) pane.search.findPrevious(input.value, opts(false)); else pane.search.findNext(input.value, opts(false)); }
@@ -1961,6 +2074,8 @@ function applyOptions(msg) {
     try { state.prefix = new PrefixHandler(state.options.prefix, msg.bindings || {}); } catch { /* keep the old prefix */ }
   }
   state.prefix.setBindings(msg.bindings || {});
+  applyTheme();
+  applyFontSize();
   render();
 }
 
@@ -2027,6 +2142,10 @@ function onKeyDown(ev) {
   if (state.ask) { answerAsk(ev); return; }
   const r = state.prefix.keydown(ev);
   if (r) { consume(ev); command(r); return; }
+  // Ctrl+= / Ctrl+- / Ctrl+0 with a terminal focused (stage 14.3): the font size of every pane on
+  // this page. Never sent to the shell, and the browser does not zoom the page.
+  const fontKey = fontSizeKey(ev);
+  if (fontKey && ev.target instanceof Element && ev.target.closest('.term-host')) { consume(ev); fontSizeAction(fontKey); return; }
   const inField = ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement;
   // Ctrl+Shift+S before copy mode: the browser's "save page" never runs, in any mode.
   if (isCaptureKey(ev)) { consume(ev); capturePane(); return; }
@@ -2099,6 +2218,7 @@ function onMessage(msg) {
       state.catalog = { profiles: msg.profiles, workspaces: msg.workspaces, defaults: msg.defaults };
       state.hosts = hostCatalog(msg.hosts); // before any badge is drawn
       state.options = { ...state.options, ...(msg.options || {}) };
+      applyTheme(); // before the panes are made: they take the theme and font size from state.options
       state.commands = Array.isArray(msg.commands) ? msg.commands : [];
       setPipes(msg.pipes);
       setAlerts(msg.alerts);

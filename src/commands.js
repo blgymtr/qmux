@@ -24,7 +24,7 @@
 // Every reply is passed through redact.js (and the private-key mask) before it leaves.
 import * as L from '../public/layout.js';
 import { KEY_HELP, DEFAULT_LINES, parsePrefix, DISPLAY_PANES_MS, DISPLAY_PANES_MIN, DISPLAY_PANES_MAX } from '../public/keys.js';
-import { splitSize, popupPercent, popupCells, POPUP_DEFAULT, alertMarks } from '../public/ui.js';
+import { splitSize, popupPercent, popupCells, POPUP_DEFAULT, alertMarks, THEME_NAMES, DEFAULT_THEME, FONT_SIZE_MIN, FONT_SIZE_MAX, FONT_SIZE_DEFAULT } from '../public/ui.js';
 import { buildTree, treeText } from '../public/tree.js';
 import { redactText } from './redact.js';
 import { unmasked } from './interlock.js';
@@ -253,6 +253,10 @@ export const OPTIONS = {
   'escape-time': { def: 500, check: (v) => int(v, 'escape-time', 0, 5000) },
   // Stage 13: how long Ctrl+B q (display-panes) shows the pane numbers, in milliseconds.
   'display-panes-time': { def: DISPLAY_PANES_MS, check: (v) => int(v, 'display-panes-time', DISPLAY_PANES_MIN, DISPLAY_PANES_MAX) },
+  // Stage 14.3: the pages' default terminal font size (a browser may keep its own, Ctrl+= / - / 0)
+  // and the colour preset: one of four names, never free CSS.
+  'font-size': { def: FONT_SIZE_DEFAULT, check: (v) => int(v, 'font-size', FONT_SIZE_MIN, FONT_SIZE_MAX) },
+  theme: { def: DEFAULT_THEME, check: (v) => (THEME_NAMES.includes(v) ? v : fail(`theme must be one of: ${THEME_NAMES.join(', ')}`)) },
 };
 
 export function defaultOptions(config = {}) {

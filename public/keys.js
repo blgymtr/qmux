@@ -142,7 +142,21 @@ export const DIRECT_HELP = [
   ['Ctrl+Shift+C', 'copy the selection (also kept as a paste buffer)'],
   ['Ctrl+Shift+V', 'paste the clipboard (leaves copy mode first); into a remote pane a secret asks first: masked / as is / cancel'],
   ['Ctrl+Shift+S', 'save the active pane as plain text (evidence in a bugbounty target)'],
+  ['Ctrl+= / Ctrl+-', 'in a terminal: font size up / down in every pane (this browser only; 10 to 24)'],
+  ['Ctrl+0', 'in a terminal: back to the hub\'s font size (set -g font-size)'],
+  ['Ctrl+Click', 'open an http / https link from a pane in a new tab (Cmd+Click on macOS; a plain click selects)'],
 ];
+
+// Ctrl+= (also Ctrl++ and Ctrl+Shift+=), Ctrl+- and Ctrl+0 while a terminal has the focus (stage
+// 14.3): the page's font size. -> 'bigger' | 'smaller' | 'reset' | null. Ctrl+Shift+- (Ctrl+_,
+// readline's undo) is left to the shell.
+export function fontSizeKey(ev) {
+  if (!ev || !ev.ctrlKey || ev.altKey || ev.metaKey) return null;
+  if (ev.key === '=' || ev.key === '+') return 'bigger';
+  if (ev.key === '-' && !ev.shiftKey) return 'smaller';
+  if (ev.key === '0' && !ev.shiftKey) return 'reset';
+  return null;
+}
 
 // Copy mode (prefix [), for the help sheet.
 export const COPY_KEY_HELP = [

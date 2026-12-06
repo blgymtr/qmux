@@ -340,11 +340,29 @@ only appends to a file, never into a command (see pipe-pane).
 
 ```
 Options  = { prefix: "C-b", "history-limit": 5000, mouse: "on" | "off", "base-index": 0, "escape-time": 500,
-             "display-panes-time": 1000 }
+             "display-panes-time": 1000, "font-size": 14,
+             theme: "warm-dark" | "slate-dark" | "high-contrast" | "paper-light" }
 Bindings = { "<KeyboardEvent.key>": "command line" | null }   // null: an unbound default key
 ```
 
-Only those six options exist (`display-panes-time`, 100-10000 ms, since stage 13). `base-index` changes the window numbers in the status line, the
+Only those eight options exist (`display-panes-time`, 100-10000 ms, since stage 13; `font-size` and
+`theme` since stage 14.3). `font-size` (whole number 10-24, default 14) is the pages' default terminal
+font size; a page may keep its own size (localStorage `qmux.fontSize`, 10-24, `Ctrl+=` / `Ctrl+-` with
+a terminal focused, `Ctrl+0` removes it and goes back to the hub's value) and then sends the new pane
+sizes as ordinary `resize` messages. `theme` is one of four preset names, never CSS: the page sets
+`<html data-theme="...">` and gives every open xterm (popups too) the preset's palette
+(public/ui.js `THEMES`). The interlock refuses an `options` message (or `hello.options`) whose
+`font-size` is not a whole number from 10 to 24, whose `theme` is not a preset name, whose values are
+not short plain strings or numbers, or that has keys other than `t`, `options` and `bindings`.
+
+Links (stage 14.3, browser only): http(s) URLs in pane text and OSC 8 hyperlinks open only on
+`Ctrl+Click` (`Cmd+Click` on macOS), in a new tab with `noopener,noreferrer`; a plain click stays a
+terminal click. Every target passes `safeLinkUrl` first: `http:` / `https:` only, at most 2048
+characters, trailing punctuation trimmed (a closing bracket stays when the URL opens one), no
+credentials, whitespace, control or bidi characters or backslashes, and never a URL with a `t` query
+parameter on the hub's origin or port (qmux's own token URL). Nothing about links goes over the wire.
+
+`base-index` changes the window numbers in the status line, the
 sidebar, the digit keys and window targets; `mouse off` stops clicks from selecting panes and divider drags from resizing them;
 `history-limit` sets the browser scrollback. A binding key is one printable character or `Space`
 (stored as `" "`); the browser checks bindings before its own keys, and `Space`, `{`, `}`, `P` and

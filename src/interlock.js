@@ -4,6 +4,7 @@
 // only automatedAllowed, maxRPS and notes.
 import { redactText } from './redact.js';
 import { PUBLIC_HOST_KEYS, HOST_COLORS, HOST_ID, HOST_LABEL, LOCAL_HOST_ID } from './hosts.js';
+import { THEME_NAMES, FONT_SIZE_MIN, FONT_SIZE_MAX } from '../public/ui.js';
 
 const FORBIDDEN_KEY = /^(cfg|config|api[-_]?keys?|\.?env|dotenv|secrets?|passwords?|passwd|tokens?|headers|cookies?|authorization|credentials?)$/i;
 export const RULE_KEYS = ['automatedAllowed', 'maxRPS', 'notes'];
@@ -215,6 +216,27 @@ function checkPaneList(list, where) {
   return null;
 }
 
+// `options` (and hello.options), stage 14.3: a flat object of short plain values. font-size, when
+// there, is a whole number from 10 to 24 and theme one of the four preset names - the page turns
+// them into an xterm font size and a data-theme attribute, so nothing else may pass. `options`
+// carries exactly { t, options, bindings }.
+export const OPTIONS_MSG_KEYS = ['t', 'options', 'bindings'];
+export const OPTION_VALUE_MAX = 64;
+function checkOptions(o, where) {
+  if (!isObj(o)) return `${where} is not an object`;
+  for (const [k, v] of Object.entries(o)) {
+    if (typeof v === 'number' ? !Number.isFinite(v) : typeof v !== 'string' || v.length > OPTION_VALUE_MAX || unmasked(v)) {
+      return `${where}[${JSON.stringify(k.slice(0, 40))}] is not a short plain value`;
+    }
+  }
+  const fs = o['font-size'];
+  if (fs !== undefined && !(Number.isInteger(fs) && fs >= FONT_SIZE_MIN && fs <= FONT_SIZE_MAX)) {
+    return `${where}["font-size"] is not a whole number from ${FONT_SIZE_MIN} to ${FONT_SIZE_MAX}`;
+  }
+  if (o.theme !== undefined && !THEME_NAMES.includes(o.theme)) return `${where}.theme is not a theme preset (${THEME_NAMES.join(', ')})`;
+  return null;
+}
+
 // `clear-history` (stage 14.2): exactly { t: 'clear-history', pane: <pane id> }, nothing else.
 function checkClearHistory(msg) {
   const k = onlyKeys(msg, CLEAR_HISTORY_KEYS);
@@ -372,6 +394,14 @@ export function interlockCheck(msg) {
   if (isObj(msg) && msg.t === 'sent') {
     const s = checkSent(msg);
     if (s) return { ok: false, why: s };
+  }
+  if (isObj(msg) && (msg.t === 'options' || msg.options !== undefined)) {
+    if (msg.t === 'options') {
+      const k = onlyKeys(msg, OPTIONS_MSG_KEYS);
+      if (k) return { ok: false, why: `msg.${k} is not allowed` };
+    }
+    const o = checkOptions(msg.options, 'msg.options');
+    if (o) return { ok: false, why: o };
   }
   if (isObj(msg) && msg.t === 'clear-history') {
     const c = checkClearHistory(msg);

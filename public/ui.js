@@ -459,3 +459,222 @@ export function dropScrollback(term) {
   term.options.scrollback = keep;
   if (typeof term.scrollToBottom === 'function') term.scrollToBottom();
 }
+
+// ---------------------------------------------------------------- stage 14.3: terminal ergonomics
+
+// Theme presets. The hub's `theme` option is one of these names, never free CSS: the page sets
+// <html data-theme="..."> (theme.css has the matching custom properties) and gives every xterm the
+// palette below. warm-dark is the original look. minimumContrastRatio lets xterm.js lift program
+// colours that would be hard to read on the background (1 = off).
+export const THEME_NAMES = Object.freeze(['warm-dark', 'slate-dark', 'high-contrast', 'paper-light']);
+export const DEFAULT_THEME = 'warm-dark';
+export const XTERM_COLOR_KEYS = Object.freeze(['background', 'foreground', 'cursor', 'cursorAccent', 'selectionBackground',
+  'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
+  'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite']);
+export const SEARCH_DECOR_KEYS = Object.freeze(['matchBackground', 'matchBorder', 'matchOverviewRuler',
+  'activeMatchBackground', 'activeMatchBorder', 'activeMatchColorOverviewRuler']);
+
+const preset = (label, minimumContrastRatio, xterm, search) => Object.freeze({
+  label, minimumContrastRatio, xterm: Object.freeze(xterm), search: Object.freeze(search),
+});
+
+export const THEMES = Object.freeze({
+  'warm-dark': preset('warm dark (amber)', 1, {
+    background: '#15110e', foreground: '#e9dfd1', cursor: '#f2a65a', cursorAccent: '#15110e', selectionBackground: '#f2a65a55',
+    black: '#1d1814', red: '#e5674f', green: '#9fc46a', yellow: '#f2c14e',
+    blue: '#6fa8dc', magenta: '#c58ad8', cyan: '#5fc1b6', white: '#d9cbb8',
+    brightBlack: '#6b5d52', brightRed: '#ff8a70', brightGreen: '#b8dc85', brightYellow: '#ffd77a',
+    brightBlue: '#92c1ec', brightMagenta: '#dba8ea', brightCyan: '#86dcd2', brightWhite: '#fff5e8',
+  }, {
+    matchBackground: '#5a3d1f', matchBorder: '#8a5a2a', matchOverviewRuler: '#f2a65a',
+    activeMatchBackground: '#f2a65a', activeMatchBorder: '#ffd77a', activeMatchColorOverviewRuler: '#ffd77a',
+  }),
+  'slate-dark': preset('slate dark (blue)', 1, {
+    background: '#11151b', foreground: '#d8dee9', cursor: '#7cb7ff', cursorAccent: '#11151b', selectionBackground: '#7cb7ff44',
+    black: '#1c222b', red: '#e06c75', green: '#98c379', yellow: '#e5c07b',
+    blue: '#61afef', magenta: '#c678dd', cyan: '#56b6c2', white: '#c8ced8',
+    brightBlack: '#6b7685', brightRed: '#ff7b86', brightGreen: '#b5e08f', brightYellow: '#f0d197',
+    brightBlue: '#8cc8ff', brightMagenta: '#d99cf0', brightCyan: '#7fd1db', brightWhite: '#f5f7fa',
+  }, {
+    matchBackground: '#24364d', matchBorder: '#3d5a80', matchOverviewRuler: '#7cb7ff',
+    activeMatchBackground: '#7cb7ff', activeMatchBorder: '#b9d9ff', activeMatchColorOverviewRuler: '#b9d9ff',
+  }),
+  'high-contrast': preset('high contrast (black)', 7, {
+    background: '#000000', foreground: '#ffffff', cursor: '#ffd700', cursorAccent: '#000000', selectionBackground: '#3a6fff99',
+    black: '#262626', red: '#ff5f5f', green: '#5fff5f', yellow: '#ffff5f',
+    blue: '#5fafff', magenta: '#ff5fff', cyan: '#5fffff', white: '#e5e5e5',
+    brightBlack: '#a8a8a8', brightRed: '#ff8787', brightGreen: '#87ff87', brightYellow: '#ffff87',
+    brightBlue: '#87cfff', brightMagenta: '#ff87ff', brightCyan: '#87ffff', brightWhite: '#ffffff',
+  }, {
+    matchBackground: '#5c4a00', matchBorder: '#ffd700', matchOverviewRuler: '#ffd700',
+    activeMatchBackground: '#ffd700', activeMatchBorder: '#ffffff', activeMatchColorOverviewRuler: '#ffffff',
+  }),
+  'paper-light': preset('paper light', 4.5, {
+    background: '#fbf8f3', foreground: '#24211d', cursor: '#a8520f', cursorAccent: '#fbf8f3', selectionBackground: '#a8520f33',
+    black: '#24292f', red: '#c0262d', green: '#116329', yellow: '#7a5200',
+    blue: '#0b5cb5', magenta: '#7a3db0', cyan: '#136f75', white: '#6e7781',
+    brightBlack: '#57606a', brightRed: '#a40e26', brightGreen: '#1a7f37', brightYellow: '#633c01',
+    brightBlue: '#1f6fd0', brightMagenta: '#8a4fd0', brightCyan: '#2a7f95', brightWhite: '#8c959f',
+  }, {
+    matchBackground: '#f5d9b8', matchBorder: '#c98a4a', matchOverviewRuler: '#a8520f',
+    activeMatchBackground: '#f0b070', activeMatchBorder: '#a8520f', activeMatchColorOverviewRuler: '#a8520f',
+  }),
+});
+
+// A theme option value -> a preset name (anything else is the default).
+export const themeName = (v) => (typeof v === 'string' && THEME_NAMES.includes(v) ? v : DEFAULT_THEME);
+
+// Font size: the hub's `font-size` option is the default; a browser may keep its own in
+// localStorage (FONT_SIZE_KEY), changed with Ctrl+= / Ctrl+- / Ctrl+0.
+export const FONT_SIZE_MIN = 10;
+export const FONT_SIZE_MAX = 24;
+export const FONT_SIZE_DEFAULT = 14;
+export const FONT_SIZE_KEY = 'qmux.fontSize';
+
+// A whole number from 10 to 24 (a number, or a string of digits as localStorage keeps it) -> that
+// number; anything else -> null.
+export function validFontSize(v) {
+  if (typeof v === 'string') return /^\d{1,2}$/.test(v) ? validFontSize(Number(v)) : null;
+  return Number.isInteger(v) && v >= FONT_SIZE_MIN && v <= FONT_SIZE_MAX ? v : null;
+}
+
+// Any number -> the nearest size from 10 to 24; not a number -> the default.
+export function clampFontSize(v) {
+  const n = Number(v);
+  if (typeof v === 'boolean' || v === null || v === '' || !Number.isFinite(n)) return FONT_SIZE_DEFAULT;
+  return Math.min(FONT_SIZE_MAX, Math.max(FONT_SIZE_MIN, Math.round(n)));
+}
+
+// The size a page uses: its own stored size when valid, else the hub's option, else 14.
+export function effectiveFontSize(stored, hubOption) {
+  return validFontSize(stored) ?? validFontSize(hubOption) ?? FONT_SIZE_DEFAULT;
+}
+
+// One Ctrl+= / Ctrl+- / Ctrl+0 step. action: 'bigger' | 'smaller' | 'reset'.
+// -> { size, store }: store is the number to keep in localStorage, or null to remove the key.
+export function fontSizeStep(current, action, hubOption) {
+  const hub = validFontSize(hubOption) ?? FONT_SIZE_DEFAULT;
+  if (action === 'reset') return { size: hub, store: null };
+  const cur = clampFontSize(current);
+  const size = action === 'bigger' ? Math.min(FONT_SIZE_MAX, cur + 1) : action === 'smaller' ? Math.max(FONT_SIZE_MIN, cur - 1) : cur;
+  return { size, store: size };
+}
+
+// Safe links. Only Ctrl+Click (Cmd+Click on macOS) opens one, and only an http / https URL that
+// safeLinkUrl accepts. A plain click stays a terminal click.
+export const LINK_MAX = 2048;
+export const linkClick = (ev, isMac) => Boolean(ev) && !ev.altKey && (isMac ? ev.metaKey === true : ev.ctrlKey === true);
+
+const TRIM_TAIL = new Set(['.', ',', ';', ':', '!', '?', '"', "'", '>']);
+const CLOSE_OPEN = new Map([[')', '('], [']', '['], ['}', '{']]);
+
+// The end of s[start, end) once trailing punctuation is trimmed. A closing bracket stays only when
+// the URL has a matching opening one (https://en.wikipedia.org/wiki/Tmux_(software) keeps its ')').
+function trimLinkEnd(s, start, end) {
+  const count = new Map([['(', 0], [')', 0], ['[', 0], [']', 0], ['{', 0], ['}', 0]]);
+  for (let i = start; i < end; i++) if (count.has(s[i])) count.set(s[i], count.get(s[i]) + 1);
+  while (end > start) {
+    const c = s[end - 1];
+    if (TRIM_TAIL.has(c)) { end--; continue; }
+    if (CLOSE_OPEN.has(c) && count.get(c) > count.get(CLOSE_OPEN.get(c))) { count.set(c, count.get(c) - 1); end--; continue; }
+    break;
+  }
+  return end;
+}
+
+// Whitespace, control characters (C0, DEL, C1), invisible and bidi-control characters, and the
+// backslash (URL parsers read it as '/') never appear in a link qmux opens. Checked by code point.
+function badLinkChar(c) {
+  return c <= 0x20 || (c >= 0x7f && c <= 0xa0) || c === 0xad || c === 0x61c || c === 0x1680 || c === 0x180e
+    || (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f) || (c >= 0x205f && c <= 0x206f)
+    || c === 0x3000 || c === 0xfeff || (c >= 0xfff9 && c <= 0xfffb) || c === 0x5c;
+}
+function hasBadLinkChar(s) {
+  for (let i = 0; i < s.length; i++) if (badLinkChar(s.charCodeAt(i))) return true;
+  return false;
+}
+
+const effectivePort = (u) => u.port || (u.protocol === 'https:' ? '443' : '80');
+
+// qmux's own token URL: a `t` query parameter on the hub's origin, or on any host at the hub's port
+// (the token URL names 127.0.0.1, a LAN or tailnet address; the page may be on another name).
+function hubTokenUrl(u, hubOrigin) {
+  if (!u.searchParams.has('t') || !hubOrigin) return false;
+  let hub;
+  try { hub = new URL(String(hubOrigin)); } catch { return false; }
+  return u.origin === hub.origin || effectivePort(u) === effectivePort(hub);
+}
+
+// A link found in a pane (or an OSC 8 hyperlink target) -> the normalized URL to open, or null.
+// http: and https: only, at most 2048 characters, trailing punctuation trimmed (balanced), no
+// credentials (user@ / user:pass@), no whitespace or control characters, never qmux's token URL.
+export function safeLinkUrl(raw, { hubOrigin } = {}) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > LINK_MAX) return null;
+  if (hasBadLinkChar(raw)) return null;
+  const s = raw.slice(0, trimLinkEnd(raw, 0, raw.length));
+  const scheme = /^https?:\/\//i.exec(s);
+  if (!scheme) return null;
+  const rest = s.slice(scheme[0].length);
+  let a = rest.length;
+  for (const ch of ['/', '?', '#']) { const k = rest.indexOf(ch); if (k >= 0 && k < a) a = k; }
+  const authority = rest.slice(0, a);
+  if (!authority || authority.includes('@')) return null;
+  let u;
+  try { u = new URL(s); } catch { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (u.username || u.password || !u.hostname) return null;
+  if (u.href.length > LINK_MAX || hasBadLinkChar(u.href)) return null;
+  if (hubTokenUrl(u, hubOrigin)) return null;
+  return u.href;
+}
+
+// Characters that end a link in pane text: whitespace and control characters, anything past ASCII,
+// and " < > ` \ (quotes and brackets inside a URL stay; trimLinkEnd drops them at the end).
+const linkStop = (c) => c <= 0x20 || c >= 0x7f || c === 0x22 || c === 0x3c || c === 0x3e || c === 0x60 || c === 0x5c;
+const wordChar = (c) => (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) || c === 0x5f;
+
+// 'http://' -> 7, 'https://' -> 8 at s[i] (any case), else 0.
+function schemeAt(s, i) {
+  if (s.slice(i, i + 4).toLowerCase() !== 'http') return 0;
+  let j = i + 4;
+  if (s[j] === 's' || s[j] === 'S') j++;
+  return s.slice(j, j + 3) === '://' ? j + 3 - i : 0;
+}
+
+export const LINKS_PER_LINE = 256;
+
+// http(s) links in one line of pane text -> [{ start, end, url }] (end exclusive, string indexes).
+// One pass, no backtracking regex: each character is looked at a fixed number of times.
+export function findLineLinks(text) {
+  const s = String(text);
+  const n = s.length;
+  const out = [];
+  let i = 0;
+  while (i < n && out.length < LINKS_PER_LINE) {
+    const c = s.charCodeAt(i);
+    const len = (c === 0x68 || c === 0x48) && (i === 0 || !wordChar(s.charCodeAt(i - 1))) ? schemeAt(s, i) : 0;
+    if (!len) { i++; continue; }
+    let j = i + len;
+    while (j < n && !linkStop(s.charCodeAt(j))) j++;
+    const end = trimLinkEnd(s, i, j);
+    if (end > i + len) out.push({ start: i, end, url: s.slice(i, end) });
+    i = Math.max(j, i + 1);
+  }
+  return out;
+}
+
+// One xterm.js buffer line -> { text, cols }: the line's characters, and for each string index the
+// cell column it sits in (a wide character takes two cells, so they differ). Duck-typed on the
+// public IBufferLine API (length, getCell(x).getChars() / getWidth()).
+export function bufferLineText(line) {
+  let text = '';
+  const cols = [];
+  for (let x = 0; x < line.length; x++) {
+    const cell = line.getCell(x);
+    if (!cell) break;
+    if (cell.getWidth() === 0) continue; // the second half of a wide character
+    const ch = cell.getChars() || ' ';
+    for (let k = 0; k < ch.length; k++) { text += ch[k]; cols.push(x); }
+  }
+  return { text, cols };
+}

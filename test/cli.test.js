@@ -184,6 +184,22 @@ test('Ctrl+B : over the WebSocket: cmd, broadcast options, guarded replies', asy
   assert.equal(res.ok, true);
   const opt = await c.waitFor((m) => m.t === 'options' && m.options.mouse === 'on');
   assert.equal(interlockCheck(opt).ok, true);
+  // Stage 14.3: font-size and theme reach every page through the same guarded message.
+  c.send({ t: 'cmd', line: 'set -g font-size 15', req: 70 });
+  assert.equal((await c.waitFor((m) => m.t === 'cmd-result' && m.req === 70)).ok, true);
+  c.send({ t: 'cmd', line: 'set -g theme paper-light', req: 71 });
+  assert.equal((await c.waitFor((m) => m.t === 'cmd-result' && m.req === 71)).ok, true);
+  const themed = await c.waitFor((m) => m.t === 'options' && m.options.theme === 'paper-light');
+  assert.equal(themed.options['font-size'], 15);
+  assert.equal(interlockCheck(themed).ok, true);
+  c.send({ t: 'cmd', line: 'set -g theme "body{}"', req: 72 });
+  assert.match((await c.waitFor((m) => m.t === 'cmd-result' && m.req === 72)).error, /theme must be one of/);
+  c.send({ t: 'cmd', line: 'set -u font-size', req: 73 });
+  await c.waitFor((m) => m.t === 'cmd-result' && m.req === 73);
+  c.send({ t: 'cmd', line: 'set -u theme', req: 74 });
+  await c.waitFor((m) => m.t === 'cmd-result' && m.req === 74);
+  assert.equal(hub.cmdCtx.options.theme, 'warm-dark');
+  assert.equal(hub.cmdCtx.options['font-size'], 14);
   c.send({ t: 'cmd', line: `rename-window "${JWT}"`, req: 8 });
   await c.waitFor((m) => m.t === 'cmd-result' && m.req === 8);
   c.send({ t: 'cmd', line: 'lsw', req: 9 });

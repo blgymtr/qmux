@@ -185,3 +185,203 @@ test('target bar: shown only in a bugbounty workspace', async () => {
   assert.equal(showTargetBar('bugbounty'), true);
   for (const t of ['general', 'home', undefined, null, '']) assert.equal(showTargetBar(t), false, String(t));
 });
+
+// ---------------------------------------------------------------- stage 14.3
+
+const HUB = { hubOrigin: 'http://127.0.0.1:7791' };
+const ch = (n) => String.fromCharCode(n);
+
+test('safeLinkUrl: http and https only, every other scheme refused', async () => {
+  const { safeLinkUrl } = await import('../public/ui.js');
+  assert.equal(safeLinkUrl('https://example.com/a?b=1#c', HUB), 'https://example.com/a?b=1#c');
+  assert.equal(safeLinkUrl('http://example.com', HUB), 'http://example.com/', 'normalized');
+  assert.equal(safeLinkUrl('HTTPS://EXAMPLE.com/Path', HUB), 'https://example.com/Path');
+  for (const bad of ['javascript:alert(1)', 'JaVaScRiPt:alert(1)', ' javascript:alert(1)', 'data:text/html,<b>x</b>',
+    'DATA:text/html;base64,PGI+', 'file:///C:/Windows/win.ini', 'file://server/share', 'vbscript:msgbox(1)', 'ftp://example.com/',
+    'mailto:a@example.com', 'ssh://example.com', 'chrome://settings', 'about:blank', 'blob:https://example.com/x',
+    '//example.com/x', 'example.com', 'http:example.com', 'http:/example.com', 'http:///example.com', 'https://', '',
+    'java' + ch(9) + 'script:alert(1)', 'http' + ch(0) + '://example.com']) {
+    assert.equal(safeLinkUrl(bad, HUB), null, JSON.stringify(bad));
+  }
+  for (const v of [null, undefined, 42, {}, ['https://example.com']]) assert.equal(safeLinkUrl(v, HUB), null);
+});
+
+test('safeLinkUrl: no credentials, control characters, whitespace or backslashes', async () => {
+  const { safeLinkUrl } = await import('../public/ui.js');
+  for (const bad of ['http://user:pass@example.com/', 'https://user@example.com/', 'https://@example.com/', 'https://a:b@c@example.com/',
+    'https://example.com' + ch(92) + '@evil.example/', 'https://evil.example' + ch(92) + 'example.com',
+    'https://example.com/a b', 'https://example.com/a' + ch(9) + 'b', 'https://example.com/' + ch(7), 'https://example.com/' + ch(0x1b) + '[31m',
+    'https://example.com/' + ch(0x7f), 'https://example.com/' + ch(0x85), 'https://example.com/' + ch(0xa0),
+    'https://example.com/' + ch(0x200b), 'https://example.com/' + ch(0x202e) + 'gpj.exe', 'https://example.com/' + ch(0x2028),
+    'https://example.com/' + ch(0xfeff), 'https://example.com/x' + ch(10)]) {
+    assert.equal(safeLinkUrl(bad, HUB), null, JSON.stringify(bad));
+  }
+  assert.equal(safeLinkUrl('https://example.com/user@host', HUB), 'https://example.com/user@host', 'an @ in the path is not a credential');
+  assert.equal(safeLinkUrl('https://example.com/?mail=a@b.example', HUB), 'https://example.com/?mail=a@b.example');
+});
+
+test('safeLinkUrl: length cap and qmux token URLs', async () => {
+  const { safeLinkUrl, LINK_MAX } = await import('../public/ui.js');
+  assert.equal(LINK_MAX, 2048);
+  const base = 'https://example.com/';
+  assert.equal(safeLinkUrl(base + 'a'.repeat(LINK_MAX - base.length), HUB).length, LINK_MAX);
+  assert.equal(safeLinkUrl(base + 'a'.repeat(LINK_MAX - base.length + 1), HUB), null);
+  assert.equal(safeLinkUrl(base + 'a'.repeat(100000), HUB), null);
+  // The hub's own token URL, on its origin or any host at its port; the hub page without a token is fine.
+  for (const bad of ['http://127.0.0.1:7791/?t=abc', 'http://127.0.0.1:7791/?x=1&t=abc', 'http://127.0.0.1:7791/?t=',
+    'http://localhost:7791/?t=abc', 'http://[::1]:7791/?t=abc', 'http://100.64.0.1:7791/?t=abc', 'http://192.0.2.10:7791/x?t=abc']) {
+    assert.equal(safeLinkUrl(bad, HUB), null, bad);
+  }
+  assert.equal(safeLinkUrl('http://127.0.0.1:7791/', HUB), 'http://127.0.0.1:7791/');
+  assert.equal(safeLinkUrl('http://127.0.0.1:8080/?t=abc', HUB), 'http://127.0.0.1:8080/?t=abc', 'another port is another server');
+  assert.equal(safeLinkUrl('https://example.com/?t=5', HUB), 'https://example.com/?t=5');
+  assert.equal(safeLinkUrl('https://example.com/?t=5', { hubOrigin: 'https://example.com' }), null, 'same origin as the hub');
+  assert.equal(safeLinkUrl('http://example.com:443/?t=5', { hubOrigin: 'https://qmux.example' }), null, 'the hub port, as the default https port');
+});
+
+test('safeLinkUrl: trailing punctuation is trimmed, balanced brackets stay', async () => {
+  const { safeLinkUrl } = await import('../public/ui.js');
+  const wiki = 'https://en.wikipedia.org/wiki/Tmux_(software)';
+  assert.equal(safeLinkUrl(wiki, HUB), wiki);
+  assert.equal(safeLinkUrl(`${wiki}).`, HUB), wiki);
+  assert.equal(safeLinkUrl(`${wiki},`, HUB), wiki);
+  for (const tail of ['.', ',', ';', ':', '!', '?', '"', "'", '>', ')', ']', '}', '.)', '),', '"!', '?)]}']) {
+    assert.equal(safeLinkUrl(`https://example.com/a${tail}`, HUB), 'https://example.com/a', tail);
+  }
+  assert.equal(safeLinkUrl('https://example.com/[x]', HUB), 'https://example.com/[x]');
+  assert.equal(safeLinkUrl('https://example.com/{x}', HUB), 'https://example.com/%7Bx%7D');
+  assert.equal(safeLinkUrl('https://example.com/a.b', HUB), 'https://example.com/a.b', 'a dot inside stays');
+  assert.equal(safeLinkUrl('https://example.com:8443/', HUB), 'https://example.com:8443/');
+});
+
+test('findLineLinks: positions, several links, punctuation and word boundaries', async () => {
+  const { findLineLinks } = await import('../public/ui.js');
+  const line = 'see https://a.example/x), and (http://b.example/y_(z)). "https://c.example" xhttp://no.example http:// HTTPS://D.EXAMPLE/q';
+  const got = findLineLinks(line);
+  assert.deepEqual(got.map((l) => l.url), ['https://a.example/x', 'http://b.example/y_(z)', 'https://c.example', 'HTTPS://D.EXAMPLE/q']);
+  for (const l of got) assert.equal(line.slice(l.start, l.end), l.url);
+  assert.deepEqual(findLineLinks('https://a.example'), [{ start: 0, end: 17, url: 'https://a.example' }]);
+  assert.deepEqual(findLineLinks('<https://a.example/b>'), [{ start: 1, end: 20, url: 'https://a.example/b' }]);
+  assert.deepEqual(findLineLinks('[doc](https://a.example/d.md).'), [{ start: 6, end: 28, url: 'https://a.example/d.md' }]);
+  assert.deepEqual(findLineLinks('a' + ch(92) + 'https://a.example b'), [{ start: 2, end: 19, url: 'https://a.example' }]);
+  assert.deepEqual(findLineLinks('no links here, javascript:alert(1) data:x file:///etc/passwd'), []);
+  assert.deepEqual(findLineLinks(''), []);
+  assert.deepEqual(findLineLinks('https://a.example' + ch(0x4e2d) + 'x').map((l) => l.url), ['https://a.example'], 'stops before non-ASCII');
+});
+
+test('findLineLinks: adversarial lines finish fast (linear scan)', async () => {
+  const { findLineLinks, LINKS_PER_LINE } = await import('../public/ui.js');
+  const lines = [
+    'http://' + '('.repeat(100000) + ')'.repeat(100000),
+    'http://'.repeat(50000),
+    'h'.repeat(300000),
+    'https://a' + '.'.repeat(300000),
+    'https://a/' + ')'.repeat(300000),
+    'http:/'.repeat(60000),
+    ('x https://a.example/' + '('.repeat(50)).repeat(5000),
+  ];
+  const t0 = process.hrtime.bigint();
+  for (const s of lines) findLineLinks(s);
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert.ok(ms < 1000, `took ${ms} ms`);
+  assert.equal(findLineLinks('https://a.example '.repeat(1000)).length, LINKS_PER_LINE);
+});
+
+test('bufferLineText maps string indexes to cells (wide characters take two)', async () => {
+  const { bufferLineText, findLineLinks } = await import('../public/ui.js');
+  // A fake xterm IBufferLine: a wide character, then its empty second half, then a link.
+  const cells = [[ch(0x4e2d), 2], ['', 0], [' ', 1], ...[...'https://a.example'].map((c) => [c, 1])];
+  const line = { length: cells.length, getCell: (x) => (x < cells.length ? { getChars: () => cells[x][0], getWidth: () => cells[x][1] } : undefined) };
+  const { text, cols } = bufferLineText(line);
+  assert.equal(text, ch(0x4e2d) + ' https://a.example');
+  const [l] = findLineLinks(text);
+  assert.equal(cols[l.start], 3);
+  assert.equal(cols[l.end - 1], cells.length - 1);
+});
+
+test('linkClick: Ctrl+Click, or Cmd+Click on macOS, never a plain click', async () => {
+  const { linkClick } = await import('../public/ui.js');
+  assert.equal(linkClick({ ctrlKey: true }, false), true);
+  assert.equal(linkClick({ ctrlKey: true, shiftKey: true }, false), true);
+  assert.equal(linkClick({}, false), false);
+  assert.equal(linkClick({ metaKey: true }, false), false);
+  assert.equal(linkClick({ ctrlKey: true, altKey: true }, false), false);
+  assert.equal(linkClick({ metaKey: true }, true), true);
+  assert.equal(linkClick({ ctrlKey: true }, true), false);
+  assert.equal(linkClick(null, false), false);
+});
+
+test('THEMES: exactly the four presets, each with a complete palette', async () => {
+  const { THEMES, THEME_NAMES, DEFAULT_THEME, XTERM_COLOR_KEYS, SEARCH_DECOR_KEYS, themeName } = await import('../public/ui.js');
+  assert.deepEqual(Object.keys(THEMES), ['warm-dark', 'slate-dark', 'high-contrast', 'paper-light']);
+  assert.deepEqual([...THEME_NAMES], Object.keys(THEMES));
+  assert.equal(DEFAULT_THEME, 'warm-dark');
+  assert.equal(XTERM_COLOR_KEYS.length, 21, '5 base colours + 16 ANSI colours');
+  assert.ok(Object.isFrozen(THEMES));
+  for (const [name, t] of Object.entries(THEMES)) {
+    assert.ok(Object.isFrozen(t) && Object.isFrozen(t.xterm) && Object.isFrozen(t.search), name);
+    assert.deepEqual(Object.keys(t.xterm).sort(), [...XTERM_COLOR_KEYS].sort(), name);
+    assert.deepEqual(Object.keys(t.search).sort(), [...SEARCH_DECOR_KEYS].sort(), name);
+    for (const v of [...Object.values(t.xterm), ...Object.values(t.search)]) assert.match(v, /^#[0-9a-f]{6}([0-9a-f]{2})?$/, `${name}: ${v}`);
+    assert.ok(t.minimumContrastRatio >= 1 && t.minimumContrastRatio <= 21, name);
+    assert.notEqual(t.xterm.foreground, t.xterm.background, name);
+  }
+  assert.equal(THEMES['warm-dark'].xterm.background, '#15110e', 'warm-dark keeps the original look');
+  assert.equal(themeName('paper-light'), 'paper-light');
+  for (const v of ['', 'PAPER-LIGHT', 'red', '#fff', 'warm-dark;color:red', undefined, null, 3, '__proto__', 'constructor']) assert.equal(themeName(v), 'warm-dark', String(v));
+});
+
+test('theme.css has a block per preset and its panel matches the xterm background', async () => {
+  const fs = await import('node:fs');
+  const { THEMES } = await import('../public/ui.js');
+  const css = fs.readFileSync(new URL('../public/theme.css', import.meta.url), 'utf8');
+  for (const [name, t] of Object.entries(THEMES)) {
+    const at = css.indexOf(`:root[data-theme="${name}"]`);
+    assert.ok(at >= 0, name);
+    const block = css.slice(at, css.indexOf('}', at));
+    assert.match(block, new RegExp(`--panel: ${t.xterm.background};`), `${name}: --panel is the terminal background`);
+  }
+});
+
+test('font size: bounds, stored values, Ctrl+= / Ctrl+- / Ctrl+0 steps', async () => {
+  const { FONT_SIZE_MIN, FONT_SIZE_MAX, FONT_SIZE_DEFAULT, FONT_SIZE_KEY, validFontSize, clampFontSize, effectiveFontSize, fontSizeStep } = await import('../public/ui.js');
+  assert.deepEqual([FONT_SIZE_MIN, FONT_SIZE_MAX, FONT_SIZE_DEFAULT, FONT_SIZE_KEY], [10, 24, 14, 'qmux.fontSize']);
+  for (const [v, want] of [[10, 10], [24, 24], ['15', 15], [9, null], [25, null], ['9', null], ['abc', null], ['15px', null], ['1e1', null],
+    ['', null], [14.5, null], [null, null], [undefined, null], [true, null], ['015', null], [' 15', null]]) {
+    assert.equal(validFontSize(v), want, JSON.stringify(v));
+  }
+  for (const [v, want] of [[5, 10], [99, 24], [14.4, 14], ['18', 18], ['x', 14], [NaN, 14], [null, 14], [Infinity, 14], [true, 14]]) {
+    assert.equal(clampFontSize(v), want, String(v));
+  }
+  assert.equal(effectiveFontSize('18', 15), 18, 'the browser size wins');
+  assert.equal(effectiveFontSize(null, 15), 15);
+  assert.equal(effectiveFontSize('99', 15), 15, 'an invalid stored value is ignored');
+  assert.equal(effectiveFontSize(null, 'x'), 14);
+  assert.deepEqual(fontSizeStep(14, 'bigger', 14), { size: 15, store: 15 });
+  assert.deepEqual(fontSizeStep(24, 'bigger', 14), { size: 24, store: 24 });
+  assert.deepEqual(fontSizeStep(10, 'smaller', 14), { size: 10, store: 10 });
+  assert.deepEqual(fontSizeStep(18, 'reset', 16), { size: 16, store: null });
+  assert.deepEqual(fontSizeStep(18, 'reset', 99), { size: 14, store: null });
+});
+
+test('fontSizeKey: Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0 only', async () => {
+  const { fontSizeKey, DIRECT_HELP, PrefixHandler } = await import('../public/keys.js');
+  const k = (key, mods = {}) => fontSizeKey({ key, ctrlKey: true, shiftKey: false, altKey: false, metaKey: false, ...mods });
+  assert.equal(k('='), 'bigger');
+  assert.equal(k('+', { shiftKey: true }), 'bigger');
+  assert.equal(k('=', { shiftKey: true }), 'bigger');
+  assert.equal(k('-'), 'smaller');
+  assert.equal(k('_', { shiftKey: true }), null, 'Ctrl+_ stays readline undo');
+  assert.equal(k('-', { shiftKey: true }), null);
+  assert.equal(k('0'), 'reset');
+  for (const mods of [{ ctrlKey: false }, { altKey: true }, { metaKey: true }]) {
+    assert.equal(k('=', mods), null);
+    assert.equal(k('0', mods), null);
+  }
+  for (const key of ['b', 'c', 'v', 's', '1', '9', 'Enter']) assert.equal(k(key), null, key);
+  assert.equal(fontSizeKey(null), null);
+  for (const key of ['Ctrl+= / Ctrl+-', 'Ctrl+0', 'Ctrl+Click']) assert.ok(DIRECT_HELP.some(([x]) => x === key), key);
+  // The prefix handler never takes them (the prefix is Ctrl + a letter).
+  const p = new PrefixHandler('C-b');
+  for (const key of ['=', '-', '0', '+']) assert.equal(p.keydown({ key, ctrlKey: true, altKey: false, metaKey: false }), null, key);
+});

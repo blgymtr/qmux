@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import * as L from '../public/layout.js';
 import { tokenize, parseArgs, execute, runLine, sourceText, keyBytes, findCommand, commandNames, quoteWord, defaultOptions } from '../src/commands.js';
 import { PrefixHandler } from '../public/keys.js';
+import { interlockCheck } from '../src/interlock.js';
 
 const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvbWVyIn0.c2lnbmF0dXJlLXZhbHVl';
 
@@ -335,6 +336,65 @@ test('set-option accepts only the safe options', async () => {
     assert.match((await run(ctx, `set ${bad}`)).error, /unknown or unsafe option/, bad);
   }
   assert.match((await run(ctx, 'show-options')).output, /^base-index 1$/m);
+});
+
+test('font-size and theme options (stage 14.3): whole numbers 10..24 and four presets only', async () => {
+  const ctx = fakeCtx();
+  assert.equal(ctx.options['font-size'], 14);
+  assert.equal(ctx.options.theme, 'warm-dark');
+  assert.equal((await run(ctx, 'set -g font-size 15')).ok, true);
+  assert.equal(ctx.options['font-size'], 15);
+  for (const bad of ['9', '25', 'abc', '14.5', '-14', '1e1', '15px', "''"]) {
+    const r = await run(ctx, `set -g font-size ${bad}`);
+    assert.equal(r.ok, false, bad);
+    assert.match(r.error, /font-size must be a whole number from 10 to 24/, bad);
+    assert.equal(ctx.options['font-size'], 15, `${bad}: the value stays`);
+  }
+  assert.match((await run(ctx, 'set font-size')).error, /needs a value/);
+  assert.equal((await run(ctx, 'set -u font-size')).ok, true);
+  assert.equal(ctx.options['font-size'], 14);
+  for (const name of ['slate-dark', 'high-contrast', 'paper-light', 'warm-dark']) {
+    assert.equal((await run(ctx, `set -g theme ${name}`)).ok, true, name);
+    assert.equal(ctx.options.theme, name);
+  }
+  await run(ctx, 'set theme paper-light');
+  for (const bad of ['Paper-Light', 'red', "'#ffffff'", "'warm-dark;color:red'", 'url(x)', '__proto__', 'constructor', "''"]) {
+    const r = await run(ctx, `set theme ${bad}`);
+    assert.equal(r.ok, false, bad);
+    assert.match(r.error, /theme must be one of: warm-dark, slate-dark, high-contrast, paper-light/, bad);
+    assert.equal(ctx.options.theme, 'paper-light', `${bad}: the value stays`);
+  }
+  assert.equal((await run(ctx, 'set -u theme')).ok, true);
+  assert.equal(ctx.options.theme, 'warm-dark');
+  assert.match((await run(ctx, 'show-options font-size')).output, /^font-size 14$/);
+  assert.match((await run(ctx, 'show-options')).output, /^theme warm-dark$/m);
+  // qmux.conf lines take the same path.
+  const r = await sourceText(ctx, 'set -g font-size 18\nset -g theme slate-dark\nset -g font-size 30\n', 'qmux.conf');
+  assert.equal(ctx.options['font-size'], 18);
+  assert.equal(ctx.options.theme, 'slate-dark');
+  assert.match(JSON.stringify(r), /qmux\.conf:3/);
+  // What the hub broadcasts passes the interlock.
+  assert.equal(interlockCheck({ t: 'options', options: { ...ctx.options }, bindings: {} }).ok, true);
+  assert.equal(interlockCheck({ t: 'hello', options: defaultOptions({}) }).ok, true);
+});
+
+test('interlock: options carry only valid font-size / theme values and short plain values', () => {
+  const ok = (options, extra = {}) => interlockCheck({ t: 'options', options, bindings: {}, ...extra }).ok;
+  assert.equal(ok({}), true);
+  assert.equal(ok({ 'font-size': 10, theme: 'high-contrast' }), true);
+  assert.equal(ok({ 'font-size': 24, theme: 'paper-light' }), true);
+  for (const fs of [9, 25, 14.5, '14', null, true, NaN, -1, [14], { v: 14 }]) assert.equal(ok({ 'font-size': fs }), false, String(fs));
+  for (const th of ['red', 'Warm-Dark', '', 'warm-dark ', 'body{display:none}', 3, null, ['warm-dark'], { name: 'warm-dark' }]) {
+    assert.equal(ok({ theme: th }), false, JSON.stringify(th));
+  }
+  assert.equal(ok({ prefix: 'C-b', mouse: 'on' }), true);
+  assert.equal(ok({ x: 'y'.repeat(65) }), false, 'option values are short');
+  assert.equal(ok({ x: `a ${JWT}` }), false, 'and never carry a secret');
+  assert.equal(ok({ x: { nested: 1 } }), false);
+  assert.equal(ok({}, { extra: 1 }), false, 'options is exactly { t, options, bindings }');
+  assert.equal(interlockCheck({ t: 'options', options: 'warm-dark', bindings: {} }).ok, false);
+  assert.equal(interlockCheck({ t: 'hello', options: { theme: 'neon' } }).ok, false, 'hello.options too');
+  assert.equal(interlockCheck({ t: 'hello', options: { 'font-size': 99 } }).ok, false);
 });
 
 test('bind-key / unbind-key and the browser prefix handler', async () => {
