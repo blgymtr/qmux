@@ -8,7 +8,7 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel or Tailscale. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 12 of 12** - real shells in the browser through xterm.js, panes that outlive the browser,
+> Status: **stage 13 done** - real shells in the browser through xterm.js, panes that outlive the browser,
 > windows and splits shared by every client, tmux keys (`Ctrl+B`), search, copy mode and detach
 > ([docs/PROTOCOL.md](docs/PROTOCOL.md)). `[MAC]` panes over ssh that reconnect in place, optional tmux
 > persistence, reverse tunnel or Tailscale for the Mac's browser ([docs/MAC.md](docs/MAC.md)).
@@ -21,6 +21,8 @@ output sit side by side in panes, and either machine can type into them.
 > `synchronize-panes`, `display-popup`, masked `pipe-pane` logs and `monitor-activity` / `monitor-silence`.
 > More hosts: `hosts[]` adds `[VM]`, `[VPS]` and other ssh hosts next to `[PC]` and `[MAC]`, each
 > with its own badge colour, tmux persistence, in-place reconnect and the same secret check.
+> Daily-use tmux core: `display-panes`, masked `find-window`, live `reload-config`, tmux-like `-d`
+> focus, and `save-layout` / `restore-layout` that keep structure only (no pane text).
 > See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in
@@ -662,3 +664,7 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
   pane start, never run on the PC. Workspace `hostCwds` folders are checked like `macCwd` (no `..`).
 - `display-popup` starts `config.json` profiles only and never runs a command; `pipe-pane` writes
   only bare file names under `run/pipes/` and never pipes into a program.
+- `save-layout` writes structure only to `run/session-state.json` (git-ignored): window names, split
+  trees, profile and host ids, window options. No pane text, scrollback, history, buffers, folders or
+  connection details; a tampered or oversized file is refused whole, and restore starts `config.json`
+  profiles only. `find-window` matches masked text only, so a search cannot confirm a secret.
