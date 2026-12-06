@@ -8,7 +8,7 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel or Tailscale. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 13 done** - real shells in the browser through xterm.js, panes that outlive the browser,
+> Status: **stage 14 done** - real shells in the browser through xterm.js, panes that outlive the browser,
 > windows and splits shared by every client, tmux keys (`Ctrl+B`), search, copy mode and detach
 > ([docs/PROTOCOL.md](docs/PROTOCOL.md)). `[MAC]` panes over ssh that reconnect in place, optional tmux
 > persistence, reverse tunnel or Tailscale for the Mac's browser ([docs/MAC.md](docs/MAC.md)).
@@ -23,6 +23,9 @@ output sit side by side in panes, and either machine can type into them.
 > with its own badge colour, tmux persistence, in-place reconnect and the same secret check.
 > Daily-use tmux core: `display-panes`, masked `find-window`, live `reload-config`, tmux-like `-d`
 > focus, and `save-layout` / `restore-layout` that keep structure only (no pane text).
+> tmux parity: `last-window` / `last-pane`, `swap-window`, `move-window`, `switch-client`, pinned pane
+> titles (`select-pane -T`) and `clear-history`; four theme presets, a per-browser font size and
+> safe `Ctrl+Click` links.
 > See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in

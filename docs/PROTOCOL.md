@@ -260,6 +260,11 @@ Since stage 14 the `layout` broadcast passes the interlock too (`GUARDED` has `l
 forbidden-key walk, a `layout` message carries exactly `t` and `layout`, and in it (and in
 `hello.layout`) `lastWindow` must be a window id, every window's `lastActive` a pane id and
 `lastWorkspace` a plain workspace name (a string of at most 40 characters that `redact.js` leaves alone).
+At the end of stage 14 `GUARDED` (src/interlock.js) holds: `hello`, `status`, `target`, `burp`,
+`bola`, `burp-action`, `signals`, `captured`, `shortlist`, `gitstatus`, `gitdiff`, `workspaces`,
+`wsresult`, `sent`, `cmd-result`, `options`, `preview`, `buffers`, `buffer-saved`, `popup`, `pipes`,
+`alerts`, `layout`, `pane`, `panes`, `spawned` and `clear-history`. A new hub -> client message type
+joins this list with its own strict check and a test before it ships.
 
 The target bar is drawn only while the current window belongs to a `bugbounty` workspace; `general`
 workspaces get the full height for their panes.
@@ -360,7 +365,10 @@ Links (stage 14.3, browser only): http(s) URLs in pane text and OSC 8 hyperlinks
 terminal click. Every target passes `safeLinkUrl` first: `http:` / `https:` only, at most 2048
 characters, trailing punctuation trimmed (a closing bracket stays when the URL opens one), no
 credentials, whitespace, control or bidi characters or backslashes, and never a URL with a `t` query
-parameter on the hub's origin or port (qmux's own token URL). Nothing about links goes over the wire.
+parameter on the hub's origin or port (qmux's own token URL). A URL the terminal wrapped across rows
+is read as one link (the scan follows at most 2048 + 64 cells each way; a link cut there is dropped),
+so a wrapped token URL is refused as a whole and never linked in pieces. Nothing about links goes over
+the wire.
 
 `base-index` changes the window numbers in the status line, the
 sidebar, the digit keys and window targets; `mouse off` stops clicks from selecting panes and divider drags from resizing them;
