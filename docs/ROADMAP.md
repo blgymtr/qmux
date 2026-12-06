@@ -3,6 +3,9 @@
 qmux is built in small stages. Each stage ends with tests, a commit and a push.
 The full feature list is in [DESIGN.md](DESIGN.md).
 
+**v1.0.0** closes the general tmux core (stages 1-14). Scripting needs such as `display-message -p`
+wait for the bug bounty harness stage (v1.1).
+
 | Stage | Scope | State |
 | --- | --- | --- |
 | 1 | Repository, secure hub (token, Host/Origin checks, `QMUX_TOKEN`), hand-written WebSocket, security tests, launcher | done |

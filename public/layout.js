@@ -206,9 +206,17 @@ function removeNode(node, pane) {
   return { dir: node.dir, children: kids, sizes: sizes.map((x) => x / sum) };
 }
 
+// When the current window goes away (kill-window, Ctrl+B &, or its last pane closes), focus goes
+// back to the last window like tmux, as long as that one is still open; otherwise to the window
+// that now has the closed one's index (or the one before it, at the end). tidyLast then drops the
+// lastWindow that has just become current.
 function dropEmptyWindows(s, prevIndex) {
   s.windows = s.windows.filter((w) => w.root);
   if (!findWindow(s, s.current)) {
+    if (Number.isInteger(s.lastWindow) && findWindow(s, s.lastWindow)) {
+      s.current = s.lastWindow;
+      return s;
+    }
     const i = Math.min(Math.max(prevIndex, 0), s.windows.length - 1);
     s.current = s.windows.length ? s.windows[i].id : null;
   }

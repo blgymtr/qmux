@@ -193,6 +193,10 @@ zoom, break / join, restore with select) records them, on the hub and in the bro
 only when they still point at a window / a workspace that has windows / a pane of that window and are
 not the current window / workspace / active pane themselves, so a closed window or pane is forgotten
 and a client cannot plant a stale or forged value. `removePane` drops them the same way.
+When the current window goes away (`kill-window`, `Ctrl+B &`, or its last pane closes), focus goes
+back to `lastWindow` like tmux, if that window is still open; without one it goes to the window that
+now has the closed window's index (or the one before it, at the end of the list). Closing a window
+that is not current changes neither `current` nor `lastWindow`.
 `session-state.json` (save-layout) never stores them.
 
 `sync: true` (stage 11) means the window option `synchronize-panes` is on; the field is left out when

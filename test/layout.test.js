@@ -231,10 +231,29 @@ test('layout: removePane, keepFocus and sanitizeLayout keep the last fields cons
   const gone = L.removePane(s, 4);
   assert.equal(gone.lastWindow, undefined);
   assert.equal(gone.lastWorkspace, undefined);
-  // The current window closes: the neighbour becomes current and the last window stays valid.
+  // The current window closes: like tmux, the last window becomes current (not the neighbour), and
+  // a lastWindow equal to the current window is dropped.
   const c = L.removePane(L.selectWindow(three(), 2), 3);
-  assert.equal(c.current, 3, 'the neighbour, as before stage 14');
-  assert.equal(c.lastWindow, 1);
+  assert.equal(c.current, 1, 'the last window, like tmux');
+  assert.equal(c.lastWindow, undefined);
+  assert.equal(c.lastWorkspace, 'bb', 'the last workspace still has windows');
+  // Without a last window: the neighbour at the closed window's index, as before.
+  const noLast = { ...L.selectWindow(three(), 2) };
+  delete noLast.lastWindow;
+  const n = L.removePane(noLast, 3);
+  assert.equal(n.current, 3, 'the neighbour when there is no last window');
+  // A last window that is no longer open is not followed: the neighbour again.
+  const stale = { ...L.selectWindow(three(), 2), lastWindow: 99 };
+  assert.equal(L.removePane(stale, 3).current, 3);
+  // The last window at the end of the list: focus goes back there, not to the neighbour before it.
+  let e = L.selectWindow(L.selectWindow(three(), 3), 2);
+  assert.equal(e.lastWindow, 3);
+  e = L.removePane(e, 3);
+  assert.equal(e.current, 3);
+  // A window that is not current closes: the current window and its last window do not change.
+  const other = L.removePane(L.selectWindow(three(), 2), 4);
+  assert.equal(other.current, 2);
+  assert.equal(other.lastWindow, 1);
   // -d: the focus and its memory stay as they were.
   const before = three();
   const added = L.addWindow(before, { pane: 9, workspace: 'bb' });
