@@ -89,7 +89,8 @@ test('copy mode keys', () => {
   assert.equal(hostTag('vps'), 'VPS');
   assert.equal(hostTag('vm'), 'VM');
   assert.equal(hostTag(undefined), 'PC');
-  assert.equal(hostTag('<b>'), 'PC');
+  // Stage 12.3: a host the page cannot read is REMOTE (like the hub's hostLabel), never [PC].
+  assert.equal(hostTag('<b>'), 'REMOTE');
 });
 
 test('target bar: mac state from the tunnel or the [MAC] panes', async () => {

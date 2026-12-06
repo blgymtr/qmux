@@ -124,6 +124,21 @@ The `mac` block itself is carried over as it is and checked where it is used, as
   `paste-buffer`, `Ctrl+B ]` / `Ctrl+B #` pastes and synchronized windows, with the real label in
   every message (`pane 4 is [VPS] and the text holds a secret ...`).
 
+### Host badges in the browser (stage 12)
+
+Every host badge (`[PC]`, `[MAC]`, `[VM]`, `[VPS]`, ...) takes its label and colour from
+`hello.hosts`: pane title bars, the sidebar's pane rows, choose-tree (`Ctrl+B s` / `w`) rows and its
+preview head, the send-to-pane list, choose-buffer, the Signals board and the secret question. Each
+palette colour is one fixed CSS class (`c-amber`, `c-teal`, `c-blue`, `c-violet`, `c-rose`,
+`c-emerald` in `public/theme.css`); the page never uses a value from the hub as CSS. `[PC]` stays
+blue and `[MAC]` violet, so a mac-only config looks as before. A host id the page does not know
+shows as its id in upper case in grey; a host it cannot read shows as `[REMOTE]`, never `[PC]`. A
+reconnecting pane's ring blinks in its host's colour.
+
+The new-window profile picker tags every profile with its host (`[VPS] vps tmux`); when the profiles
+span more than two hosts they are grouped by host as well. The hub's profile lists (`display-popup`
+refusal, an unknown profile name) name the host of each profile too: `-p pwsh [PC] | vps-tmux [VPS]`.
+
 ## Using it
 
 The page has three columns: workspaces, windows and panes on the left; the panes of the current window
@@ -156,6 +171,13 @@ qmux is a general terminal first. The top bar appears only while the current win
 height. It shows, left to right:
 
 `TARGET` (picker) | `SCOPE` (LOCKED / NONE) | `RPS` | `AUTO` (OK / MANUAL ONLY) | `MAC` | `BURP 8080` | `MCP 9876` | `CB 8787` | `LOCAL-AI`
+
+- **Remote links** (stage 12): with one or two remote hosts each gets a segment, `MAC: UP`,
+  `VPS: DOWN` (`UP` while one of its panes is connected, `DOWN` when all of them are reconnecting,
+  `-` without panes; the mac host follows the reverse tunnel when the hub runs one). With three or
+  more remote hosts one calm summary replaces them, `REMOTE: 2/3 UP` over the hosts that have panes
+  (`REMOTE: -` when none has), and its tooltip lists every host; the segment shrinks with an ellipsis
+  before anything else, so the bar never overflows. A config without remote hosts shows no link.
 
 - Targets are the folders of cyber-base's `targets/` (`QMUX_TARGETS_DIR` > `targetsDir` >
   `QMUX_CYBER_BASE` / `cyberBaseDir` + `/targets` > `E:/bugbounty/targets`). Only `scope.txt` and
@@ -279,9 +301,17 @@ the same sheet as send-to-pane; the CLI and the prompt need `--mask` or `--raw`.
 on for the current window: whatever you type into one of its panes goes to every live pane of that
 window (exited and reconnecting panes are skipped). Run it again (no value) to toggle it off, or give
 `on` / `off`; `-t` names another window. The flag lives on the window in the shared layout, so every
-page sees it. The status line shows a green **SYNC** chip for the current window, and the sidebar an
-`S` next to the window. A window that holds both `[PC]` and `[MAC]` panes shows **SYNC [PC+MAC]** in
-the warning colour (and `S!` in the sidebar): every key then reaches both machines.
+page sees it. The status line shows a chip for the current window, and the sidebar a mark next to
+the window, by the hosts its panes run on (labels from `hosts`, stage 12):
+
+| panes on | status line chip | sidebar |
+|---|---|---|
+| one host (all `[PC]`, all `[VPS]`, ...) | **SYNC** (green) | `S` |
+| two hosts: `[PC]` and one remote host | **SYNC [PC+MAC]**, **SYNC [PC+VPS]** (warning colour) | `S!` |
+| two remote hosts, no `[PC]` | **SYNC [MAC+VPS]** (labels in `hosts` order; warning) | `S!` |
+| more than two hosts | **SYNC [MIXED]** (warning) | `S!` |
+
+A warning means every key reaches more than one machine; the chip's tooltip names them all.
 
 There is no default key (tmux has none either); bind one if you like, for example
 `bind S setw synchronize-panes`.

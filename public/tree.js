@@ -23,10 +23,12 @@ function workspaceList(layout, workspaces) {
   return list;
 }
 
-// A pane's host id as the hub sends it (pc, mac, vm, vps, ...); anything else counts as pc.
-const plainHostId = (h) => (typeof h === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(h) ? h : 'pc');
+// A pane's host id as the hub sends it (pc, mac, vm, vps, ...). No host is the PC; a string that is
+// not a host id becomes '?' (labelled REMOTE), so a pane is never shown as [PC] by mistake.
+const plainHostId = (h) => (h === undefined || h === null ? 'pc' : typeof h === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(h) ? h : '?');
 // Default host label: the id in upper case (a hosts[] entry's default label; pc -> PC, mac -> MAC).
-const idLabel = (h) => plainHostId(h).toUpperCase().slice(0, 8);
+// The browser passes hello.hosts labels instead (ui.js hostTag), the hub its host list's labels.
+const idLabel = (h) => (plainHostId(h) === '?' ? 'REMOTE' : plainHostId(h).toUpperCase().slice(0, 8));
 
 // The visible rows. pane(id) -> pane info ({ host, title, state }) or null; base: base-index;
 // expanded: Set of open keys; all: every node open (the CLI's text tree).

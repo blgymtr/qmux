@@ -136,7 +136,10 @@ HostInfo = { id, label, color, kind: "local" | "remote" }
 `config.mac` block (README, Hosts), e.g. `{ id: "mac", label: "MAC", color: "violet", kind: "remote" }`.
 `id` is `[a-z][a-z0-9-]{0,15}` (the value a profile's `host` and a Pane's `host` use), `label` is the
 badge text `[A-Z0-9-]{1,8}`, `color` is a name from the fixed palette `amber`, `teal`, `blue`,
-`violet`, `rose`, `emerald` (the browser maps it to a fixed class, never to a style value).
+`violet`, `rose`, `emerald` (the browser maps it to a fixed class `c-<colour>`, never to a style
+value; an unknown colour or host id gets the grey `c-unknown`). The browser takes every host badge,
+label and the top bar's remote links from this list (`hostCatalog` in `public/ui.js`); a hub that
+sends no `hosts` is read as `[PC]` + `[MAC]`.
 
 Never sent: a host's ssh `target`, `port`, `identityFile`, `targetsDir`, `tunnel` flag, the legacy
 `ssh` program, or any other connection detail. The leak interlock (`src/interlock.js`) checks every
@@ -465,8 +468,9 @@ every remote pane that got the unmasked text by label (`[VPS] pane 4`), never th
 it); a `cmd-result` says `sent to <n> synchronized panes` / `pasted into <n> synchronized panes`.
 
 The browser shows a `SYNC` chip in the status line for the current window and an `S` next to the
-window in the sidebar; a window that holds both `[PC]` and `[MAC]` panes shows `SYNC [PC+MAC]` (and
-`S!`) in the warning colour (`syncBadge` in `public/ui.js`). There is no default key; `bind S setw
+window in the sidebar; a window whose panes run on two hosts shows `SYNC [PC+VPS]` / `SYNC [MAC+VPS]`
+(labels from `hello.hosts`), on more than two `SYNC [MIXED]`, both with `S!` in the warning colour
+(`syncBadge` in `public/ui.js`). There is no default key; `bind S setw
 synchronize-panes` makes one.
 
 ## pipe-pane (stage 11)

@@ -5,9 +5,9 @@ import * as L from './layout.js';
 import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_KEY_HELP, COPY_HELP, TREE_HELP, BUFFER_HELP, copyModeKey, treeKey, bufferKey, isCaptureKey, popupCommand } from './keys.js';
 import * as T from './tree.js';
 import * as CM from './copymode.js';
-import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, macState, showTargetBar,
+import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, remoteStates, showTargetBar,
   sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel, syncBadge, popupRect,
-  alertMarks, alertTitle } from './ui.js';
+  alertMarks, alertTitle, hostCatalog, hostColorClass, hostBadgeClass, profileGroups } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -37,6 +37,7 @@ const state = {
   panes: new Map(),            // id -> pane view
   layout: L.emptyLayout(),     // shared with every client through the hub
   catalog: { profiles: [], workspaces: [], defaults: {} },
+  hosts: hostCatalog(undefined), // stage 12: hello.hosts as id -> { id, label, color, kind }, pc first
   req: 0, pending: new Map(),  // spawn req -> what to do with the new pane
   sizeReq: new Map(),          // pane id -> size asked for and not yet confirmed
   prefix: new PrefixHandler('C-b'),
@@ -123,7 +124,14 @@ const el = (tag, cls, text) => {
 };
 const titleOf = (id) => { const p = state.panes.get(id); return p ? p.info.title : ''; };
 const currentWin = () => L.currentWindow(state.layout);
-const hostOfPane = (id) => { const p = state.panes.get(id); return p ? p.info.host : undefined; };
+const hostOfPane = (id) => { const p = state.panes.get(id); return p ? (p.info.host || 'pc') : undefined; };
+// Host labels and badges (stage 12) come from hello.hosts; colours are fixed classes (theme.css).
+const tagOf = (host) => hostTag(host, state.hosts);
+const hostBadge = (host) => el('span', hostBadgeClass(host, state.hosts), tagOf(host));
+const hostName = (host) => (host === 'mac' && tagOf(host) === 'MAC' ? 'the Mac' : `[${tagOf(host)}]`);
+const syncOf = (win) => syncBadge(win, hostOfPane, state.hosts);
+// A state dot; a reconnecting remote pane's ring takes its host's colour.
+const dotClass = (info) => `dot ${info.state}${info.state === 'reconnecting' ? ` ${hostColorClass(info.host, state.hosts)}` : ''}`;
 const activePane = () => { const w = currentWin(); return w ? state.panes.get(w.active) : null; };
 
 // ---------------------------------------------------------------- terminals
@@ -160,7 +168,7 @@ function ensurePane(info) {
   const slot = el('div', 'slot off');
   const card = el('div', 'card');
   const head = el('div', 'card-head');
-  const host = el('span', `host ${info.host}`, hostTag(info.host));
+  const host = hostBadge(info.host);
   const dot = el('span', 'dot');
   const title = el('span', 'title');
   const size = el('span', 'size');
@@ -233,15 +241,16 @@ function ensurePane(info) {
 
 function updateHead(pane) {
   const { info, head } = pane;
-  head.host.className = `host ${info.host}`;
-  head.host.textContent = hostTag(info.host);
-  head.dot.className = `dot ${info.state}`;
+  head.host.className = hostBadgeClass(info.host, state.hosts);
+  head.host.textContent = tagOf(info.host);
+  head.host.title = info.host && info.host !== 'pc' ? `remote pane on ${hostName(info.host)} (ssh)` : 'local pane on the PC';
+  head.dot.className = dotClass(info);
   head.dot.title = info.state === 'exited' ? `exited (${info.exitCode})`
-    : info.state === 'reconnecting' ? `link to the Mac lost - reconnecting (attempt ${info.reconnects || 1})`
+    : info.state === 'reconnecting' ? `link to ${hostName(info.host)} lost - reconnecting (attempt ${info.reconnects || 1})`
       : info.state;
   head.title.textContent = info.title;
   head.title.title = `${info.title} - ${info.profile} in ${info.workspace} (${info.workspaceType})`
-    + (info.session ? ` - tmux session ${info.session} on the Mac` : '');
+    + (info.session ? ` - tmux session ${info.session} on ${hostName(info.host)}` : '');
   head.size.textContent = `${info.cols}x${info.rows}`;
   const piped = state.pipes.get(info.id);
   head.pipe.hidden = !piped;
@@ -397,8 +406,8 @@ function renderTree() {
       // monitor-activity / monitor-silence (stage 11): # and ~ from the hub, never on the current window.
       const marks = win.id === layout.current ? '' : alertMarks(state.alerts.get(win.id));
       if (marks) { const a = el('span', 'alerted', marks); a.title = alertTitle(state.alerts.get(win.id)); wr.append(a); }
-      const sync = syncBadge(win, hostOfPane);
-      if (sync) { const s = el('span', `synced ${sync.cls}`, sync.short); s.title = sync.title; wr.append(s); }
+      const sync = syncOf(win);
+      if (sync) { const s = el('span', `synced ${sync.cls}`, sync.short); s.title = `${sync.text}: ${sync.title}`; wr.append(s); }
       wr.title = 'Click to show, double-click to rename';
       wr.addEventListener('click', () => { commitLayout(L.selectWindow(state.layout, win.id)); focusActive(true); });
       wr.addEventListener('dblclick', () => {
@@ -412,7 +421,7 @@ function renderTree() {
           if (!p) continue;
           const pr = el('button', 'pane-row' + (id === win.active ? ' active' : ''));
           pr.type = 'button';
-          pr.append(el('span', `host ${p.info.host}`, hostTag(p.info.host)), el('span', `dot ${p.info.state}`), el('span', 'label', p.info.title));
+          pr.append(hostBadge(p.info.host), el('span', dotClass(p.info)), el('span', 'label', p.info.title));
           pr.addEventListener('click', () => selectPane(id));
           box.append(pr);
         }
@@ -531,8 +540,9 @@ function toggleWorkspaceForm(open = !$('ws-form-host').hasChildNodes()) {
 
 function renderStatus() {
   $('windows').textContent = state.layout.windows.length ? statusWindows(state.layout, titleOf, 24, baseIndex(), (id) => state.alerts.get(id)) : '-';
-  // synchronize-panes (stage 11): the current window's badge; a [PC]+[MAC] window warns.
-  const sync = syncBadge(currentWin(), hostOfPane);
+  // synchronize-panes (stage 11): the current window's badge; a window on two or more hosts warns
+  // (SYNC [PC+VPS], SYNC [MIXED]).
+  const sync = syncOf(currentWin());
   const chip = $('chip-sync');
   chip.hidden = !sync;
   if (sync) { chip.textContent = sync.text; chip.className = `chip ${sync.cls}`; chip.title = sync.title; }
@@ -820,7 +830,7 @@ function badge(n) {
 
 // Clicking a signal shows the pane it came from, if that pane is still open.
 function focusSignal(e) {
-  if (e.pane === null || e.pane === undefined) { flash(`${signalWhere(e)}: no pane to show`); return; }
+  if (e.pane === null || e.pane === undefined) { flash(`${signalWhere(e, state.hosts)}: no pane to show`); return; }
   if (!state.panes.has(e.pane) || !L.windowOfPane(state.layout, e.pane)) { flash(`pane ${e.pane} is closed`); return; }
   selectPane(e.pane);
 }
@@ -839,16 +849,18 @@ function signalsView() {
   head.append(el('span', 'grow'), clear);
   box.append(head);
   if (!state.signals.length) {
-    box.append(el('p', 'muted', 'No signals yet. Output of the bugbounty panes ([PC] and [MAC]) and LIKELY_BOLA / UNAUTH_ACCESS results of BOLA diff land here.'));
+    const where = [...state.hosts.values()].map((h) => `[${h.label}]`).join(', ');
+    box.append(el('p', 'muted', `No signals yet. Output of the bugbounty panes (${where}) and LIKELY_BOLA / UNAUTH_ACCESS results of BOLA diff land here.`));
     return box;
   }
   const list = el('div', 'sig-list');
   for (const e of state.signals) {
     const row = el('button', `sig-row ${signalClass(e.rank)}${e.n > state.signalsRead ? ' new' : ''}`);
     row.type = 'button';
-    row.title = `${e.label} - ${signalWhere(e)} - ${e.ts || ''}\nclick to show the pane`;
+    const from = signalWhere(e, state.hosts);
+    row.title = `${e.label} - ${from} - ${e.ts || ''}\nclick to show the pane`;
     const top = el('div', 'sig-top');
-    top.append(el('span', 'sig-pat', e.pattern), el('span', 'sig-label', e.label), el('span', 'grow'), el('span', 'sig-src', signalWhere(e)));
+    top.append(el('span', 'sig-pat', e.pattern), el('span', 'sig-label', e.label), el('span', 'grow'), el('span', 'sig-src', from));
     row.append(top, el('div', 'sig-line', e.line));
     row.addEventListener('click', () => focusSignal(e));
     list.append(row);
@@ -932,9 +944,9 @@ function fillTargets() {
 }
 
 function renderBar() {
-  const mac = macState([...state.panes.values()].map((p) => p.info), state.tunnel);
-  $('tbar-segs').replaceChildren(...barSegments({ target: state.target, status: state.status, mac }).map((s) => {
-    const e = el('span', `seg ${s.cls}`, s.text);
+  const remotes = remoteStates([...state.panes.values()].map((p) => p.info), state.hosts, state.tunnel);
+  $('tbar-segs').replaceChildren(...barSegments({ target: state.target, status: state.status, remotes }).map((s) => {
+    const e = el('span', `seg ${s.cls}${s.key === 'remote' || s.key.startsWith('host-') ? ' link' : ''}`, s.text);
     e.title = s.title;
     return e;
   }));
@@ -1236,7 +1248,7 @@ function openBuffers() {
   const list = el('div', 'buf-list');
   list.setAttribute('role', 'listbox');
   const foot = el('div', 'tree-foot', BUFFER_HELP);
-  const note = el('p', '', pane ? `Enter pastes into pane ${pane.id} [${hostTag(pane.info.host)}] ${pane.info.title} (no Enter is pressed). Previews are masked.` : 'No pane open to paste into.');
+  const note = el('p', '', pane ? `Enter pastes into pane ${pane.id} [${tagOf(pane.info.host)}] ${pane.info.title} (no Enter is pressed). Previews are masked.` : 'No pane open to paste into.');
   showSheet([el('h2', '', 'choose-buffer'), note, list, foot], 'buffers');
   const first = state.buffers[0];
   state.chooser = { target: pane ? pane.id : null, sel: first ? first.name : null, index: 0, view: { list, foot } };
@@ -1333,7 +1345,7 @@ function drawTree() {
     const b = el('button', `tree-row d${row.depth}${row.current ? ' current' : ''}`);
     b.type = 'button';
     b.dataset.key = row.key;
-    b.title = T.rowText(row);
+    b.title = T.rowText(row, tagOf);
     const caret = el('span', 'caret', row.expandable ? (row.expanded ? '-' : '+') : '');
     caret.addEventListener('click', (ev) => { ev.stopPropagation(); t.sel = row.key; treeAction({ action: row.expanded ? 'collapse' : 'expand' }); });
     b.append(caret);
@@ -1343,7 +1355,7 @@ function drawTree() {
       b.append(el('span', 'idx', String(row.index)), el('span', 'tname', `${row.label}${row.current ? '*' : ''}${row.zoom ? 'Z' : ''}`),
         el('span', 'tmeta', `${row.panes} pane${row.panes === 1 ? '' : 's'}`));
     } else {
-      b.append(el('span', `host ${row.host}`, hostTag(row.host)), el('span', `dot ${row.state}`), el('span', 'tname', row.title),
+      b.append(hostBadge(row.host), el('span', dotClass({ host: row.host, state: row.state })), el('span', 'tname', row.title),
         el('span', 'tmeta', `%${row.pane}${row.active ? ' active' : ''}`));
     }
     // A click only moves the mark (no rebuild), so the second click of a double click hits the same row.
@@ -1394,7 +1406,7 @@ function drawPreview() {
     return;
   }
   const r = t.preview;
-  t.view.phead.textContent = `%${p.id} [${hostTag(p.info.host)}] ${p.info.title}${r && r.ok ? ` - ${r.cols}x${r.rows}` : ''} - masked`;
+  t.view.phead.textContent = `%${p.id} [${tagOf(p.info.host)}] ${p.info.title}${r && r.ok ? ` - ${r.cols}x${r.rows}` : ''} - masked`;
   t.view.pre.classList.toggle('bad', Boolean(r && r.ok === false));
   t.view.pre.textContent = !r ? 'loading...' : r.ok ? (r.text || '(empty screen)') : r.error;
 }
@@ -1481,7 +1493,7 @@ function openSendSheet(fromId) {
   const sel = el('select');
   sel.id = 'send-target';
   for (const p of targets) {
-    const o = el('option', '', `pane ${p.id} [${hostTag(p.info.host)}] ${p.info.title} - ${p.info.workspace}`);
+    const o = el('option', '', `pane ${p.id} [${tagOf(p.info.host)}] ${p.info.title} - ${p.info.workspace}`);
     o.value = String(p.id);
     sel.append(o);
   }
@@ -1850,10 +1862,14 @@ function onKeyDown(ev) {
 
 function fillProfiles(profiles, value) {
   const sel = $('profile');
-  sel.replaceChildren(...profiles.map((p) => {
-    const o = el('option', '', `[${hostTag(p.host)}] ${p.label}`);
-    o.value = p.id;
-    return o;
+  // Tagged with the host label ([PC] pwsh, [VPS] vps tmux); grouped by host past two hosts.
+  const option = (o) => { const e = el('option', '', o.text); e.value = o.id; return e; };
+  sel.replaceChildren(...profileGroups(profiles, state.hosts).flatMap((g) => {
+    if (g.group === null) return g.options.map(option);
+    const grp = el('optgroup');
+    grp.label = g.group;
+    grp.append(...g.options.map(option));
+    return [grp];
   }));
   const saved = localStorage.getItem('qmux.profile');
   sel.value = profiles.some((p) => p.id === saved) ? saved : value;
@@ -1868,7 +1884,7 @@ function showTunnel(t) {
   if (!t) return;
   seg.className = `seg tunnel ${t.state}`;
   seg.textContent = `tunnel ${t.state}`;
-  seg.title = t.lastError ? `last ssh error: ${t.lastError}` : 'reverse tunnel to the Mac';
+  seg.title = t.lastError ? `last ssh error: ${t.lastError}` : `reverse tunnel to ${hostName('mac')}`;
 }
 
 function setPipes(list) {
@@ -1886,6 +1902,7 @@ function onMessage(msg) {
       state.version = msg.version;
       state.windowsPty = msg.windowsPty || null;
       state.catalog = { profiles: msg.profiles, workspaces: msg.workspaces, defaults: msg.defaults };
+      state.hosts = hostCatalog(msg.hosts); // before any badge is drawn
       state.options = { ...state.options, ...(msg.options || {}) };
       state.commands = Array.isArray(msg.commands) ? msg.commands : [];
       setPipes(msg.pipes);
@@ -1958,6 +1975,7 @@ function onMessage(msg) {
       dropPane(msg.pane);
       if (state.popup && state.popup.pane === msg.pane) setPopup(null);
       render();
+      renderBar(); // a closed remote pane changes its host's link state
       drawTree();
       break;
     case 'pipes':

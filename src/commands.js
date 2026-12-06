@@ -173,7 +173,7 @@ function windowTarget(ctx, spec) {
 function profileArg(ctx, name, fallback) {
   if (name === undefined) return fallback;
   if (!ctx.profiles.includes(name)) {
-    fail(`not a profile: ${String(name).slice(0, 40)} (qmux starts only config.json profiles: ${ctx.profiles.join(', ')})`);
+    fail(`not a profile: ${String(name).slice(0, 40)} (qmux starts only config.json profiles: ${profileList(ctx, ', ')})`);
   }
   return name;
 }
@@ -182,6 +182,13 @@ function profileArg(ctx, name, fallback) {
 // context, the host id in upper case.
 const labelOf = (ctx) => (h) => (typeof ctx.hostLabel === 'function' ? ctx.hostLabel(h) : hostLabel(null, h));
 const hostTag = (ctx, h) => `[${labelOf(ctx)(h)}]`;
+
+// The profile names for a message, each with its host label when the hub knows it (stage 12):
+// "pwsh [PC], vps-tmux [VPS]". ctx.profileHost(name) -> host id.
+function profileList(ctx, sep) {
+  const tag = typeof ctx.profileHost === 'function' ? (p) => ` ${hostTag(ctx, ctx.profileHost(p))}` : () => '';
+  return ctx.profiles.map((p) => `${p}${tag(p)}`).join(sep);
+}
 const piped = (ctx, id) => (ctx.pipes && ctx.pipes.get(id) ? ' (piped)' : '');
 
 function windowCells(ctx, win) {
@@ -377,7 +384,7 @@ def('kill-pane', 'killp', '[-t pane]', { value: 't' }, (ctx, { flags }) => {
 // stays open showing the exit until prefix Esc (or the close button) closes it. One popup at a time.
 def('display-popup', 'popup', '[-E] [-w percent] [-h percent] [-p profile]', { bool: 'E', value: 'whp', args: [0, Infinity] }, (ctx, { flags, args }) => {
   if (args.length) {
-    fail(`display-popup: no shell command: qmux never runs OS programs; a popup starts a config.json profile (-p ${ctx.profiles.join(' | ')})`);
+    fail(`display-popup: no shell command: qmux never runs OS programs; a popup starts a config.json profile (-p ${profileList(ctx, ' | ')})`);
   }
   const w = popupPercent(flags.w, POPUP_DEFAULT.w);
   const h = popupPercent(flags.h, POPUP_DEFAULT.h);

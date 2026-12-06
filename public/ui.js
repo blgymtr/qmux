@@ -149,35 +149,160 @@ export function resizeRequest(proposed, info, pending) {
   return { cols: proposed.cols, rows: proposed.rows };
 }
 
-// A pane's host tag. Stage 12.2: any remote host id shows as its id in upper case (vps -> VPS), so a
-// [VPS] pane is never tagged [PC]; stage 12.3 takes the labels and colours from hello.hosts.
-export function hostTag(host) {
-  if (host === 'mac') return 'MAC';
-  return typeof host === 'string' && /^[a-z][a-z0-9-]{0,15}$/.test(host) ? host.toUpperCase().slice(0, 8) : 'PC';
+// ---------------------------------------------------------------- hosts (stage 12)
+// The hub sends its hosts in hello.hosts as { id, label, color, kind } only (pc first). A badge's
+// colour is a name from this fixed palette, mapped to a fixed CSS class (.c-amber, ...): nothing
+// the hub sends is ever used as a CSS value. An id the page does not know gets the grey class
+// .c-unknown and its id in upper case as label.
+export const HOST_COLORS = Object.freeze(['amber', 'teal', 'blue', 'violet', 'rose', 'emerald']);
+const HOST_ID_RE = /^[a-z][a-z0-9-]{0,15}$/;
+const HOST_LABEL_RE = /^[A-Z0-9-]{1,8}$/;
+const PC_HOST = Object.freeze({ id: 'pc', label: 'PC', color: 'blue', kind: 'local' });
+const LEGACY_MAC = Object.freeze({ id: 'mac', label: 'MAC', color: 'violet', kind: 'remote' });
+
+// hello.hosts -> Map id -> { id, label, color, kind }, pc first, in the hub's order. Bad entries
+// are skipped, a bad label falls back to the id in upper case, a colour outside the palette to null
+// (grey). Without a list (a hub older than stage 12) the hosts are [PC] and [MAC], as they were.
+export function hostCatalog(list) {
+  const out = new Map([['pc', PC_HOST]]);
+  if (!Array.isArray(list)) { out.set('mac', LEGACY_MAC); return out; }
+  for (const h of list) {
+    if (!h || typeof h !== 'object' || typeof h.id !== 'string' || !HOST_ID_RE.test(h.id) || out.has(h.id)) continue;
+    const label = typeof h.label === 'string' && HOST_LABEL_RE.test(h.label) && h.label !== 'PC' ? h.label : h.id.toUpperCase().slice(0, 8);
+    out.set(h.id, Object.freeze({ id: h.id, label, color: HOST_COLORS.includes(h.color) ? h.color : null, kind: 'remote' }));
+  }
+  return out;
 }
 
-// synchronize-panes (stage 11): the badge for a window, or null when it is not synchronized.
-// A window that holds both [PC] and [MAC] panes gets a warning: every key reaches both machines.
-// hostOf(paneId) -> 'pc' | 'mac' | undefined. -> { text, short, cls: 'on' | 'warn', title }
-export function syncBadge(win, hostOf) {
+const DEFAULT_HOSTS = hostCatalog(undefined);
+const catalogOf = (c) => (c instanceof Map ? c : DEFAULT_HOSTS);
+
+// One host for a badge or a message. No host (an old pane info) is the PC; an id the catalog lacks
+// is a remote host labelled with its id in upper case; anything else is "REMOTE", never [PC].
+export function hostInfo(id, catalog) {
+  const c = catalogOf(catalog);
+  if (id === undefined || id === null || id === 'pc') return c.get('pc') || PC_HOST;
+  if (c.has(id)) return c.get(id);
+  const label = typeof id === 'string' && HOST_ID_RE.test(id) ? id.toUpperCase().slice(0, 8) : 'REMOTE';
+  return { id: typeof id === 'string' && HOST_ID_RE.test(id) ? id : '?', label, color: null, kind: 'remote' };
+}
+
+// A pane's host label (PC, MAC, VPS, ...) as the page shows it: "[VPS]".
+export function hostTag(host, catalog) {
+  return hostInfo(host, catalog).label;
+}
+
+// The fixed colour class of a host: c-amber ... c-emerald, or c-unknown.
+export function hostColorClass(host, catalog) {
+  const { color } = hostInfo(host, catalog);
+  return `c-${HOST_COLORS.includes(color) ? color : 'unknown'}`;
+}
+
+// The class list of a host badge: "host c-violet".
+export const hostBadgeClass = (host, catalog) => `host ${hostColorClass(host, catalog)}`;
+
+// Host ids in display order: pc first, then the catalog order, then ids the catalog lacks (a-z).
+function orderHosts(ids, catalog) {
+  const order = [...catalogOf(catalog).keys()];
+  const rank = (id) => { const i = order.indexOf(id); return i < 0 ? order.length : i; };
+  return [...ids].sort((a, b) => rank(a) - rank(b) || String(a).localeCompare(String(b)));
+}
+
+// How a host is named in a sentence: "the PC", "the Mac" (the built-in labels), else "[VPS]".
+const hostWords = (id, catalog) => {
+  const h = hostInfo(id, catalog);
+  return h.id === 'pc' ? 'the PC' : h.id === 'mac' && h.label === 'MAC' ? 'the Mac' : `[${h.label}]`;
+};
+const andList = (words) => (words.length < 2 ? words.join('') : `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}`);
+
+// synchronize-panes (stage 11, stage 12 for every host): the badge for a window, or null when it
+// is not synchronized. Every key reaches every pane of the window, so a window whose panes run on
+// more than one host gets a warning:
+//   one host                 -> SYNC (green)
+//   two hosts                -> SYNC [PC+VPS], SYNC [MAC+VPS] (labels, pc first, then hello order)
+//   more than two hosts      -> SYNC [MIXED]
+// The sidebar shows S for SYNC and S! for every warning. hostOf(paneId) -> host id | undefined
+// (an unknown pane does not count). -> { text, short, cls: 'on' | 'warn', title }
+export function syncBadge(win, hostOf, catalog) {
   if (!win || win.sync !== true) return null;
   const ids = leaves(win.root);
-  const hosts = new Set(ids.map((id) => hostOf(id)).filter(Boolean));
+  const hosts = orderHosts(new Set(ids.map((id) => hostOf(id)).filter(Boolean)), catalog);
   const n = `${ids.length} pane${ids.length === 1 ? '' : 's'}`;
-  if (hosts.has('pc') && hosts.has('mac')) {
-    return { text: 'SYNC [PC+MAC]', short: 'S!', cls: 'warn', title: `synchronize-panes on: typing goes to all ${n}, on the PC and the Mac` };
+  if (hosts.length > 1) {
+    const text = hosts.length === 2 ? `SYNC [${hosts.map((h) => hostTag(h, catalog)).join('+')}]` : 'SYNC [MIXED]';
+    return { text, short: 'S!', cls: 'warn', title: `synchronize-panes on: typing goes to all ${n}, on ${andList(hosts.map((h) => hostWords(h, catalog)))}` };
   }
   return { text: 'SYNC', short: 'S', cls: 'on', title: `synchronize-panes on: typing goes to all ${n}` };
 }
 
+// The new-window profile picker: [{ group: label | null, options: [{ id, text }] }]. Every option is
+// tagged with its host label ("[VPS] vps tmux"); when the profiles span more than two hosts they are
+// also grouped by host (pc first, then hello order), so a long list stays easy to scan.
+export function profileGroups(profiles, catalog) {
+  const list = (Array.isArray(profiles) ? profiles : []).filter((p) => p && typeof p.id === 'string');
+  const hostOfProfile = (p) => hostInfo(p.host, catalog).id;
+  const opt = (p) => ({ id: p.id, text: `[${hostTag(p.host, catalog)}] ${typeof p.label === 'string' && p.label ? p.label : p.id}` });
+  const hosts = orderHosts(new Set(list.map(hostOfProfile)), catalog);
+  if (hosts.length <= 2) return list.length ? [{ group: null, options: list.map(opt) }] : [];
+  return hosts.map((h) => ({ group: hostTag(h, catalog), options: list.filter((p) => hostOfProfile(p) === h).map(opt) }));
+}
+
 // ---------------------------------------------------------------- target and scope bar (stage 6)
+
+const LINK_STATES = { up: 'UP', connecting: 'CONNECTING', down: 'DOWN' };
+
+// A remote host's link for the top bar: the reverse tunnel when the hub runs one for that host,
+// else its live panes: UP while one of them is connected, DOWN when all of them are reconnecting,
+// null without panes.
+export function linkState(panes, hostId, tunnel) {
+  if (tunnel) return LINK_STATES[tunnel.state] || null;
+  const mine = (panes || []).filter((p) => p && p.host === hostId && p.state !== 'exited');
+  if (mine.some((p) => p.state !== 'reconnecting')) return 'UP';
+  return mine.length ? 'DOWN' : null;
+}
 
 // MAC state for the top bar: the reverse tunnel when the hub runs one, else the [MAC] panes.
 export function macState(panes, tunnel) {
-  if (tunnel) return { up: 'UP', connecting: 'CONNECTING', down: 'DOWN' }[tunnel.state] || null;
-  const mac = (panes || []).filter((p) => p.host === 'mac' && p.state !== 'exited');
-  if (mac.some((p) => p.state !== 'reconnecting')) return 'UP';
-  return mac.length ? 'DOWN' : null;
+  return linkState(panes, 'mac', tunnel);
+}
+
+// Every remote host's link, in hello order, then hosts the page does not know that panes name:
+// [{ id, label, color, state: 'UP' | 'CONNECTING' | 'DOWN' | null }]. The reverse tunnel belongs
+// to the mac host (the only host that may have one).
+export function remoteStates(panes, catalog, tunnel) {
+  const c = catalogOf(catalog);
+  const ids = [...c.values()].filter((h) => h.kind === 'remote').map((h) => h.id);
+  for (const p of panes || []) {
+    if (p && typeof p.host === 'string' && p.host !== 'pc' && !ids.includes(p.host) && p.state !== 'exited') ids.push(p.host);
+  }
+  return ids.map((id) => {
+    const h = hostInfo(id, c);
+    return { id: h.id, label: h.label, color: h.color, state: linkState(panes, id, id === 'mac' ? tunnel : null) };
+  });
+}
+
+const linkCls = (s) => (s === 'UP' ? 'ok' : s === 'CONNECTING' ? 'warn' : s ? 'bad' : 'off');
+
+// Top bar segments for the remote links. Up to two hosts: one segment each ("MAC: UP",
+// "VPS: DOWN"). Three or more: one calm summary ("REMOTE: 1/2 UP", over the hosts that have panes
+// or a tunnel; "REMOTE: -" when none has), with every host in its tooltip, so the bar never overflows.
+export function linkSegments(remotes, max = 2) {
+  const list = Array.isArray(remotes) ? remotes : [];
+  const line = (r) => `${r.label}: ${r.state || '-'}`;
+  if (list.length <= max) {
+    return list.map((r) => ({
+      key: `host-${r.id}`, text: line(r), cls: linkCls(r.state),
+      title: r.id === 'mac' && r.label === 'MAC' ? 'link to the Mac' : `link to [${r.label}]`,
+    }));
+  }
+  const live = list.filter((r) => r.state);
+  const up = live.filter((r) => r.state === 'UP').length;
+  const down = live.filter((r) => r.state === 'DOWN').length;
+  const cls = !live.length ? 'off' : up === live.length ? 'ok' : down === live.length ? 'bad' : 'warn';
+  return [{
+    key: 'remote', text: live.length ? `REMOTE: ${up}/${live.length} UP` : 'REMOTE: -', cls,
+    title: `links to ${list.length} remote hosts: ${list.map(line).join(', ')}`,
+  }];
 }
 
 const upDown = (up, optional) => (up === true ? ['UP', 'ok'] : up === false ? ['DOWN', optional ? 'off' : 'bad'] : ['?', 'off']);
@@ -219,11 +344,11 @@ export function signalClass(rank) {
 }
 
 // Where an entry came from, for its row: "pane 3 [MAC]" or "BOLA diff".
-export function signalWhere(e) {
+export function signalWhere(e, catalog) {
   if (!e) return '';
   if (e.source === 'bola') return 'BOLA diff';
   if (e.pane === null || e.pane === undefined) return e.source || '-';
-  return `pane ${e.pane} [${hostTag(e.host)}]`;
+  return `pane ${e.pane} [${hostTag(e.host, catalog)}]`;
 }
 
 // Status line of the last shortlist hand-off for the Scope tab: { text, cls }.
@@ -240,7 +365,8 @@ export function shortlistLine(r) {
 }
 
 // Segments of the top bar, left to right: { key, text, cls (ok | warn | bad | off), title }.
-export function barSegments({ target, status, mac }) {
+// remotes (stage 12): remoteStates() for linkSegments; without it, the one `mac` state as before.
+export function barSegments({ target, status, mac, remotes }) {
   const out = [];
   if (!target) {
     out.push({ key: 'scope', text: 'SCOPE: -', cls: 'off', title: 'no target selected' });
@@ -255,8 +381,12 @@ export function barSegments({ target, status, mac }) {
       ? { key: 'auto', text: 'AUTO: OK', cls: 'ok', title: 'rules.md does not forbid automated tooling' }
       : { key: 'auto', text: 'AUTO: MANUAL ONLY', cls: 'bad', title: 'rules.md forbids automated tooling' });
   }
-  const m = mac || null;
-  out.push({ key: 'mac', text: `MAC: ${m || '-'}`, cls: m === 'UP' ? 'ok' : m === 'CONNECTING' ? 'warn' : m ? 'bad' : 'off', title: 'link to the Mac' });
+  if (Array.isArray(remotes)) {
+    out.push(...linkSegments(remotes));
+  } else {
+    const m = mac || null;
+    out.push({ key: 'mac', text: `MAC: ${m || '-'}`, cls: linkCls(m), title: 'link to the Mac' });
+  }
   if (status) {
     const seg = (key, label, entry, optional, what) => {
       const [v, cls] = upDown(entry.up, optional);

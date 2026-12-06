@@ -500,6 +500,8 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
       broadcast(optionState());
     },
     get profiles() { return Object.keys(config.profiles || {}); },
+    // A profile's host id (pc when it names none), for the host labels in profile lists (stage 12).
+    profileHost: (name) => { const p = Object.hasOwn(config.profiles || {}, name) ? config.profiles[name] : null; return p && typeof p.host === 'string' ? p.host : 'pc'; },
     get workspaces() { return wsCatalog(); },
     defaults: { profile: config.defaultProfile, workspace: config.defaultWorkspace },
     readConf,
