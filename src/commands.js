@@ -8,6 +8,7 @@
 //   spawn({ profile, workspace, cols, rows }) -> info
 //   closePane(id), input(id, bytes) -> bool
 //   capture(id, lines) -> Promise<text>, saveCapture(id) -> Promise<{ ok, file, error }>
+//   screenText(id) -> Promise<masked screen text>   (find-window; optional, capture is masked here otherwise)
 //   options, setOption(name, value), bindings, setBinding(key, line | null)
 //   profiles (ids), workspaces ([{ id, type }]), defaults { profile, workspace }
 //   readConf(arg) -> { label, text }  (throws when the path is not an allowed qmux.conf)
@@ -18,7 +19,7 @@
 //   log(line)
 // Every reply is passed through redact.js (and the private-key mask) before it leaves.
 import * as L from '../public/layout.js';
-import { KEY_HELP, DEFAULT_LINES, parsePrefix } from '../public/keys.js';
+import { KEY_HELP, DEFAULT_LINES, parsePrefix, DISPLAY_PANES_MS, DISPLAY_PANES_MIN, DISPLAY_PANES_MAX } from '../public/keys.js';
 import { splitSize, popupPercent, popupCells, POPUP_DEFAULT, alertMarks } from '../public/ui.js';
 import { buildTree, treeText } from '../public/tree.js';
 import { redactText } from './redact.js';
@@ -26,7 +27,7 @@ import { unmasked } from './interlock.js';
 import { maskKeyBlocks } from './gitdiff.js';
 import { cleanText, maskForRemote, sendTargets, secretRemotePanes, remotePanesText } from './sendpane.js';
 import { hostLabel } from './hosts.js';
-import { CAPTURE_LINES } from './capture.js';
+import { CAPTURE_LINES, previewText } from './capture.js';
 import { BufferError, pastePlan } from './buffers.js';
 import { PipeError, pipeName, defaultPipeName, capText } from './pipes.js';
 
@@ -234,6 +235,8 @@ export const OPTIONS = {
   mouse: { def: 'on', check: (v) => (v === 'on' || v === 'off' ? v : fail('mouse must be on or off')) },
   'base-index': { def: 0, check: (v) => int(v, 'base-index', 0, 9) },
   'escape-time': { def: 500, check: (v) => int(v, 'escape-time', 0, 5000) },
+  // Stage 13: how long Ctrl+B q (display-panes) shows the pane numbers, in milliseconds.
+  'display-panes-time': { def: DISPLAY_PANES_MS, check: (v) => int(v, 'display-panes-time', DISPLAY_PANES_MIN, DISPLAY_PANES_MAX) },
 };
 
 export function defaultOptions(config = {}) {
@@ -323,6 +326,116 @@ def('choose-tree', null, '[-s|-w]', { bool: 'swZ' }, (ctx, { flags }) => {
   return { output: treeText(rows, labelOf(ctx)), action: 'choose-tree', mode: flags.w && !flags.s ? 'w' : 's' };
 });
 
+// display-panes (stage 13, Ctrl+B q): in the browser the reply's action shows a large number on
+// every pane of the current window (its index, from 0) for display-panes-time milliseconds (-d
+// overrides it); a digit jumps to that pane. The CLI prints the same list as text.
+def('display-panes', 'displayp', '[-d duration]', { bool: 'bN', value: 'd', args: [0, 0] }, (ctx, { flags }) => {
+  const w = windowTarget(ctx, undefined);
+  const duration = flags.d === undefined
+    ? Number(ctx.options['display-panes-time']) || DISPLAY_PANES_MS
+    : int(flags.d, 'display-panes -d', DISPLAY_PANES_MIN, DISPLAY_PANES_MAX);
+  const lines = L.leaves(w.root).map((id, i) => {
+    const p = ctx.pane(id) || {};
+    return `${i}: %${id} ${hostTag(ctx, p.host)} ${p.title ?? ''}${id === w.active ? ' (active)' : ''}`;
+  });
+  return { output: lines.join('\n'), action: 'display-panes', duration };
+});
+
+// find-window (stage 13, Ctrl+B f): searches window names (-N), pane titles (-T) and the panes'
+// screen text (-C); none of them means all three. Only panes in windows (a popup is never in one).
+// The screen text is the hub's masked copy (redact.js plus private keys, as the choose-tree
+// preview), so a search can never find, show or probe an unmasked secret. Matching: a plain
+// substring, or a glob with * and ? (tmux's *match*), case-insensitive unless the pattern has a
+// capital letter (-i: always). The browser opens a sheet of the matches (`matches`), the CLI
+// prints them. Each match: { window, index, pane, kind: name | title | content, text }.
+export const FIND_MAX = 200;
+const FIND_PER_PANE = 5;
+const FIND_SNIPPET = 160;
+
+export function findMatcher(pattern, { ignoreCase = false } = {}) {
+  const p = String(pattern);
+  if (!p) fail('find-window: give something to find');
+  if (p.length > 200) fail('find-window: the pattern is too long (at most 200 characters)');
+  const fold = ignoreCase || p === p.toLowerCase();
+  const norm = (s) => (fold ? String(s).toLowerCase() : String(s));
+  // No regular expression: the pieces between the *s are found left to right (each the earliest
+  // place after the one before), which is exact for an unanchored glob and linear in the pieces, so
+  // no pattern can make a search slow.
+  const parts = norm(p).split('*').filter(Boolean);
+  if (!parts.length) return (text) => (String(text).trim() ? 0 : -1); // only *s: any non-blank text
+  const find = (t, seg, from) => {
+    next: for (let i = from; i + seg.length <= t.length; i++) {
+      for (let j = 0; j < seg.length; j++) if (seg[j] !== '?' && seg[j] !== t[i + j]) continue next;
+      return i;
+    }
+    return -1;
+  };
+  return (text) => {
+    const t = norm(text);
+    let pos = 0;
+    let first = -1;
+    for (const seg of parts) {
+      const i = find(t, seg, pos);
+      if (i < 0) return -1;
+      if (first < 0) first = i;
+      pos = i + seg.length;
+    }
+    return first;
+  };
+}
+
+// The text around the match, on one line, at most FIND_SNIPPET characters.
+function snippet(line, at) {
+  const s = String(line).replace(/\s+/g, ' ').trim();
+  if (s.length <= FIND_SNIPPET) return s;
+  const start = Math.max(0, Math.min(at - 40, s.length - FIND_SNIPPET));
+  return `${start > 0 ? '...' : ''}${s.slice(start, start + FIND_SNIPPET - 6)}${start + FIND_SNIPPET - 6 < s.length ? '...' : ''}`;
+}
+
+// A pane's screen as masked text: the hub's ctx.screenText, or (a bare context) its capture masked here.
+async function maskedScreen(ctx, id) {
+  if (typeof ctx.screenText === 'function') return String(await ctx.screenText(id));
+  const p = ctx.pane(id);
+  return previewText(await ctx.capture(id, p ? p.rows : 50));
+}
+
+def('find-window', 'findw', '[-C] [-N] [-T] [-i] [-Z] match', { bool: 'CNTiZr', args: [1, 1] }, async (ctx, { flags, args }) => {
+  if (flags.r) fail('find-window: -r (regular expressions) is not available in qmux; use * and ? for a glob');
+  const all = !flags.C && !flags.N && !flags.T;
+  const has = findMatcher(args[0], { ignoreCase: Boolean(flags.i) });
+  const lay = ctx.layout();
+  const b = baseIndex(ctx);
+  const matches = [];
+  const add = (w, pane, kind, text, at) => { if (matches.length < FIND_MAX) matches.push({ window: w.id, index: lay.windows.indexOf(w) + b, pane, kind, text: snippet(text, at) }); };
+  for (const w of lay.windows) {
+    const name = clean(w.name || ''); // names and titles are matched masked too
+    if ((all || flags.N) && name) { const at = has(name); if (at >= 0) add(w, w.active, 'name', name, at); }
+    for (const id of L.leaves(w.root)) {
+      const p = ctx.pane(id);
+      if (!p || p.popup === true) continue;
+      const title = clean(p.title || '');
+      if ((all || flags.T) && title) { const at = has(title); if (at >= 0) add(w, id, 'title', title, at); }
+      if (all || flags.C) {
+        let n = 0;
+        for (const line of (await maskedScreen(ctx, id)).split('\n')) {
+          const at = has(line);
+          if (at < 0) continue;
+          add(w, id, 'content', line, at);
+          if (++n >= FIND_PER_PANE) break;
+        }
+      }
+    }
+  }
+  const what = [all || flags.N ? 'window names' : '', all || flags.T ? 'pane titles' : '', all || flags.C ? 'screen text' : ''].filter(Boolean).join(', ');
+  if (!matches.length) fail(`find-window: nothing matches "${args[0].slice(0, 60)}" in ${what}`);
+  const label = labelOf(ctx);
+  const output = matches.map((m) => {
+    const p = ctx.pane(m.pane) || {};
+    return `${m.index}: %${m.pane} [${label(p.host)}] ${m.kind}: ${m.text}`;
+  }).join('\n');
+  return { output, action: 'find-window', matches };
+});
+
 def('list-commands', 'lscm', '', {}, () => COMMANDS.map((c) => `${c.name}${c.alias ? ` (${c.alias})` : ''} ${c.usage}`.trimEnd()).join('\n'));
 
 def('list-keys', 'lsk', '', {}, (ctx) => {
@@ -343,13 +456,17 @@ def('new-window', 'neww', '[-d] [-n name] [-t workspace] [profile]', { bool: 'd'
   if (!ctx.workspaces.some((w) => w.id === workspace)) fail(`unknown workspace: ${String(workspace).slice(0, 40)}`);
   const profile = profileArg(ctx, args[0], ctx.defaults.profile);
   const size = cur ? windowCells(ctx, cur) : { cols: 120, rows: 32 };
+  const before = ctx.layout();
   const info = ctx.spawn({ profile, workspace, ...size });
   let next = L.addWindow(ctx.layout(), { pane: info.id, workspace, name: flags.n ? String(flags.n).slice(0, 60) : '' });
-  if (flags.d && cur) next = L.selectWindow(next, cur.id);
+  if (flags.d) next = L.keepFocus(before, next); // -d: the current window stays current
   ctx.setLayout(next);
   return `new window with pane %${info.id} (${profile}) in ${workspace}`;
 });
 
+// -d (stage 13, like tmux): the new pane does not become active and the current window does not
+// change, even when -t names a pane in another window. Without -d the new pane becomes active and
+// its window the current one.
 def('split-window', 'splitw', '[-h|-v] [-d] [-p percent] [-t pane] [profile]', { bool: 'hvd', value: 'pt', args: [0, 1] }, (ctx, { flags, args }) => {
   const target = windowPane(ctx, flags.t);
   const t = ctx.pane(target);
@@ -357,10 +474,10 @@ def('split-window', 'splitw', '[-h|-v] [-d] [-p percent] [-t pane] [profile]', {
   const pct = flags.p === undefined ? 50 : int(flags.p, 'percent', 10, 90);
   const profile = profileArg(ctx, args[0], t.profile);
   const before = ctx.layout();
-  if (!L.windowOfPane(before, target)) fail(`pane ${target} is not in any window`);
+  const win = L.windowOfPane(before, target) || fail(`pane ${target} is not in any window`);
   const info = ctx.spawn({ profile, workspace: t.workspace, ...splitSize(t.cols, t.rows, dir) });
   let next = L.splitPane(ctx.layout(), target, info.id, dir, pct / 100);
-  if (flags.d) next = L.selectPane(next, target);
+  if (flags.d) next = L.keepFocus(before, next, [win.id]);
   ctx.setLayout(next);
   return `split pane %${target}: new pane %${info.id} (${profile})`;
 });
@@ -475,7 +592,13 @@ def('rotate-window', 'rotatew', '[-D|-U] [-t window]', { bool: 'DU', value: 't' 
 def('resize-pane', 'resizep', '[-L|-R|-U|-D] [-Z] [-t pane] [cells]', { bool: 'LRUDZ', value: 't', args: [0, 1] }, (ctx, { flags, args }) => {
   const id = windowPane(ctx, flags.t);
   const w = L.windowOfPane(ctx.layout(), id) || fail(`pane ${id} is not in any window`);
-  if (flags.Z) { ctx.setLayout(L.toggleZoom(ctx.layout(), w.id)); return ''; }
+  // -Z: the same toggle as Ctrl+B z (layout.js zoomPane): zooming in zooms the target pane (it
+  // becomes the window's active pane); the current window does not change.
+  if (flags.Z) {
+    if (L.leaves(w.root).length < 2) return L.ZOOM_ONE; // the page flashes the same text
+    ctx.setLayout(L.zoomPane(ctx.layout(), id));
+    return '';
+  }
   const d = ['L', 'R', 'U', 'D'].find((k) => flags[k]) || fail('resize-pane: give a direction (-L, -R, -U or -D) or -Z');
   const n = args[0] === undefined ? 1 : int(args[0], 'cells', 1, 1000);
   const cells = windowCells(ctx, w);
@@ -486,20 +609,23 @@ def('resize-pane', 'resizep', '[-L|-R|-U|-D] [-Z] [-t pane] [cells]', { bool: 'L
 
 def('break-pane', 'breakp', '[-d] [-n name] [-s pane]', { bool: 'd', value: 'nst' }, (ctx, { flags }) => {
   const id = windowPane(ctx, flags.s ?? flags.t);
-  const cur = L.currentWindow(ctx.layout());
-  let next = L.breakPane(ctx.layout(), id, { name: flags.n ? String(flags.n).slice(0, 60) : '' });
-  if (flags.d && cur && L.findWindow(next, cur.id)) next = L.selectWindow(next, cur.id);
+  const before = ctx.layout();
+  let next = L.breakPane(before, id, { name: flags.n ? String(flags.n).slice(0, 60) : '' });
+  if (flags.d) next = L.keepFocus(before, next); // the current window stays, if it still exists
   ctx.setLayout(next);
   return `pane %${id} is now in a window of its own`;
 });
 
+// -d (stage 13): the current window and the destination window's active pane stay as they were.
 def('join-pane', 'joinp', '[-h|-v] [-d] [-p percent] -s pane -t pane', { bool: 'hvd', value: 'stp' }, (ctx, { flags }) => {
   if (flags.s === undefined && flags.t === undefined) fail('usage: join-pane [-h|-v] [-p percent] -s pane -t pane');
   const src = windowPane(ctx, flags.s);
   const dst = windowPane(ctx, flags.t);
   const pct = flags.p === undefined ? 50 : int(flags.p, 'percent', 10, 90);
-  let next = L.joinPane(ctx.layout(), src, dst, flags.h ? 'row' : 'col', pct / 100);
-  if (flags.d) next = L.selectPane(next, dst);
+  const before = ctx.layout();
+  const dwin = L.windowOfPane(before, dst);
+  let next = L.joinPane(before, src, dst, flags.h ? 'row' : 'col', pct / 100);
+  if (flags.d) next = L.keepFocus(before, next, dwin ? [dwin.id] : []);
   ctx.setLayout(next);
   return `pane %${src} joined %${dst}`;
 });
@@ -742,6 +868,28 @@ def('source-file', 'source', '[-q] [file]', { bool: 'qnv', args: [0, 1] }, async
   return `${conf.label}: ${r.ran} command${r.ran === 1 ? '' : 's'}`;
 });
 
+// reload-config (stage 13, Ctrl+B r): tmux's habit `bind r source-file ~/.tmux.conf` as a command of
+// its own. It runs the hub's startup conf (run/qmux.conf or QMUX_CONF) again, live: every good line
+// runs, every bad one is reported with its line number, and nothing it meets can stop the hub (every
+// line runs through execute(), which never throws). Like tmux's source-file it adds to what is set:
+// options and bindings that the file no longer names keep their values.
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const CONF_READ_ERRORS = { ENOENT: 'there is no such file in the run folder', EFBIG: 'it is larger than 64 KB', EISDIR: 'it is not a plain file' };
+
+def('reload-config', null, '', {}, async (ctx, parsed, env) => {
+  if (env.depth >= SOURCE_DEPTH) fail(`reload-config nested more than ${SOURCE_DEPTH} deep`);
+  let conf;
+  try { conf = ctx.readConf(); } catch (err) {
+    fail(`reload-config: qmux.conf not loaded: ${CONF_READ_ERRORS[err.code] || 'it cannot be read'}`);
+  }
+  const r = await sourceText(ctx, conf.text, conf.label, env.depth + 1);
+  const head = `${conf.label} reloaded: ${plural(r.ran, 'command')}${r.errors.length ? `, ${plural(r.errors.length, 'bad line')}` : ''}`;
+  ctx.log?.(`reload-config: ${head}`);
+  for (const e of r.errors) ctx.log?.(e);
+  if (r.errors.length) fail([head, ...r.errors].join('\n'));
+  return head;
+});
+
 // ---------------------------------------------------------------- executor
 
 export function findCommand(name) { return BY_NAME.get(name) || null; }
@@ -768,7 +916,15 @@ export async function execute(ctx, argv, { depth = 0 } = {}) {
     const out = await c.run(ctx, parsed, { depth });
     // A command may answer { output, action, mode }: action tells the browser to open a view of
     // its own (choose-tree); other callers just use the output.
-    if (out && typeof out === 'object') return { ok: true, output: clean(out.output), ...(out.action ? { action: out.action, mode: out.mode } : {}) };
+    // find-window adds `matches` (each text masked again here), display-panes a `duration`.
+    if (out && typeof out === 'object') {
+      return {
+        ok: true, output: clean(out.output),
+        ...(out.action ? { action: out.action, mode: out.mode } : {}),
+        ...(Array.isArray(out.matches) ? { matches: out.matches.map((m) => ({ ...m, text: clean(m.text) })) } : {}),
+        ...(Number.isInteger(out.duration) ? { duration: out.duration } : {}),
+      };
+    }
     return { ok: true, output: clean(out) };
   } catch (err) {
     if (!(err instanceof CommandError)) ctx.log?.(`command ${String(argv?.[0]).slice(0, 40)} failed: ${err.message}`);

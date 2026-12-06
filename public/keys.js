@@ -25,11 +25,47 @@ const COMMANDS = {
   ':': 'command-prompt',
   s: 'choose-tree-s',
   w: 'choose-tree-w',
+  q: 'display-panes', // stage 13: pane numbers on every pane of the window, a digit jumps
+  f: 'find-window',   // stage 13: a prompt, then the hub's masked matches in a sheet
   Escape: 'close-popup', // closes an open popup (stage 11); without one it only cancels the prefix
 };
 
 // Default keys that run a hub command (stage 10). bind-key / unbind-key can change any key.
-export const DEFAULT_LINES = { ' ': 'next-layout', '{': 'swap-pane -U', '}': 'swap-pane -D', P: 'display-popup' };
+// r (stage 13): reload-config, the run folder's qmux.conf again.
+export const DEFAULT_LINES = { ' ': 'next-layout', '{': 'swap-pane -U', '}': 'swap-pane -D', P: 'display-popup', r: 'reload-config' };
+
+// display-panes (stage 13): the numbers stay this long (option display-panes-time, milliseconds).
+export const DISPLAY_PANES_MS = 1000;
+export const DISPLAY_PANES_MIN = 100;
+export const DISPLAY_PANES_MAX = 10000;
+
+// A key while the pane numbers show: a digit picks that pane (its index in the window, from 0);
+// anything else closes the numbers. Modifier keys alone wait. -> { action: 'select', index } |
+// { action: 'exit' } | { action: 'ignore' }
+export function displayPanesKey(ev) {
+  if (MODIFIERS.has(ev.key)) return { action: 'ignore' };
+  if (!ev.ctrlKey && !ev.altKey && !ev.metaKey && /^[0-9]$/.test(ev.key)) return { action: 'select', index: Number(ev.key) };
+  return { action: 'exit' };
+}
+
+// find-window (Ctrl+B f, stage 13): keys inside the sheet of matches.
+const FIND_KEYS = {
+  ArrowUp: ['move', -1], k: ['move', -1],
+  ArrowDown: ['move', 1], j: ['move', 1],
+  Home: ['edge', 0], g: ['edge', 0],
+  End: ['edge', 1], G: ['edge', 1],
+  Enter: ['jump'],
+  q: ['exit'], Escape: ['exit'],
+};
+
+export const FIND_HELP = 'j k arrows move | Enter go there | q quit';
+
+export function findKey(ev) {
+  if (ev.ctrlKey || ev.altKey || ev.metaKey) return { action: 'ignore' };
+  const hit = FIND_KEYS[ev.key];
+  if (!hit) return { action: 'ignore' };
+  return hit.length > 1 ? { action: hit[0], n: hit[1] } : { action: hit[0] };
+}
 
 // While a popup is open (stage 11) every key goes to the popup's pane, Esc included. Prefix keys:
 // Esc, x and P (display-popup again) close the popup; the prefix twice sends the prefix into it;
@@ -55,6 +91,9 @@ export const KEY_HELP = [
   ['0-9', 'go to window (a mark # = output there, ~ = silence: setw monitor-activity / monitor-silence; going there clears it)'],
   ['s', 'choose a workspace, window or pane (tree with a masked preview)'],
   ['w', 'choose a window (the same tree, current window open)'],
+  ['q', 'show pane numbers; a digit jumps to that pane (display-panes)'],
+  ['f', 'find a window by name, pane title or screen text (find-window; masked results)'],
+  ['r', 'reload run/qmux.conf (reload-config; bad lines are listed with their numbers)'],
   ['Space', 'next layout (next-layout)'],
   ['{ / }', 'swap the pane with the previous / next one'],
   [':', 'command prompt (tmux commands; list-commands shows them)'],
@@ -71,7 +110,7 @@ export const KEY_HELP = [
 // Keys that work without the prefix, for the help sheet.
 export const DIRECT_HELP = [
   ['Ctrl+Shift+C', 'copy the selection (also kept as a paste buffer)'],
-  ['Ctrl+Shift+V', 'paste the clipboard (leaves copy mode first)'],
+  ['Ctrl+Shift+V', 'paste the clipboard (leaves copy mode first); into a remote pane a secret asks first: masked / as is / cancel'],
   ['Ctrl+Shift+S', 'save the active pane as plain text (evidence in a bugbounty target)'],
 ];
 

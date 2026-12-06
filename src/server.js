@@ -491,6 +491,14 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     closePane: (id) => panes.close(id),
     input: (id, bytes) => panes.input(id, bytes),
     capture: (id, lines) => new Promise((resolve) => { if (!panes.plainText(id, lines, resolve)) resolve(''); }),
+    // find-window (stage 13): a pane's screen masked exactly like the choose-tree preview.
+    screenText: (id) => new Promise((resolve) => {
+      const pane = panes.get(id);
+      if (!pane) { resolve(''); return; }
+      let screen = '';
+      panes.plainText(id, pane.info.rows, (text) => { screen = text; });
+      panes.plainText(id, pane.info.rows + PREVIEW_CONTEXT, (context) => resolve(previewText(screen, context)));
+    }),
     saveCapture,
     options,
     setOption: (name, value) => { options[name] = value; broadcast(optionState()); },

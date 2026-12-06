@@ -55,8 +55,10 @@ test('popup keys: P opens it, prefix Esc / x / P close it, other prefix keys wai
   assert.equal(popupCommand({ cmd: 'run', line: 'popup -E' }), 'close');
   assert.equal(popupCommand({ cmd: 'run', line: 'popupish' }), 'blocked');
   assert.equal(popupCommand(key('b')), 'pass', 'prefix twice: the prefix goes into the popup');
-  for (const k of ['?', ':', 'd', 'q']) assert.equal(popupCommand(key(k)), 'pass', k);
-  for (const k of ['%', '"', 'z', 'c', 'n', '[', ']', 's', '1', ' ']) assert.equal(popupCommand(key(k)), 'blocked', k);
+  // Stage 13: q (display-panes), f (find-window) and r (reload-config) act on the window behind, so
+  // they wait like the other prefix keys; an unbound key (y, was q) still only cancels the prefix.
+  for (const k of ['?', ':', 'd', 'y']) assert.equal(popupCommand(key(k)), 'pass', k);
+  for (const k of ['%', '"', 'z', 'c', 'n', '[', ']', 's', '1', ' ', 'q', 'f', 'r']) assert.equal(popupCommand(key(k)), 'blocked', k);
   assert.equal(popupCommand(null), 'pass');
   assert.ok(KEY_HELP.some(([k, what]) => k === 'P' && /Esc/.test(what)));
   assert.equal(findCommand('popup')?.name, 'display-popup');

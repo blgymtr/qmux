@@ -27,6 +27,8 @@ const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 // Hosts (stage 12): a top-level `hosts` field (hello.hosts, or any later message) is a list of
 // { id, label, color, kind } only, pc first and the only local host: never an ssh target, port,
 // identity file, folder or tunnel flag. `sent` names hosts by id and label only (checkSent).
+// Stage 13: `cmd-result` takes a fixed set of fields; find-window's `matches` are exact, short and
+// masked (checkCmdResult), display-panes' `duration` a whole number.
 export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist',
   'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options', 'preview', 'buffers', 'buffer-saved', 'popup',
   'pipes', 'alerts']);
@@ -167,6 +169,38 @@ function checkSent(msg) {
   return null;
 }
 
+// `cmd-result` (stage 13): a fixed set of fields. `action` / `mode` are short words; `duration`
+// (display-panes) whole milliseconds; `matches` (find-window) a list of FindMatch with exactly
+// { window, index, pane, kind, text }, the text masked and short. Never a pane's whole screen.
+export const CMD_RESULT_KEYS = ['t', 'req', 'ok', 'output', 'error', 'action', 'mode', 'matches', 'duration'];
+export const FIND_MATCH_KEYS = ['window', 'index', 'pane', 'kind', 'text'];
+export const FIND_KINDS = ['name', 'title', 'content'];
+const WORD = /^[a-z][a-z-]{0,31}$/;
+function checkCmdResult(msg) {
+  const k = onlyKeys(msg, CMD_RESULT_KEYS);
+  if (k) return `msg.${k} is not allowed`;
+  for (const f of ['action', 'mode']) {
+    if (msg[f] !== undefined && (typeof msg[f] !== 'string' || !WORD.test(msg[f]))) return `msg.${f} is not a plain word`;
+  }
+  if (msg.duration !== undefined && (!Number.isInteger(msg.duration) || msg.duration < 0 || msg.duration > 60000)) return 'msg.duration is not a whole number of milliseconds';
+  if (msg.matches === undefined) return null;
+  if (!Array.isArray(msg.matches)) return 'msg.matches is not a list';
+  if (msg.matches.length > 500) return 'msg.matches is too long';
+  for (let i = 0; i < msg.matches.length; i++) {
+    const m = msg.matches[i];
+    if (!isObj(m)) return `msg.matches[${i}] is not an object`;
+    const x = onlyKeys(m, FIND_MATCH_KEYS);
+    if (x) return `msg.matches[${i}].${x} is not allowed`;
+    if (!paneId(m.window)) return `msg.matches[${i}].window is not a window id`;
+    if (!paneId(m.pane)) return `msg.matches[${i}].pane is not a pane id`;
+    if (!Number.isInteger(m.index) || m.index < 0) return `msg.matches[${i}].index is not a window index`;
+    if (!FIND_KINDS.includes(m.kind)) return `msg.matches[${i}].kind is not name, title or content`;
+    if (typeof m.text !== 'string' || m.text.length > 400) return `msg.matches[${i}].text is not a short string`;
+    if (unmasked(m.text)) return `msg.matches[${i}].text carries an unmasked secret`;
+  }
+  return null;
+}
+
 const relName = (s) => typeof s === 'string' && !ABS_PATH.test(s) && !/(^|[\\/])\.\.([\\/]|$)/.test(s);
 
 function checkGit(msg) {
@@ -237,6 +271,10 @@ export function interlockCheck(msg) {
       if (typeof msg[f] !== 'string') return { ok: false, why: `msg.${f} is not a string` };
       if (unmasked(msg[f])) return { ok: false, why: `msg.${f} carries an unmasked secret` };
     }
+  }
+  if (isObj(msg) && msg.t === 'cmd-result') {
+    const c = checkCmdResult(msg);
+    if (c) return { ok: false, why: c };
   }
   if (isObj(msg) && (msg.t === 'buffers' || msg.buffers !== undefined)) {
     const b = checkBuffers(msg.buffers, 'msg.buffers');

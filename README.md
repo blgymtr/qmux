@@ -244,7 +244,10 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 | --- | --- |
 | `%` / `"` | Split left / right, top / bottom |
 | arrows, `o` | Move to the pane in that direction / the next pane |
-| `z` | Zoom the pane in and out |
+| `z` | Zoom the pane in and out (the same toggle as `resize-pane -Z`; the zoom button in a pane's title bar zooms that pane) |
+| `q` | Pane numbers: a large number (the pane's index in the window, from 0) on every pane of the current window; a digit jumps to that pane, any other key or `display-panes-time` (1 s) closes them (`display-panes`) |
+| `f` | Find a window: type a pattern, `Enter` searches window names, pane titles and every pane's screen text (`find-window`); the matches open in a sheet with masked snippets. `j`/`k` or arrows move, `Enter` goes there, `q`/`Esc` leaves |
+| `r` | Reload `run/qmux.conf` (`reload-config`): good lines run, bad ones are listed with their line numbers |
 | `x` | Close the pane (answer `y`) |
 | `c`, `n`, `p`, `0`-`9` | New window, next, previous, go to window (`base-index` applies). A window marked `#` had output, `~` went silent (`monitor-activity` / `monitor-silence`, see below); going to it clears the mark |
 | `s` / `w` | Choose tree: every workspace, window and pane with a live, masked preview of the selected pane (`s` opens the current workspace, `w` the current window). `j`/`k` or arrows move, `h`/`l` close / open, `Enter` goes there, `x` closes the pane or window (answer `y`), `q`/`Esc` leaves; click selects, double click goes |
@@ -262,6 +265,15 @@ Press `Ctrl+B`, let go, then one key (`PREFIX` lights up in the status line):
 
 Selecting text with the mouse copies it at once. `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste
 (also in copy mode; a paste leaves copy mode first); `Ctrl+Shift+S` captures the active pane.
+
+`Ctrl+Shift+V` into a `[PC]` pane pastes as before. When the paste reaches a remote pane (stage 13:
+the active pane is on `[MAC]`, `[VPS]`, ..., or it is in a synchronized window with any remote pane)
+the page hands the clipboard text to the hub as a send-to-pane without Enter: control characters
+are dropped, several lines go in as one bracketed paste when the program asked for it (else they
+are joined with spaces), at most 16 kB. If `redact.js` finds a secret for a remote pane, nothing is
+written until you pick **Send masked**, **Send as is** or **Cancel** (the same sheet as
+send-to-pane). When the browser refuses to read the clipboard the status line says `paste blocked
+by the browser`. While a popup is open the paste goes into the popup.
 
 #### Copy mode and paste buffers
 
@@ -427,6 +439,9 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
   qmux show-window-options
   qmux pipe-pane -t 3 build
   qmux popup -E -w 70 -h 50 -p pwsh
+  qmux find-window -C "npm test"
+  qmux display-panes
+  qmux reload-config
   ```
 
   `qmux` without arguments (or with `--port` / `--no-open` / `--run-dir`) still starts the hub. The CLI
@@ -435,7 +450,13 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
 - **`run/qmux.conf`** (or the file in `QMUX_CONF`) runs once when the hub starts: one command per line,
   `#` comments, `'single'` and `"double"` quotes. A bad line is logged with its number and the rest
   still runs. `source-file extra.conf` reads another bare `*.conf` name from the run folder; any other
-  path is refused.
+  path is refused. **`reload-config`** (`Ctrl+B r`, stage 13; tmux users bind `r` to `source-file`)
+  runs the same file again while the hub is up: the answer is `qmux.conf reloaded: 5 commands`, or a
+  first line `qmux.conf reloaded: 4 commands, 2 bad lines` followed by each bad line as
+  `qmux.conf:<line>: <error>` (a sheet in the page, stderr in the CLI, the hub's log too). A missing,
+  too big (over 64 kB) or not-a-file conf only gets an answer; nothing a conf holds can stop the hub,
+  and a conf that reloads itself stops at 4 levels. Like tmux it adds to what is set: an option or
+  binding the file no longer names keeps its value.
 
   ```
   # run/qmux.conf
@@ -456,6 +477,22 @@ One engine (`src/commands.js`) runs tmux-style commands from three places, with 
 `[-u] [-t window] synchronize-panes [on|off]`, `monitor-activity [on|off]`, `monitor-silence <seconds>`
 and `show-window-options` (`showw`) `[-t window] [option]`, `pipe-pane` (`pipep`) `[-o] [-t pane] [name]`,
 and `display-popup` (`popup`) `[-E] [-w percent] [-h percent] [-p profile]`.
+Stage 13 adds `display-panes` (`displayp`) `[-d milliseconds]` (the pane numbers of `Ctrl+B q`; the
+CLI prints `index: %id [HOST] title`), `find-window` (`findw`) `[-C] [-N] [-T] [-i] match` and
+`reload-config`.
+`find-window` searches window names (`-N`), pane titles (`-T`) and the panes' screen text (`-C`; none of
+the three means all of them): a plain substring, or a glob with `*` and `?`, case-insensitive unless
+the pattern has a capital letter (`-i` always ignores case; `-r` regular expressions are refused). The
+screen text is the hub's masked copy (the choose-tree preview's: `redact.js` plus private keys), and
+names and titles are masked too before matching, so a search never shows, or confirms, a secret. At
+most 5 lines per pane and 200 matches, each a snippet of at most 160 characters. The page opens a
+sheet of the matches; the CLI prints `index: %pane [HOST] kind: snippet`; nothing matching is an error.
+`-d` (stage 13, like tmux) never changes the current window or the active pane: `split-window -d -t
+<pane in another window>` splits that window and leaves every page where it was, and so do
+`new-window -d`, `break-pane -d` and `join-pane -d` (the destination window keeps its active pane).
+`resize-pane -Z [-t pane]` is the same toggle as `Ctrl+B z`: zooming in zooms the target pane (it
+becomes its window's active pane) without changing the current window; a window with one pane
+answers `zoom needs two panes in the window`.
 `list-windows` marks a synchronized window with `(synchronized)` and a flagged one with `#` / `~` after
 its name; `list-panes` marks a piped pane `(piped)`. Panes are named by id (`3` or `%3`), windows by index (`1`, `:1`) or
 `@id`. `choose-tree [-s|-w]` opens the tree of `Ctrl+B s` / `w` from the prompt or a bound key; from
@@ -468,7 +505,8 @@ Safety rules:
 - **No OS programs.** There is no `run-shell`, `if-shell` or `respawn-pane`; new panes start only
   `config.json` profiles, picked by name. `display-popup` takes a profile too (`-p`), never a command.
 - **Safe options only:** `prefix` (`C-<letter>`), `history-limit` (100-50000), `mouse` (`on` / `off`),
-  `base-index` (0-9) and `escape-time` (0-5000). Anything else is refused.
+  `base-index` (0-9), `escape-time` (0-5000) and `display-panes-time` (100-10000 ms, default 1000;
+  stage 13). Anything else is refused.
 - **Bindings** use the prefix table only and must parse; a binding that holds a secret is refused.
 - **`send-keys`** to a remote pane (`[MAC]`, `[VM]`, `[VPS]`, ...) refuses text that `redact.js` would
   mask unless `--mask` (send it masked) or `--raw` (send it as is, logged) is given; the error names
@@ -533,7 +571,7 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 | `bridge/conpty.py` | Windows pseudo console bridge (Python `ctypes`, standard library only) |
 | `config.json` | Port, transport, prefix, `mac` (ssh alias, tunnel; or `hosts`, see [Hosts](#hosts)), profiles (`pwsh`, `cmd`, `bash`, `zsh`, `zsh-tmux`), workspaces (`general`, `bugbounty`, with `macCwd`), `cyberBaseDir`, `targetsDir`, `macTargetsDir`, `probes`, `burp`, `shortlist` |
 | `public/layout.js` | Window and split model shared by the hub and the browser |
-| `public/keys.js` | Prefix, default key commands, copy-mode, choose-buffer and `Ctrl+Shift+S` keys |
+| `public/keys.js` | Prefix, default key commands, copy-mode, choose-buffer, display-panes, find-window and `Ctrl+Shift+S` keys |
 | `public/ui.js`, `public/app.js` | Browser client: helpers and the page itself |
 | `public/tree.js` | Choose-tree model (`Ctrl+B s` / `w`, `choose-tree`): rows, moves, open / close, jump targets |
 | `public/copymode.js` | vi copy mode model: word / line / page motions, counts, `f`/`t`, smart-case search, `v` / `V` ranges |
@@ -565,8 +603,11 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
   lists, previews and `show-buffer` are masked, and `set-buffer` lines never enter the prompt history.
 - Pastes and sends into a pane on any remote host (`[MAC]`, `[VM]`, `[VPS]`, ...) that would carry a
   secret need an explicit choice (masked / as is / cancel; `--mask` / `--raw` in the CLI). In a
-  synchronized window this covers every remote pane the send reaches; typed keys and `Ctrl+Shift+V`
-  clipboard pastes are not scanned.
+  synchronized window this covers every remote pane the send reaches. Since stage 13 a
+  `Ctrl+Shift+V` clipboard paste that reaches a remote pane takes the same path (the hub's
+  send-to-pane check); typed keys and clipboard pastes into `[PC]`-only panes are not scanned.
+- `find-window` matches against masked text only (screens, window names, pane titles) and its
+  results are masked snippets, checked again by the leak interlock.
 - A profile runs only on a defined host; an undefined host stops the hub at start and is refused at
   pane start, never run on the PC. Workspace `hostCwds` folders are checked like `macCwd` (no `..`).
 - `display-popup` starts `config.json` profiles only and never runs a command; `pipe-pane` writes

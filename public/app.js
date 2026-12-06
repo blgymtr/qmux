@@ -2,12 +2,13 @@
 // The hub owns every pane and the shared window layout; this page renders them, sends keystrokes,
 // asks for sizes and proposes layout changes. Authentication rides on the HttpOnly cookie set by the hub.
 import * as L from './layout.js';
-import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_KEY_HELP, COPY_HELP, TREE_HELP, BUFFER_HELP, copyModeKey, treeKey, bufferKey, isCaptureKey, popupCommand } from './keys.js';
+import { PrefixHandler, KEY_HELP, DIRECT_HELP, COPY_KEY_HELP, COPY_HELP, TREE_HELP, BUFFER_HELP, FIND_HELP, copyModeKey, treeKey, bufferKey, findKey, displayPanesKey,
+  isCaptureKey, popupCommand, DISPLAY_PANES_MS, DISPLAY_PANES_MIN, DISPLAY_PANES_MAX } from './keys.js';
 import * as T from './tree.js';
 import * as CM from './copymode.js';
 import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, remoteStates, showTargetBar,
   sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel, syncBadge, popupRect,
-  alertMarks, alertTitle, hostCatalog, hostColorClass, hostBadgeClass, profileGroups } from './ui.js';
+  alertMarks, alertTitle, hostCatalog, hostColorClass, hostBadgeClass, profileGroups, clipboardRoute, paneAtIndex, findJump } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -83,6 +84,9 @@ const state = {
   popup: null,            // display-popup (stage 11): { pane, w, h, closeOnExit } from the hub, shown on every page
   pipes: new Map(),       // pipe-pane (stage 11): pane id -> file name in the hub's pipes folder
   alerts: new Map(),      // window alerts from the hub (stage 11): window id -> { activity, silence }
+  numbers: null,          // display-panes (stage 13): { win, timer } while the pane numbers show
+  finder: null,           // find-window sheet (stage 13): { matches, index, view }
+  clipReq: null,          // the req of a Ctrl+Shift+V paste sent through the hub (stage 13)
 };
 
 const TREE_POLL_MS = 800;     // preview refresh while the selection stays
@@ -92,7 +96,8 @@ const HIST_KEY = 'qmux.cmdhist';
 const HIST_MAX = 100;
 const COMPLETE_ARGS = {
   'select-layout': L.LAYOUTS, selectl: L.LAYOUTS,
-  'set-option': ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time'], set: ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time'],
+  'set-option': ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time', 'display-panes-time'],
+  set: ['prefix', 'history-limit', 'mouse', 'base-index', 'escape-time', 'display-panes-time'],
   'set-window-option': ['synchronize-panes', 'monitor-activity', 'monitor-silence'], setw: ['synchronize-panes', 'monitor-activity', 'monitor-silence'],
 };
 const baseIndex = () => Number(state.options['base-index']) || 0;
@@ -109,6 +114,7 @@ function loadPreview() {
   };
 }
 
+const SEND_MAX = 16384; // send-to-pane's limit on the hub (src/sendpane.js)
 const BURP_MAX = 500;
 const SIGNALS_MAX = 300;
 
@@ -186,7 +192,7 @@ function ensurePane(info) {
   } else {
     tools.append(
       toolButton('send', 'Send the selection or some text to another pane (no Enter unless Execute)', () => openSendSheet(id)),
-      toolButton('zoom', 'Zoom in / out (prefix z)', () => { selectPane(id); command({ cmd: 'zoom' }); }),
+      toolButton('zoom', 'Zoom in / out (prefix z)', () => command({ cmd: 'zoom', pane: id })),
       toolButton('row', 'Split left / right (prefix %)', () => splitFrom(id, 'row')),
       toolButton('col', 'Split top / bottom (prefix ")', () => splitFrom(id, 'col')),
       toolButton('close', 'Close the pane (prefix x)', () => askClose(id), 'danger'),
@@ -1160,10 +1166,24 @@ function copyText(text) {
   else fallback();
 }
 
+// Ctrl+Shift+V. Into a [PC] pane (and a synchronized window of [PC] panes only) the terminal pastes
+// the text as typed input, as before. When the paste reaches a remote pane (stage 13: the pane
+// itself or any pane of its synchronized window, clipboardRoute) it goes through the hub's
+// send-to-pane instead: no Enter, control characters dropped, and a secret for a remote pane asks
+// Send masked / Send as is / Cancel (confirmSecretSend) before anything is written. While a popup
+// is open the paste goes into the popup, where the keys go.
 function pasteClipboard() {
-  const pane = activePane();
+  const pane = state.popup ? state.panes.get(state.popup.pane) : activePane();
   if (!pane || !navigator.clipboard) return;
-  navigator.clipboard.readText().then((t) => { if (t) pane.term.paste(t); }, () => flash('paste blocked by the browser'));
+  navigator.clipboard.readText().then((t) => {
+    if (!t) return;
+    if (clipboardRoute(state.layout, pane.id, hostOfPane) === 'local') { pane.term.paste(t); return; }
+    if (t.length > SEND_MAX) { flash(`paste into a remote pane: at most ${SEND_MAX} characters (the clipboard has ${t.length})`); return; }
+    const req = ++state.req;
+    state.clipReq = req;
+    state.sendPending = { t: 'send-to-pane', pane: pane.id, text: t, execute: false, req };
+    send(state.sendPending);
+  }, () => flash('paste blocked by the browser'));
 }
 
 // ---------------------------------------------------------------- overlays
@@ -1171,6 +1191,8 @@ function pasteClipboard() {
 function showSheet(nodes, cls = '') {
   if (state.tree && cls !== 'tree') stopTree(); // another sheet replaces the tree
   if (cls !== 'buffers') state.chooser = null; // or the buffer list
+  if (cls !== 'finder') state.finder = null;   // or the find-window matches
+  hidePaneNumbers();
   $('sheet').className = cls ? `sheet ${cls}` : 'sheet';
   $('sheet').replaceChildren(...nodes);
   $('overlay').hidden = false;
@@ -1179,6 +1201,7 @@ function showSheet(nodes, cls = '') {
 function hideSheet() {
   if (state.tree) stopTree();
   state.chooser = null;
+  state.finder = null;
   $('overlay').hidden = true;
   focusActive(true);
 }
@@ -1291,6 +1314,117 @@ function bufferAction(act) {
     default: return;
   }
   drawBuffers();
+}
+
+// ---------------------------------------------------------------- display-panes (stage 13)
+// Ctrl+B q (or the display-panes command): a large number on every pane of the current window, its
+// index from 0; a digit jumps to that pane, any other key or display-panes-time closes them.
+
+function showPaneNumbers(duration) {
+  hidePaneNumbers();
+  const win = currentWin();
+  if (!win) { flash('no window open'); return; }
+  const opt = Number(state.options['display-panes-time']);
+  const want = Number.isInteger(duration) ? duration : Number.isInteger(opt) ? opt : DISPLAY_PANES_MS;
+  const ms = Math.min(Math.max(want, DISPLAY_PANES_MIN), DISPLAY_PANES_MAX);
+  const shown = new Set(stageRects(win).panes.map((r) => r.pane)); // a zoomed window shows one
+  const marks = [];
+  L.leaves(win.root).forEach((id, i) => {
+    const pane = state.panes.get(id);
+    if (!pane || !shown.has(id)) return;
+    const mark = el('div', `pane-num${id === win.active ? ' active' : ''}`);
+    mark.append(el('span', 'big', String(i)), el('span', 'small', `%${id} [${tagOf(pane.info.host)}]`));
+    pane.body.append(mark);
+    marks.push(mark);
+  });
+  state.numbers = { win: win.id, marks, timer: setTimeout(hidePaneNumbers, ms) };
+}
+
+function hidePaneNumbers() {
+  const n = state.numbers;
+  if (!n) return;
+  clearTimeout(n.timer);
+  for (const m of n.marks) m.remove();
+  state.numbers = null;
+}
+
+// A key while the numbers show (displayPanesKey in keys.js).
+function paneNumberKey(ev) {
+  const act = displayPanesKey(ev);
+  if (act.action === 'ignore') return;
+  consume(ev);
+  const win = L.findWindow(state.layout, state.numbers.win);
+  hidePaneNumbers();
+  if (act.action !== 'select') return;
+  const id = paneAtIndex(win, act.index);
+  if (id === null) { flash(`no pane ${act.index} in this window`); return; }
+  selectPane(id);
+}
+
+// ---------------------------------------------------------------- find-window (stage 13)
+// Ctrl+B f asks for a pattern; the hub searches window names, pane titles and the panes' masked
+// screens (find-window) and answers with masked matches. j / k move, Enter goes there, q / Esc leave.
+
+function openFindPrompt() {
+  openLine({
+    lead: 'find',
+    hint: 'find-window: a window name, pane title or screen text (masked; * and ? are wildcards) - Enter searches - Esc cancels',
+    onEnter: (pattern) => {
+      if (!pattern.trim()) return;
+      const req = ++state.req;
+      state.cmdReq.set(req, 'find-window');
+      send({ t: 'cmd', argv: ['find-window', '--', pattern], req }); // argv: the pattern needs no quoting
+    },
+  });
+}
+
+function openFinder(matches, line) {
+  if (!matches.length) { flash('find-window: no match'); return; }
+  const list = el('div', 'buf-list');
+  list.setAttribute('role', 'listbox');
+  const foot = el('div', 'tree-foot', FIND_HELP);
+  const note = el('p', '', `${matches.length} match${matches.length === 1 ? '' : 'es'}${matches.length >= 200 ? ' (the first 200)' : ''}. Screen text is masked by the hub.`);
+  showSheet([el('h2', '', line && line !== 'find-window' ? `:${line}` : 'find-window'), note, list, foot], 'finder');
+  state.finder = { matches, index: 0, view: { list } };
+  drawFinder();
+}
+
+function drawFinder() {
+  const f = state.finder;
+  if (!f) return;
+  f.view.list.replaceChildren(...f.matches.map((m, i) => {
+    const row = el('button', `buf-row${i === f.index ? ' sel' : ''}`);
+    row.type = 'button';
+    const p = state.panes.get(m.pane);
+    row.append(el('span', 'fwhere', `${m.index}: %${m.pane}`), p ? hostBadge(p.info.host) : el('span', 'host c-unknown', '-'),
+      el('span', 'fkind', m.kind), el('span', 'bprev', m.text || '(blank)'));
+    row.addEventListener('click', () => { f.index = i; drawFinder(); });
+    row.addEventListener('dblclick', () => { f.index = i; finderAction({ action: 'jump' }); });
+    return row;
+  }));
+  const on = f.view.list.querySelector('.sel');
+  if (on) on.scrollIntoView({ block: 'nearest' });
+}
+
+function finderAction(act) {
+  const f = state.finder;
+  if (!f) return;
+  const n = f.matches.length;
+  switch (act.action) {
+    case 'move': f.index = Math.max(0, Math.min(n - 1, f.index + act.n)); break;
+    case 'edge': f.index = act.n === 1 ? n - 1 : 0; break;
+    case 'jump': {
+      const next = findJump(state.layout, f.matches[f.index]);
+      hideSheet();
+      if (!next) { flash('that window is gone'); return; }
+      commitLayout(next);
+      focusActive(true);
+      return;
+    }
+    case 'exit': hideSheet(); return;
+    default: return;
+  }
+  drawFinder();
 }
 
 // ---------------------------------------------------------------- choose-tree (stage 11)
@@ -1564,7 +1698,7 @@ function confirmSecretSend(msg) {
     : `pane ${msg.pane} [${label}]`;
   const labels = [...new Set(remote.map((r) => `[${r.label}]`))].join(' ') || '[remote]';
   showSheet([el('h2', '', 'secret in the text'),
-    el('p', 'warn', `${p.t === 'buffer-paste' ? `Paste buffer ${msg.buffer || ''}` : 'The text'} for ${where} holds something redact.js masks (a token, key or secret header).`),
+    el('p', 'warn', `${p.t === 'buffer-paste' ? `Paste buffer ${msg.buffer || ''}` : p.req !== undefined && p.req === state.clipReq ? 'The clipboard text' : 'The text'} for ${where} holds something redact.js masks (a token, key or secret header).`),
     el('p', '', `Secrets stay on the PC by default. "Send masked" replaces them with ****${msg.synced > 1 ? ` in the ${labels} panes; [PC] panes get the text as is` : ''}.`), actions]);
   masked.focus();
 }
@@ -1626,9 +1760,12 @@ function command(r) {
       break;
     }
     case 'zoom':
+      // The same toggle as resize-pane -Z on the hub (layout.js zoomPane, stage 13).
       if (!win) break;
-      if (L.leaves(win.root).length < 2) { flash('zoom needs two panes in the window'); break; }
-      commitLayout(L.toggleZoom(state.layout, win.id));
+      // A pane's zoom button names its pane (r.pane); the key zooms the active one.
+      if (L.leaves(win.root).length < 2) { flash(L.ZOOM_ONE); break; }
+      commitLayout(L.zoomPane(state.layout, Number.isInteger(r.pane) && L.windowOfPane(state.layout, r.pane) ? r.pane : active));
+      focusActive(true);
       break;
     case 'kill-pane': if (active !== null) askClose(active); break;
     case 'new-window': newWindow(win ? win.workspace : undefined); break;
@@ -1648,6 +1785,8 @@ function command(r) {
     case 'copy-mode': if (active !== null) enterCopy(active); break;
     case 'paste-buffer': pasteBuffer(active); break;
     case 'choose-buffer': openBuffers(); break;
+    case 'display-panes': showPaneNumbers(); break;
+    case 'find-window': openFindPrompt(); break;
     case 'help': showHelp(); break;
     default: break; // cancel
   }
@@ -1754,6 +1893,9 @@ function showCommandResult(msg) {
   // choose-tree from the prompt or a bound key: open the overlay instead of printing the tree.
   if (msg.ok && msg.action === 'choose-tree') { openTree(msg.mode === 'w' ? 'w' : 's'); return; }
   if (msg.ok && msg.action === 'choose-buffer') { openBuffers(); return; }
+  // Stage 13: display-panes shows the numbers; find-window opens the sheet of masked matches.
+  if (msg.ok && msg.action === 'display-panes') { showPaneNumbers(msg.duration); return; }
+  if (msg.ok && msg.action === 'find-window') { openFinder(Array.isArray(msg.matches) ? msg.matches : [], line); return; }
   const text = msg.ok ? msg.output : msg.error;
   if (!text) { if (!msg.ok) flash('command failed'); return; }
   if (!text.includes('\n') && text.length <= 160) { flash(msg.ok ? text : `error: ${text}`); return; }
@@ -1808,6 +1950,14 @@ function onKeyDown(ev) {
     return;
   }
   if (state.promptOpen) return; // the : prompt's own field takes every key
+  if (state.numbers) { paneNumberKey(ev); return; } // display-panes: a digit jumps, any other key closes
+  if (state.finder && !$('overlay').hidden) {
+    // find-window's sheet takes every key.
+    const act = findKey(ev);
+    if (act.action !== 'ignore' || !['Shift', 'Control', 'Alt', 'Meta'].includes(ev.key)) consume(ev);
+    if (act.action !== 'ignore') finderAction(act);
+    return;
+  }
   if (state.tree) {
     // choose-tree takes every key; x asks y/n in the tree's own footer.
     if (state.ask) { answerAsk(ev); drawTreeFoot(); return; }
@@ -2047,7 +2197,12 @@ function onMessage(msg) {
       if (msg.ok) state.sendPending = null;
       {
         const also = msg.synced > 1 ? ` and ${msg.synced - 1} synchronized pane${msg.synced === 2 ? '' : 's'}` : '';
-        if (msg.buffer) flash(`pasted ${msg.buffer} (${msg.chars} char${msg.chars === 1 ? '' : 's'}) into pane ${msg.pane}${also} (no Enter)`);
+        const clip = msg.req !== undefined && msg.req === state.clipReq; // a Ctrl+Shift+V paste (stage 13)
+        if (clip) {
+          state.clipReq = null;
+          if (!msg.ok) state.sendPending = null;
+          flash(msg.ok ? `pasted ${msg.chars} char${msg.chars === 1 ? '' : 's'} into pane ${msg.pane}${also} (no Enter)` : `paste failed: ${msg.error}`);
+        } else if (msg.buffer) flash(`pasted ${msg.buffer} (${msg.chars} char${msg.chars === 1 ? '' : 's'}) into pane ${msg.pane}${also} (no Enter)`);
         else if (!msg.ok && state.sendPending && state.sendPending.t === 'buffer-paste') { state.sendPending = null; flash(`paste failed: ${msg.error}`); }
         else flash(msg.ok ? `sent ${msg.chars} char${msg.chars === 1 ? '' : 's'} to pane ${msg.pane}${also}${msg.execute ? ' and pressed Enter' : ' (no Enter)'}` : `send failed: ${msg.error}`);
       }

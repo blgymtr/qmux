@@ -225,6 +225,35 @@ export function toggleZoom(state, windowId) {
   return s;
 }
 
+// Ctrl+B z and resize-pane -Z (stage 13: one function for both, so they behave the same): toggles
+// the zoom of the window that holds `pane`. Zooming in makes `pane` the window's active pane (tmux
+// zooms the target pane); zooming out keeps the active pane. The current window does not change.
+// A window with one pane is returned unchanged (nothing to zoom; both say ZOOM_ONE).
+export const ZOOM_ONE = 'zoom needs two panes in the window';
+export function zoomPane(state, pane) {
+  const s = clone(state);
+  const win = windowOfPane(s, pane);
+  if (!win || leaves(win.root).length < 2) return state;
+  if (!win.zoom) win.active = pane;
+  win.zoom = !win.zoom;
+  return s;
+}
+
+// The -d flag of split-window / join-pane / new-window / break-pane (stage 13): the command must not
+// change the current window, nor the active pane of the window it worked in. `next` is the state
+// after the command; `before` the state it started from; windowIds the windows whose active pane is
+// kept (when that pane is still in the window).
+export function keepFocus(before, next, windowIds = []) {
+  const s = clone(next);
+  if (findWindow(s, before.current)) s.current = before.current;
+  for (const id of windowIds) {
+    const was = findWindow(before, id);
+    const now = findWindow(s, id);
+    if (was && now && leaves(now.root).includes(was.active)) now.active = was.active;
+  }
+  return s;
+}
+
 export function renameWindow(state, windowId, name) {
   const s = clone(state);
   const win = findWindow(s, windowId);

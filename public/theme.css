@@ -348,6 +348,17 @@ kbd { font: 11px var(--mono); padding: 1px 5px; border: 1px solid var(--line-2);
 
 .sheet.help { max-height: 88vh; overflow-y: auto; box-sizing: border-box; }
 
+/* display-panes (stage 13, Ctrl+B q): a large number over every pane of the window. */
+.pane-num { position: absolute; inset: 0; z-index: 6; display: grid; place-content: center; justify-items: center; gap: 6px; background: #15110ecc; pointer-events: none; }
+.pane-num .big { font: 700 72px/1 var(--mono); color: var(--dim); }
+.pane-num.active .big { color: var(--accent); }
+.pane-num .small { font: 13px var(--mono); color: var(--faint); }
+
+/* find-window (stage 13, Ctrl+B f): masked matches, the rows of choose-buffer. */
+.sheet.finder { width: min(900px, 92vw); max-width: 92vw; box-sizing: border-box; }
+.buf-row .fwhere { flex: none; color: var(--accent); min-width: 72px; }
+.buf-row .fkind { flex: none; color: var(--faint); font-size: 11px; min-width: 52px; }
+
 /* choose-buffer (stage 11, Ctrl+B #): paste buffers, newest first, masked first lines. */
 .sheet.buffers { width: min(820px, 92vw); max-width: 92vw; box-sizing: border-box; }
 .buf-list { max-height: 50vh; overflow-y: auto; margin-top: 8px; padding: 4px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; }

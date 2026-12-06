@@ -1,5 +1,5 @@
 // Pure helpers for the browser UI. No DOM here, so the tests can run them in Node.
-import { leaves, computeRects, addWindow } from './layout.js';
+import { leaves, computeRects, addWindow, syncTargets, windowOfPane, selectPane, selectWindow } from './layout.js';
 
 // Right drawer tabs by workspace type (see docs/DESIGN.md, section 4).
 const DRAWER_TABS = {
@@ -409,6 +409,31 @@ const NO_HISTORY = new Set(['set-buffer', 'setb']);
 export function keepInHistory(line) {
   const first = String(line).trim().split(/\s+/)[0].replace(/["'\\]/g, '');
   return Boolean(first) && !NO_HISTORY.has(first);
+}
+
+// Ctrl+Shift+V (stage 13): where a clipboard paste aimed at `pane` goes. 'hub' when it reaches a
+// remote pane - the pane itself, or any pane of its synchronized window - on any host but the local
+// pc (a pane whose host is unknown counts as remote): the hub's send-to-pane checks the text for
+// secrets and asks first. 'local' otherwise: the terminal pastes it as typed input, as before.
+export function clipboardRoute(layout, pane, hostOf) {
+  const reach = syncTargets(layout, pane);
+  return reach.some((id) => hostOf(id) !== 'pc') ? 'hub' : 'local';
+}
+
+// display-panes (stage 13): the pane at index i (from 0, layout order) of a window, or null.
+export function paneAtIndex(win, i) {
+  if (!win || !Number.isInteger(i) || i < 0) return null;
+  const ids = leaves(win.root);
+  return i < ids.length ? ids[i] : null;
+}
+
+// find-window (stage 13): the layout after Enter on a match - its pane selected (its window becomes
+// current), or its window when the pane has gone; null when both have gone.
+export function findJump(layout, match) {
+  if (!match) return null;
+  if (windowOfPane(layout, match.pane)) return selectPane(layout, match.pane);
+  if (layout.windows.some((w) => w.id === match.window)) return selectWindow(layout, match.window);
+  return null;
 }
 
 // choose-buffer (stage 11): the selection after the list changed, kept on the same name when it

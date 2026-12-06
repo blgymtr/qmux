@@ -140,7 +140,7 @@ test('keys: prefix then command; other keys pass through', () => {
   h.keydown(key('b', { ctrlKey: true }));
   assert.deepEqual(h.keydown(key('"')), { cmd: 'split-col' });
   for (const [k, cmd] of [['ArrowLeft', 'select-left'], ['z', 'zoom'], ['x', 'kill-pane'], ['c', 'new-window'],
-    ['n', 'next-window'], ['p', 'prev-window'], ['d', 'detach'], ['/', 'search'], ['[', 'copy-mode'], ['q', 'cancel']]) {
+    ['n', 'next-window'], ['p', 'prev-window'], ['d', 'detach'], ['/', 'search'], ['[', 'copy-mode'], ['q', 'display-panes'], ['f', 'find-window'], ['y', 'cancel']]) {
     h.keydown(key('b', { ctrlKey: true }));
     assert.equal(h.keydown(key(k)).cmd, cmd, k);
   }

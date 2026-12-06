@@ -31,7 +31,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `git-diff` | `workspace`, `file` (a name from `gitstatus`), `req?` | Staged and unstaged diff of that file, masked. Reply `gitdiff` |
 | `workspace-add` | `name` (`[a-z0-9_-]{1,32}`), `type` (`general` / `bugbounty`), `cwd` (existing PC folder: full path or `~`, no UNC), `macCwd?` (`~`, `~/...` or `/...`), `hostCwds?` (stage 12: `{ <remote host id>: folder }`, each `~`, `~/...` or `/...` without `..`; only defined remote hosts, never `pc`; empty folders are dropped), `req?` | Save to `run/workspaces.json` (never `config.json`). Reply `wsresult`; broadcast `workspaces` |
 | `workspace-remove` | `name`, `req?` | Only a runtime workspace that is not the default and has no panes. Reply `wsresult`; broadcast `workspaces` |
-| `send-to-pane` | `pane`, `text` (at most 16 kB), `execute?` (only `true` presses Enter), `mode?` (`masked` / `raw`), `req?` | Write the text to another pane. Control characters are dropped; without `execute` line breaks never run a line (bracketed paste when the program asked for it, else spaces). A remote target (any host but `pc`: `[MAC]`, `[VM]`, `[VPS]`, ...) whose text `redact.js` would mask gets nothing until `mode` is given. Reply `sent` |
+| `send-to-pane` | `pane`, `text` (at most 16 kB), `execute?` (only `true` presses Enter), `mode?` (`masked` / `raw`), `req?` | Write the text to another pane. Control characters are dropped; without `execute` line breaks never run a line (bracketed paste when the program asked for it, else spaces). A remote target (any host but `pc`: `[MAC]`, `[VM]`, `[VPS]`, ...) whose text `redact.js` would mask gets nothing until `mode` is given. Reply `sent`. Stage 13: the browser also sends it (with a `req`, no `execute`) for a `Ctrl+Shift+V` clipboard paste that reaches a remote pane, see Clipboard paste |
 | `cmd` | `line` (one command line, at most 4,096 characters) or `argv [string]`, `req?` | Stage 10: run a tmux-style command with the shared engine (`src/commands.js`), as `Ctrl+B :` does. Reply `cmd-result`; changes it makes go out as the usual broadcasts (`layout`, `options`, `pane`, ...) |
 | `preview` | `pane` (an integer pane id), `req?` | Stage 11, choose-tree: the pane's current screen as masked plain text. Reply `preview`. Unknown panes are refused; one request per client every 150 ms at most (a faster one gets `limited: true`) |
 | `buffer-set` | `text` (a string, at most 64 kB of UTF-8 after cleaning), `req?` | Stage 11: keep the text as a new paste buffer (copy mode's `y` / `Enter`, a mouse selection in copy mode, `Ctrl+Shift+C`). Control characters other than tab and line breaks are dropped. Reply `buffer-saved`; broadcast `buffers` |
@@ -67,7 +67,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `sent` | `pane`, `ok`, `chars`, `execute`, `host`; or `warn: "secret"` (a remote target, nothing written yet) with `host`, `label` (stage 12: the aimed pane's host label, e.g. `"VPS"`) and `remote [{pane, label}]` (stage 12: every remote pane the secret would reach, with its host label); or `error`. Never echoes the text. A reply to `buffer-paste` adds `buffer` (the buffer's name), also with `warn`. When the pane is in a synchronized window and the send reaches more than one pane: `synced` (panes reached; on success, panes that took it) and, with `warn`, `mac [paneId]` (the stage 11 name, kept for older pages: the pane ids of `remote`, whatever their host; see Synchronized panes) |
 | `buffers` | `buffers [BufferInfo]` - broadcast after any buffer change (set, delete, eviction) |
 | `buffer-saved` | `req`, `ok`, `name`, `size` (bytes); or `error` (empty, too big). Never the text |
-| `cmd-result` | `req`, `ok`, `output` (text, may be several lines) or `error` - redacted, at most 512 kB; `action?`, `mode?` (see choose-tree below) |
+| `cmd-result` | `req`, `ok`, `output` (text, may be several lines) or `error` - redacted, at most 512 kB; `action?`, `mode?` (see choose-tree below); stage 13: `duration?` (display-panes, milliseconds) and `matches [FindMatch]?` (find-window); nothing else |
 | `preview` | `req`, `pane`, `ok`, `cols`, `rows`, `text` (masked screen text, at most 8 kB); or `error` (`no such pane`), with `limited: true` when the request came too fast |
 | `options` | `options` (Options), `bindings` (Bindings) - broadcast after `set-option`, `bind-key`, `unbind-key` or `qmux.conf` |
 | `popup` | `popup` (Popup or `null`) - stage 11, broadcast when a popup opens (`display-popup`) and when it closes (see Popups) |
@@ -89,7 +89,10 @@ exactly those two keys (no host target, port or other detail). `popup` (and
 `hello.pipes`) holds PipeInfo entries `{ pane, name }` only: a pane id and a bare `*.log` file name
 (`[A-Za-z0-9_.-]`, no `..`, nothing `redact.js` would mask), never a folder and never piped text.
 `alerts` (and `hello.alerts`) holds Alert entries `{ window, activity, silence }` only: a window id
-and two booleans. A `pipes` / `alerts` message holds nothing but its list. A top-level `hosts` field
+and two booleans. A `cmd-result` (stage 13) holds only `t`, `req`, `ok`, `output`, `error`, `action`,
+`mode`, `matches` and `duration`; `action` / `mode` are short lowercase words, `duration` whole
+milliseconds, and each `matches` entry exactly `{ window, index, pane, kind, text }` with `kind` one
+of `name`, `title`, `content` and a masked `text` of at most 400 characters (see find-window). A `pipes` / `alerts` message holds nothing but its list. A top-level `hosts` field
 (`hello.hosts`, or any later message) holds HostInfo entries only (see Hosts).
 
 **Output** is a binary frame: `0x01` | pane id (u32, big endian) | raw terminal bytes.
@@ -310,15 +313,17 @@ and new panes start only `config.json` profiles named in the command. `pipe-pane
 only appends to a file, never into a command (see pipe-pane).
 
 ```
-Options  = { prefix: "C-b", "history-limit": 5000, mouse: "on" | "off", "base-index": 0, "escape-time": 500 }
+Options  = { prefix: "C-b", "history-limit": 5000, mouse: "on" | "off", "base-index": 0, "escape-time": 500,
+             "display-panes-time": 1000 }
 Bindings = { "<KeyboardEvent.key>": "command line" | null }   // null: an unbound default key
 ```
 
-Only those five options exist. `base-index` changes the window numbers in the status line, the
+Only those six options exist (`display-panes-time`, 100-10000 ms, since stage 13). `base-index` changes the window numbers in the status line, the
 sidebar, the digit keys and window targets; `mouse off` stops clicks from selecting panes and divider drags from resizing them;
 `history-limit` sets the browser scrollback. A binding key is one printable character or `Space`
-(stored as `" "`); the browser checks bindings before its own keys, and `Space`, `{`, `}` run
-`next-layout`, `swap-pane -U`, `swap-pane -D` by default.
+(stored as `" "`); the browser checks bindings before its own keys, and `Space`, `{`, `}`, `P` and
+`r` (stage 13) run `next-layout`, `swap-pane -U`, `swap-pane -D`, `display-popup` and `reload-config`
+by default.
 
 Every `cmd-result` is redacted (`redact.js` plus a private-key mask). `send-keys` to a remote pane
 (any host but `pc`) refuses text `redact.js` would mask unless `--mask` or `--raw` is given; the error
@@ -343,7 +348,8 @@ The CLI's endpoint, for this PC only:
 At start the hub runs `run/qmux.conf`, or the file in `QMUX_CONF`, if it exists: a regular file (no
 link), at most 64 kB and 1,000 lines. Bad lines are logged as `qmux.conf:<line>: <error>` and the rest
 still runs. `source-file` reads the startup file again, or a bare `*.conf` name in the run folder;
-nested at most 4 deep. Any other path is refused.
+nested at most 4 deep. Any other path is refused. `reload-config` (stage 13, `Ctrl+B r`) is
+`source-file` for the startup file with a report, see Stage 13 below.
 
 ## Popups (stage 11)
 
@@ -538,3 +544,91 @@ whenever the set changes, and sends it in `hello.alerts`. `list-windows` appends
 window's flags. The browser shows the marks after the window name in the status line (`1:build#`) and
 next to the window in the sidebar (`alertMarks` / `statusWindows` in `public/ui.js`), never on the
 current window, so a select clears them at once on the selecting page.
+
+## Stage 13: tmux core commands and fixes
+
+### -d keeps the focus
+
+`split-window -d`, `new-window -d`, `break-pane -d` and `join-pane -d` never change the shared
+layout's `current` window (unless that window is gone, e.g. `join-pane -d` took its last pane), and
+`split-window -d` / `join-pane -d` leave the active pane of the window they changed as it was
+(`keepFocus` in `public/layout.js`). So `split-window -d -t <pane in another window>` adds the pane
+there and every page stays where it was. Without `-d`, as in tmux, the new pane becomes active and its
+window current.
+
+### Zoom: Ctrl+B z and resize-pane -Z
+
+Both run `zoomPane(layout, pane)` (`public/layout.js`): zooming in zooms that pane (it becomes its
+window's `active`), zooming out keeps `active`, `current` never changes, and a window with one pane is
+left alone with the answer / flash `zoom needs two panes in the window`. `Ctrl+B z` zooms the active
+pane; a pane's zoom button zooms its own pane; `resize-pane -Z [-t pane]` the target (default: the
+current pane).
+
+### display-panes (Ctrl+B q)
+
+`Ctrl+B q` is handled in the browser (no hub round trip): a large number, the pane's index in the
+current window from 0, over every shown pane (one when zoomed), the active one highlighted. A digit
+selects that pane (a `layout` message, like a click); any other key closes the numbers, and so does
+the option `display-panes-time` (milliseconds, 100-10000, default 1000). The command
+`display-panes` / `displayp [-d milliseconds]` (prompt, bound key, CLI) answers a `cmd-result` with
+`action: "display-panes"`, `duration` (from `-d` or the option) and `output` = one line per pane
+(`0: %3 [PC] title (active)`); the page shows the numbers for `duration`, the CLI prints the text.
+
+### find-window (Ctrl+B f)
+
+`Ctrl+B f` opens the bottom prompt (`find`); `Enter` sends `cmd` with `argv: ["find-window", "--",
+pattern]` (so the pattern needs no quoting and never enters the `:` history). The command,
+`find-window` / `findw [-C] [-N] [-T] [-i] [-Z] match`:
+
+- searches window names (`-N`), pane titles (`-T`) and pane screen text (`-C`); none of the three
+  means all. Only panes in windows (a popup pane never is one). `-Z` is accepted and ignored; `-r`
+  (regular expressions) is refused.
+- matches a plain substring, or a glob where `*` is any run and `?` one character (unanchored, like
+  tmux's `*match*`), case-insensitive unless the pattern holds a capital letter (`-i`: always). At
+  most 200 characters.
+- reads each pane's screen as the choose-tree preview does (screen rows plus 100 lines of context,
+  private keys and `redact.js` masked, `previewText` in `src/capture.js`), and masks window names and
+  titles as well, **before** matching: a pattern can never find, show or confirm an unmasked secret.
+- answers `cmd-result` with `action: "find-window"`, `output` (one line per match, `index: %pane
+  [HOST] kind: snippet`, for the CLI) and `matches`:
+
+```
+FindMatch = { window: windowId, index: window index as shown (base-index), pane: paneId,
+              kind: "name" | "title" | "content", text: masked snippet, at most 160 characters }
+```
+
+  in layout order: per window its name, then per pane its title and up to 5 matching screen lines;
+  at most 200 matches. Each `text` goes through `clean()` again, and the interlock refuses any
+  FindMatch with another key, a bad id, an unknown kind, more than 400 characters or text
+  `redact.js` would still mask. No match is an error (`find-window: nothing matches "x" in ...`).
+
+The page opens a sheet of the matches (`j` / `k` / arrows move, `g` / `G` ends, `Enter` or a double
+click selects the pane - its window becomes current - or the window when the pane has gone, `q` /
+`Esc` leave).
+
+### reload-config (Ctrl+B r)
+
+`reload-config` (default key `r`, a `DEFAULT_LINES` entry, so `bind` / `unbind` can change it) reads
+the hub's startup conf (`run/qmux.conf` or `QMUX_CONF`) with the same rules as at start (a regular
+file, at most 64 kB and 1,000 lines) and runs every line through the command engine. The answer is
+`ok` with `qmux.conf reloaded: <n> commands`, or `ok: false` with an `error` whose first line is
+`qmux.conf reloaded: <n> commands, <m> bad lines` followed by one `qmux.conf:<line>: <error>` per bad
+line; the same lines go to the hub's log. A missing file, a folder or a file over 64 kB answers
+`reload-config: qmux.conf not loaded: <why>` (never a folder path). Every line runs through
+`execute()`, which never throws, so no conf content can stop the hub; a conf that runs
+`reload-config` itself stops at 4 levels. Like tmux's `source-file` it adds to the current options
+and bindings and resets nothing.
+
+### Clipboard paste (Ctrl+Shift+V)
+
+The browser reads the clipboard (a refusal shows `paste blocked by the browser`). When the paste
+reaches only `[PC]` panes (the active pane, or every pane of its synchronized window) the terminal
+pastes it as typed input (`input`), as before. When it reaches any remote pane - the pane's host is
+not `pc` (an unknown host counts as remote), or it sits in a synchronized window with one
+(`clipboardRoute` in `public/ui.js`) - the page sends `send-to-pane` with `text`, no `execute` and a
+`req`, and nothing else: the hub's own check decides. A secret for any remote pane reached answers
+`sent` with `warn: "secret"` and writes nothing; the page shows Send masked / Send as is / Cancel
+and repeats the message with `mode`. So a clipboard paste into a remote pane follows the send-to-pane
+rules: control characters dropped, no Enter, bracketed paste when the program asked for it (else
+line breaks become spaces), at most 16 kB (a longer clipboard is refused in the page). With a popup
+open the paste goes to the popup pane.
