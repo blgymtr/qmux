@@ -8,7 +8,7 @@ The hub runs on the PC. Both machines attach to the same live session from a bro
 the PC locally, the Mac through an SSH reverse tunnel or Tailscale. Shells, Burp output and recon
 output sit side by side in panes, and either machine can type into them.
 
-> Status: **stage 11 of 12** - real shells in the browser through xterm.js, panes that outlive the browser,
+> Status: **stage 12 of 12** - real shells in the browser through xterm.js, panes that outlive the browser,
 > windows and splits shared by every client, tmux keys (`Ctrl+B`), search, copy mode and detach
 > ([docs/PROTOCOL.md](docs/PROTOCOL.md)). `[MAC]` panes over ssh that reconnect in place, optional tmux
 > persistence, reverse tunnel or Tailscale for the Mac's browser ([docs/MAC.md](docs/MAC.md)).
@@ -19,7 +19,8 @@ output sit side by side in panes, and either machine can type into them.
 > One tmux command engine behind the `Ctrl+B :` prompt, the `qmux` CLI and `run/qmux.conf`.
 > tmux power features: `choose-tree` with a masked preview, vi copy mode, paste buffers,
 > `synchronize-panes`, `display-popup`, masked `pipe-pane` logs and `monitor-activity` / `monitor-silence`.
-> Next: more hosts (`[VM]`, `[VPS]`) with a badge colour each.
+> More hosts: `hosts[]` adds `[VM]`, `[VPS]` and other ssh hosts next to `[PC]` and `[MAC]`, each
+> with its own badge colour, tmux persistence, in-place reconnect and the same secret check.
 > See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Third-party code: [xterm.js](https://github.com/xtermjs/xterm.js) 6.0 and addons (MIT), vendored in
@@ -548,7 +549,11 @@ config, API keys, `.env` values or folder paths, and that unknown or unsafe targ
 - The hub binds to `127.0.0.1`, plus the PC's Tailscale address in tailscale mode; anything else
   (`0.0.0.0`, a LAN address) is refused before listening.
 - Do not expose the port with `GatewayPorts`; the tunnel must stay loopback-to-loopback.
-- ssh to the Mac uses keys only and known hosts only, and forwards nothing to the Mac.
+- ssh to the Mac and every other remote host uses keys only and known hosts only (`BatchMode`,
+  `StrictHostKeyChecking`), and forwards nothing to them (no agent, no X11, no local commands).
+- ssh's own error lines (for example "Could not resolve hostname <alias>") appear inside the pane like
+  any other output, so a pane can show the host alias; use aliases from `~/.ssh/config` rather than
+  raw addresses in `target`.
 - A host's ssh `target`, `port`, `identityFile`, `targetsDir` and `tunnel` never reach the browser:
   hosts are sent as `{ id, label, color, kind }` only, and the leak interlock refuses anything more.
 - Target secrets (`headers.json`, `tokens.json`, `.env`) are never read by qmux and never sent to the

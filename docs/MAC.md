@@ -146,6 +146,33 @@ A reset gives the Mac a new host key and an empty `~/.ssh`. On the PC the old ke
 5. Tailscale mode only: install Tailscale on the Mac and sign in to the same tailnet.
 6. PC: restart the hub, open a `[MAC]` pane, run `netstat -ano | findstr :7777` (setup step 9).
 
+## More remote hosts (`[VM]`, `[VPS]`, stage 12)
+
+Every other ssh host is set up like the Mac: an alias in the PC's `~/.ssh/config`, a key, the host in
+`known_hosts`, password login off and, if panes should survive a lost link, tmux installed there.
+Then add it to `hosts[]` and give it profiles (placeholders only, never real names or addresses):
+
+```json
+"hosts": [
+  { "id": "vm", "label": "VM", "color": "teal", "target": "vm-box" },
+  { "id": "vps", "label": "VPS", "color": "rose", "target": "user@vps.example", "port": 2222 }
+],
+"profiles": {
+  "vm-sh": { "host": "vm", "label": "vm bash", "remote": "bash -l" },
+  "vps-tmux": { "host": "vps", "label": "vps (tmux)", "remote": "bash -l", "persist": "tmux" }
+}
+```
+
+- Colours come from a fixed palette (amber, teal, blue, violet, rose, emerald); `pc` is reserved.
+- `persist: "tmux"` keeps the shell in tmux session `qmux-<host id>-<pane id>` on that host, so a
+  reconnect re-attaches to it. Without it a reconnect starts a fresh shell.
+- A lost link shows `[qmux] link to [VPS] lost ...` in the pane; qmux tries again with a growing pause
+  and gives up after 12 failed tries (the pane stays, close it or open a new one).
+- Per-workspace folders: `"hostCwds": { "vps": "~/work" }` in a workspace (same rules as `macCwd`).
+- Anything qmux writes into these panes (send-to-pane, `send-keys`, `paste-buffer`, synchronized
+  windows) gets the same secret check as `[MAC]` panes. The reverse tunnel and the shortlist hand-off
+  stay Mac-only.
+
 ## Troubleshooting
 
 | Symptom in the pane | Meaning |
