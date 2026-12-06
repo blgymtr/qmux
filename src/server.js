@@ -418,6 +418,19 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     }
   }
 
+  // clear-history (stage 14): { t: 'clear-history', pane } to every page, in stream order with the
+  // pane's output frames. The hub queued the trim behind every byte it has parsed so far and every
+  // page has been sent exactly those bytes, so both drop the same lines. A page still waiting for
+  // this pane's snapshot gets the message after it (behind the frames queued meanwhile), since that
+  // snapshot may have been taken before the trim.
+  function broadcastClearHistory(id) {
+    const msg = JSON.stringify(outgoing({ t: 'clear-history', pane: id }));
+    for (const c of clients) {
+      const queue = c.pending && c.pending.get(id);
+      if (queue) queue.push(msg); else c.send(msg);
+    }
+  }
+
   // Saves a pane as plain, redacted text (Ctrl+Shift+S and capture-pane without -p).
   function saveCapture(id) {
     const pane = panes.get(id);
@@ -531,6 +544,14 @@ export function startHub({ port, open, runDir, config, token: presetToken, iface
     // save-layout / restore-layout (stage 13): run/session-state.json only, structure only
     // (src/session.js), written atomically and read back under a size cap and a strict schema.
     sessionFile: { write: (state) => writeState(runDir, state), read: () => readState(runDir) },
+    // select-pane -T (stage 14): panes.setTitle cleans and masks the title; the pane update reaches
+    // every page like any title change.
+    setPaneTitle: (id, title) => panes.setTitle(id, title),
+    clearHistory: (id) => {
+      if (!panes.clearHistory(id)) return false;
+      broadcastClearHistory(id);
+      return true;
+    },
     log,
   };
 

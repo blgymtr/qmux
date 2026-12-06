@@ -48,6 +48,7 @@ The browser never sends a command line: it picks a **profile** and a **workspace
 | `panes` | `panes [Pane]` |
 | `spawned` | `pane Pane` |
 | `pane` | `pane Pane` - broadcast on every change (state, title, size, pid, exit) |
+| `clear-history` | `pane` (id) - stage 14: `clear-history` dropped that pane's scrollback on the hub; the page drops its copy the same way (the visible screen stays). Exactly `t` and `pane`; sent in order with the pane's output frames (after the pane's snapshot when one is on its way) |
 | `closed` | `pane` (id) - followed by a `layout` without that pane |
 | `layout` | `layout` - the shared layout after any change |
 | `tunnel` | `tunnel Tunnel` - broadcast when the reverse tunnel changes state |
@@ -94,6 +95,10 @@ and two booleans. A `cmd-result` (stage 13) holds only `t`, `req`, `ok`, `output
 milliseconds, and each `matches` entry exactly `{ window, index, pane, kind, text }` with `kind` one
 of `name`, `title`, `content` and a masked `text` of at most 400 characters (see find-window). A `pipes` / `alerts` message holds nothing but its list. A top-level `hosts` field
 (`hello.hosts`, or any later message) holds HostInfo entries only (see Hosts).
+Stage 14.2: `pane`, `spawned`, `panes` (and `hello.panes`) pass the interlock too: every Pane passes
+the forbidden-key walk, `customTitle` (when there) is `true` or `false`, and `title` is a string of at
+most 400 characters that `redact.js` leaves alone. `clear-history` holds exactly `t` and `pane` (a pane
+id), nothing else.
 
 **Output** is a binary frame: `0x01` | pane id (u32, big endian) | raw terminal bytes.
 All clients receive the output of all panes. A client that falls more than 8 MiB behind stops
@@ -108,13 +113,18 @@ many clients are attached.
 ```
 { id, host: "pc" | "mac" | <any hosts[] id>, workspace, workspaceType: "general" | "bugbounty",
   profile, title, state: "running" | "idle" | "needs_input" | "reconnecting" | "exited",
-  cols, rows, pid, exitCode, reconnects?, session?, popup? }
+  cols, rows, pid, exitCode, reconnects?, session?, popup?, customTitle? }
 ```
 
 `popup: true` (stage 11) marks the pane of a `display-popup`; the field is left out otherwise.
+`customTitle: true` (stage 14) marks a title pinned with `select-pane -T`; the field is left out
+otherwise. Every title (the profile's label, OSC 0 / 2, `select-pane -T`) has its control characters
+removed and is masked by `redact.js` on the hub before any client sees it.
 
 State rules: output within the last 2 s -> `running`; silence -> `idle`; a bell or an OSC 9 / OSC 777
-notification -> `needs_input` until the next `input`; process gone -> `exited`. OSC 0 / OSC 2 set `title`.
+notification -> `needs_input` until the next `input`; process gone -> `exited`. OSC 0 / OSC 2 set `title`
+(not while `select-pane -T` pins it; the hub keeps the last one, and `select-pane -T ''` brings it back,
+or the profile's label when the shell never set one).
 Panes belong to the hub: they keep running when every client disconnects.
 
 Remote panes (`host` is any host but `pc`: `"mac"`, and since stage 12 every `hosts[]` id such as

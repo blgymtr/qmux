@@ -18,6 +18,8 @@
 //   pipes (a PipeManager: get / start / stop, pipe-pane), alerts() -> [{ window, activity, silence }]
 //   sessionFile { write(state) -> { bytes }, read() -> state }   (save-layout / restore-layout, stage 13)
 //   profileHost(name) -> host id of a config.json profile
+//   setPaneTitle(id, title) -> info | null   (select-pane -T, stage 14)
+//   clearHistory(id) -> bool   (clear-history: the hub drops the scrollback and tells every page)
 //   log(line)
 // Every reply is passed through redact.js (and the private-key mask) before it leaves.
 import * as L from '../public/layout.js';
@@ -547,17 +549,39 @@ def('select-window', 'selectw', '-t window', { value: 't' }, (ctx, { flags }) =>
   return '';
 });
 
-def('select-pane', 'selectp', '[-L|-R|-U|-D] [-t pane]', { bool: 'LRUD', value: 't' }, (ctx, { flags }) => {
-  let id = windowPane(ctx, flags.t);
+// -T title (stage 14, like tmux): pins the pane's title (at most 120 characters, control characters
+// removed, masked by redact.js); the shell's OSC titles no longer replace it. -T '' unpins: the
+// shell's last title (or the profile's label) comes back. With -T the active pane never changes;
+// with a direction flag too, the title goes to that neighbour (tmux does the same).
+def('select-pane', 'selectp', '[-L|-R|-U|-D] [-T title] [-t pane]', { bool: 'LRUD', value: 'tT' }, (ctx, { flags }) => {
+  const titled = flags.T !== undefined;
+  let id = titled && !(flags.L || flags.R || flags.U || flags.D) ? paneTarget(ctx, flags.t) : windowPane(ctx, flags.t);
   const dir = flags.L ? 'left' : flags.R ? 'right' : flags.U ? 'up' : flags.D ? 'down' : null;
   if (dir) {
     const w = L.windowOfPane(ctx.layout(), id);
     const n = w ? L.neighbor(ctx.layout(), w.id, id, dir) : null;
-    if (n === null) return '';
+    if (n === null) return titled ? `select-pane -T: pane %${id} has no neighbour ${dir === 'up' || dir === 'down' ? dir : `to the ${dir}`}` : '';
     id = n;
+  }
+  if (titled) {
+    if (typeof ctx.setPaneTitle !== 'function') fail('select-pane -T is not available here');
+    const info = ctx.setPaneTitle(id, flags.T) || fail(`no pane ${id}`);
+    return info.customTitle
+      ? `pane %${id}: title pinned (select-pane -T '' -t ${id} gives it back to the shell)`
+      : `pane %${id}: title follows the shell again`;
   }
   ctx.setLayout(L.selectPane(ctx.layout(), id));
   return '';
+});
+
+// clear-history (stage 14, like tmux): drops the pane's scrollback on the hub, so a later reconnect,
+// capture-pane and find-window no longer see the old lines, and every page drops its copy (the
+// 'clear-history' message). The visible screen stays, as in tmux.
+def('clear-history', 'clearhist', '[-t pane]', { bool: 'H', value: 't' }, (ctx, { flags }) => {
+  const id = paneTarget(ctx, flags.t);
+  if (typeof ctx.clearHistory !== 'function') fail('clear-history is not available here');
+  if (!ctx.clearHistory(id)) fail(`no pane ${id}`);
+  return `pane %${id}: history cleared`;
 });
 
 def('select-layout', 'selectl', '[-n|-p] [-t window] [layout]', { bool: 'np', value: 't', args: [0, 1] }, (ctx, { flags, args }) => {

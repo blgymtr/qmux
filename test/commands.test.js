@@ -34,6 +34,16 @@ function fakeCtx({ n = 2, hosts = {} } = {}) {
     },
     closePane: (id) => { panes.delete(id); ctx.closed.push(id); lay = L.removePane(lay, id); },
     input: (id, bytes) => { ctx.inputs.push([id, bytes]); return true; },
+    // Stage 14.2: like PaneManager.setTitle / the hub's clearHistory, recorded.
+    titles: [], cleared: [],
+    setPaneTitle: (id, title) => {
+      const p = panes.get(id);
+      if (!p) return null;
+      ctx.titles.push([id, title]);
+      if (title) { p.title = title; p.customTitle = true; } else { delete p.customTitle; p.title = p.profile; }
+      return { ...p };
+    },
+    clearHistory: (id) => { if (!panes.has(id)) return false; ctx.cleared.push(id); return true; },
     capture: async (id) => `screen of ${id}\nAuthorization: Bearer abc.def\n${JWT}`,
     saveCapture: async (id) => ({ ok: true, file: `run/snapshots/pane-${id}.txt` }),
     setOption: (k, v) => { ctx.options[k] = v; },
@@ -199,6 +209,60 @@ test('layout commands: select-layout, next-layout, swap, rotate, resize, break, 
   assert.match((await run(ctx, 'joinp')).error, /usage/);
   assert.equal((await run(ctx, 'select-pane -t 1')).ok, true);
   assert.equal(L.currentWindow(ctx.layout()).active, 1);
+});
+
+test('select-pane -T: pins a title without changing the active pane; -T "" unpins', async () => {
+  const ctx = fakeCtx({ n: 3 });
+  const active = () => L.currentWindow(ctx.layout()).active;
+  assert.equal(active(), 3);
+  const before = ctx.layout();
+  let r = await run(ctx, 'select-pane -T "build box"');
+  assert.equal(r.ok, true);
+  assert.match(r.output, /pane %3: title pinned/);
+  assert.deepEqual(ctx.titles.at(-1), [3, 'build box'], 'no -t: the current pane');
+  assert.equal(ctx.layout(), before, 'the layout (and the active pane) did not change');
+  r = await run(ctx, 'selectp -t %1 -T logs');
+  assert.equal(r.ok, true);
+  assert.deepEqual(ctx.titles.at(-1), [1, 'logs'], '-t picks the pane');
+  assert.equal(active(), 3, 'still the same active pane');
+  assert.equal(ctx.pane(1).customTitle, true);
+  r = await run(ctx, "select-pane -t 1 -T ''");
+  assert.match(r.output, /pane %1: title follows the shell again/);
+  assert.equal(ctx.pane(1).customTitle, undefined);
+  assert.equal(active(), 3);
+  // With a direction flag the title goes to that neighbour (as in tmux); still no selection.
+  r = await run(ctx, 'select-pane -L -t 2 -T left');
+  assert.equal(r.ok, true);
+  assert.deepEqual(ctx.titles.at(-1), [1, 'left']);
+  assert.equal(active(), 3);
+  assert.match((await run(ctx, 'select-pane -t 9 -T x')).error, /no pane 9/);
+  assert.match((await run(ctx, 'select-pane -T')).error, /-T needs a value/);
+  // The reply is masked like every reply.
+  r = await run(ctx, `select-pane -t 2 -T "${JWT}"`);
+  assert.ok(!JSON.stringify(r).includes(JWT));
+  // Plain select-pane still selects.
+  assert.equal((await run(ctx, 'select-pane -t 1')).ok, true);
+  assert.equal(active(), 1);
+});
+
+test('clear-history / clearhist [-t pane]: the hub drops the pane history', async () => {
+  const ctx = fakeCtx({ n: 2 });
+  let r = await run(ctx, 'clear-history');
+  assert.equal(r.ok, true);
+  assert.equal(r.output, 'pane %2: history cleared');
+  assert.deepEqual(ctx.cleared, [2], 'no -t: the current pane');
+  r = await run(ctx, 'clearhist -t %1');
+  assert.equal(r.ok, true);
+  assert.deepEqual(ctx.cleared, [2, 1]);
+  assert.equal(L.currentWindow(ctx.layout()).active, 2, 'the active pane does not change');
+  assert.match((await run(ctx, 'clear-history -t 7')).error, /no pane 7/);
+  assert.match((await run(ctx, 'clear-history -t x')).error, /bad pane target/);
+  assert.match((await run(ctx, 'clear-history extra')).error, /too many arguments/);
+  assert.deepEqual(ctx.cleared, [2, 1]);
+  assert.equal(findCommand('clearhist').name, 'clear-history');
+  assert.ok(commandNames().includes('clear-history') && commandNames().includes('clearhist'));
+  const bare = { ...ctx, clearHistory: undefined };
+  assert.match((await run(bare, 'clear-history -t 1')).error, /not available/);
 });
 
 test('send-keys: key names, literal text, no control characters', async () => {

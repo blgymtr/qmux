@@ -1,6 +1,7 @@
 // Pane registry. A pane is one process (a PTY) plus the metadata every client sees:
 //   id, host (pc or a remote host id: mac, vm, vps, ...), workspace, workspaceType, profile, title,
-//   state (running | idle | needs_input | reconnecting | exited), cols, rows, pid, exitCode, target?.
+//   state (running | idle | needs_input | reconnecting | exited), cols, rows, pid, exitCode, target?,
+//   customTitle? (stage 14: true while select-pane -T pins the title).
 // A remote pane ([MAC], and since stage 12 every hosts[] host) is an ssh client; when ssh drops
 // (exit 255) it reconnects in place (state reconnecting). A remote profile with persist: "tmux"
 // runs inside a tmux session on its host (qmux-<id> on the Mac, qmux-<host id>-<id> elsewhere), so
@@ -18,6 +19,7 @@ import { Screen } from './screen.js';
 import { paneSshArgs, tmuxKillArgs, tmuxSessionName, checkPersist, findSsh, windowsCommandLine } from './remote.js';
 import { normaliseHosts, hostById, LOCAL_HOST_ID } from './hosts.js';
 import { remoteCwd } from './workspaces.js';
+import { redactText, MASK } from './redact.js';
 
 // ssh exits with 255 when the connection fails or drops. A remote pane then reconnects in place,
 // keeping its id and scrollback, with a growing pause; it gives up after this many failed tries.
@@ -29,6 +31,23 @@ export const LINK_STABLE_MS = 10_000;
 
 const MAX_OSC = 512;
 const CLEANUP_TIMEOUT_MS = 20_000;
+
+// Pane titles (stage 14). Every title reaches every page and the CLI (pane / panes / spawned / hello,
+// list-panes, choose-tree, find-window), so each one is cleaned here, where it is set: control
+// characters (C0, DEL, C1) removed, cut to `max` characters and masked by redact.js (a private key
+// marker too), so a title never leaves the hub unmasked. OSC 0 / 2 titles keep up to 200
+// characters as before; select-pane -T pins at most TITLE_MAX.
+export const TITLE_MAX = 120;
+export const OSC_TITLE_MAX = 200;
+const KEY_MARK = /BEGIN [A-Z ]*PRIVATE KEY/gi;
+export function cleanTitle(raw, max = OSC_TITLE_MAX) {
+  // Masked before the cut (a cut could hide part of a secret from the patterns) and again after it
+  // (a cut can end a word right where a pattern wants a word boundary).
+  let s = redactText(String(raw ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim());
+  s = redactText(s.slice(0, max)).trim();
+  for (let i = 0; i < 8 && /BEGIN [A-Z ]*PRIVATE KEY/i.test(s); i++) s = s.replace(KEY_MARK, MASK);
+  return s;
+}
 
 // How notices in a remote pane name its host: "the Mac" as before stage 12, "[VPS]" elsewhere.
 const hostName = (host) => (host.id === 'mac' ? 'the Mac' : `[${host.label}]`);
@@ -140,9 +159,11 @@ export class PaneManager extends EventEmitter {
     const remote = host.kind === 'remote';
     const persist = remote ? checkPersist(prof.persist) : null;
     const id = this.nextId++;
+    // The profile's label is the title until the shell sets one (OSC 0 / 2) or select-pane -T pins one.
+    const baseTitle = cleanTitle(prof.label || profile) || cleanTitle(profile) || 'pane';
     const info = {
       id, host: host.id, workspace, workspaceType: ws.type,
-      profile, title: prof.label || profile, state: 'running', cols: c, rows: r, pid: null, exitCode: null,
+      profile, title: baseTitle, state: 'running', cols: c, rows: r, pid: null, exitCode: null,
     };
     const session = persist === 'tmux' ? tmuxSessionName(id, host.id) : undefined;
     if (session) info.session = session;
@@ -165,8 +186,9 @@ export class PaneManager extends EventEmitter {
     } else {
       launch = { command: prof.command, cwd: resolveCwd(target ? target.pcDir : ws.cwd), env: vars ? { ...process.env, ...vars } : undefined };
     }
+    // oscTitle: the shell's last title, kept while a pinned title (customTitle) is shown.
     const pane = { info, launch, remote, host, session, pty: null, screen: null, scanner: new SignalScanner(), idleTimer: null,
-      stopping: false, failures: 0, retryTimer: null, sessionEnded: false };
+      stopping: false, failures: 0, retryTimer: null, sessionEnded: false, baseTitle, oscTitle: '' };
     pane.screen = new Screen(c, r, (reply) => { if (pane.pty && info.state !== 'exited' && info.state !== 'reconnecting') pane.pty.write(reply); });
     this.panes.set(id, pane);
     this._start(pane);
@@ -298,6 +320,36 @@ export class PaneManager extends EventEmitter {
     return Boolean(pane && pane.screen.bracketedPaste());
   }
 
+  // select-pane -T (stage 14): a non-empty title (cleaned by cleanTitle, at most TITLE_MAX
+  // characters) is pinned: info.title takes it and info.customTitle is true, and later OSC 0 / 2
+  // titles from the shell do not replace it (the last one is kept). An empty title (or one that
+  // cleans to nothing) unpins: the shell's last title comes back, or the profile's label when the
+  // shell never set one. Every page gets the change as a pane update. -> the info, or null.
+  setTitle(id, title) {
+    const pane = this.get(id);
+    if (!pane) return null;
+    const { info } = pane;
+    const t = cleanTitle(title, TITLE_MAX);
+    if (t) {
+      info.title = t;
+      info.customTitle = true;
+    } else {
+      delete info.customTitle;
+      info.title = pane.oscTitle || pane.baseTitle;
+    }
+    this._update(pane);
+    return { ...info };
+  }
+
+  // clear-history (stage 14): drops the pane's hub-side scrollback (Screen.clearHistory) in stream
+  // order; the visible screen stays. -> false for no such pane.
+  clearHistory(id, done) {
+    const pane = this.get(id);
+    if (!pane) return false;
+    pane.screen.clearHistory(done);
+    return true;
+  }
+
   // Calls fn({ data, cols, rows }) with the pane's screen as of now (see Screen.snapshot).
   snapshot(id, fn) {
     const pane = this.get(id);
@@ -319,7 +371,13 @@ export class PaneManager extends EventEmitter {
     pane.screen.write(data);
     const found = pane.scanner.scan(data);
     let changed = false;
-    if (found.title !== undefined && found.title !== info.title && found.title !== '') { info.title = found.title; changed = true; }
+    if (found.title !== undefined && found.title !== '') {
+      const t = cleanTitle(found.title);
+      if (t) {
+        pane.oscTitle = t; // kept even while a pinned title (select-pane -T) is shown
+        if (!info.customTitle && t !== info.title) { info.title = t; changed = true; }
+      }
+    }
     if (found.bell || found.notify) {
       if (info.state !== 'needs_input') { info.state = 'needs_input'; changed = true; }
     } else if (info.state === 'idle') {

@@ -32,9 +32,15 @@ const SCOPE_KEYS = ['hosts', 'wildcards', 'outOfScope', 'pathOnly', 'ignored'];
 // Stage 14: `layout` (and hello.layout) passes too: the forbidden-key walk, and the focus memory
 // fields are ids only: lastWindow a window id, lastActive a pane id, lastWorkspace a plain
 // workspace name (checkLayout).
+// Stage 14.2: pane infos pass too (`pane` and `spawned` carry one as msg.pane, `panes` and hello a
+// list as msg.panes): customTitle, when there, is true or false, and a title is a short string
+// redact.js leaves alone (checkPaneInfo; src/panes.js masks every title where it is set).
+// `clear-history` is exactly { t, pane } with a pane id (checkClearHistory).
 export const GUARDED = new Set(['hello', 'status', 'target', 'burp', 'bola', 'burp-action', 'signals', 'captured', 'shortlist',
   'gitstatus', 'gitdiff', 'workspaces', 'wsresult', 'sent', 'cmd-result', 'options', 'preview', 'buffers', 'buffer-saved', 'popup',
-  'pipes', 'alerts', 'layout']);
+  'pipes', 'alerts', 'layout', 'pane', 'panes', 'spawned', 'clear-history']);
+export const CLEAR_HISTORY_KEYS = ['t', 'pane'];
+export const PANE_TITLE_WIRE_MAX = 400;
 export const PIPE_KEYS = ['pane', 'name'];
 export const ALERT_KEYS = ['window', 'activity', 'silence'];
 // A pipe-pane file name: a bare name ending in .log (src/pipes.js checks it before any file is opened).
@@ -190,6 +196,33 @@ function checkSent(msg) {
   return null;
 }
 
+// One pane info (stage 14.2). The forbidden-key walk covers the rest of it.
+function checkPaneInfo(p, where) {
+  if (!isObj(p)) return `${where} is not an object`;
+  if (!paneId(p.id)) return `${where}.id is not a pane id`;
+  if (p.customTitle !== undefined && typeof p.customTitle !== 'boolean') return `${where}.customTitle is not true or false`;
+  if (p.title !== undefined && (typeof p.title !== 'string' || p.title.length > PANE_TITLE_WIRE_MAX)) return `${where}.title is not a short string`;
+  if (p.title !== undefined && unmasked(p.title)) return `${where}.title carries an unmasked secret`;
+  return null;
+}
+
+function checkPaneList(list, where) {
+  if (!Array.isArray(list)) return `${where} is not a list`;
+  for (let i = 0; i < list.length; i++) {
+    const why = checkPaneInfo(list[i], `${where}[${i}]`);
+    if (why) return why;
+  }
+  return null;
+}
+
+// `clear-history` (stage 14.2): exactly { t: 'clear-history', pane: <pane id> }, nothing else.
+function checkClearHistory(msg) {
+  const k = onlyKeys(msg, CLEAR_HISTORY_KEYS);
+  if (k) return `msg.${k} is not allowed`;
+  if (!paneId(msg.pane)) return 'msg.pane is not a pane id';
+  return null;
+}
+
 // `cmd-result` (stage 13): a fixed set of fields. `action` / `mode` are short words; `duration`
 // (display-panes) whole milliseconds; `matches` (find-window) a list of FindMatch with exactly
 // { window, index, pane, kind, text }, the text masked and short. Never a pane's whole screen.
@@ -339,6 +372,18 @@ export function interlockCheck(msg) {
   if (isObj(msg) && msg.t === 'sent') {
     const s = checkSent(msg);
     if (s) return { ok: false, why: s };
+  }
+  if (isObj(msg) && msg.t === 'clear-history') {
+    const c = checkClearHistory(msg);
+    if (c) return { ok: false, why: c };
+  }
+  if (isObj(msg) && (msg.t === 'pane' || msg.t === 'spawned')) {
+    const p = checkPaneInfo(msg.pane, 'msg.pane');
+    if (p) return { ok: false, why: p };
+  }
+  if (isObj(msg) && (msg.t === 'panes' || msg.panes !== undefined)) {
+    const p = checkPaneList(msg.panes, 'msg.panes');
+    if (p) return { ok: false, why: p };
   }
   if (isObj(msg) && isObj(msg.bindings)) {
     for (const [k, line] of Object.entries(msg.bindings)) {

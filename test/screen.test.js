@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { Screen } from '../src/screen.js';
+import { Screen, SCROLLBACK } from '../src/screen.js';
 import { startHub } from '../src/server.js';
 import { wsConnect, waitOutput } from './wsclient.js';
 
@@ -33,6 +33,41 @@ test('screen: keeps scrollback for reconnects', async () => {
   const shot = await snap(s);
   assert.match(shot.data, /line-0\b/);
   assert.match(shot.data, /line-199/);
+  s.dispose();
+});
+
+test('screen: clearHistory drops the scrollback, keeps the visible screen and new history', async () => {
+  const s = new Screen(30, 5, () => {});
+  for (let i = 0; i < 200; i++) s.write(`line-${i}\r\n`);
+  s.write('\x1b7'); // the program saves the cursor (row 4) before the clear
+  let done = 0;
+  s.clearHistory(() => { done++; });
+  const shot = await snap(s);
+  assert.equal(done, 1);
+  assert.doesNotMatch(shot.data, /\bline-0\b/);
+  assert.doesNotMatch(shot.data, /\bline-195\b/);
+  assert.match(shot.data, /line-196[\s\S]*line-199/, 'the visible screen stays, as in tmux');
+  assert.equal(s.term.buffer.active.length, 5);
+  assert.equal(s.term.options.scrollback, SCROLLBACK, 'the limit is back for new lines');
+  s.write('\x1b8X'); // the saved cursor still points at the same screen row
+  for (let i = 0; i < 20; i++) s.write(`next-${i}\r\n`);
+  const text = await new Promise((r) => s.plainText(100, r));
+  assert.match(text, /^line-196$/m, 'lines from before the clear scroll into the new history');
+  assert.match(text, /^Xnext-0$/m);
+  assert.match(text, /^next-19$/m);
+  s.dispose();
+});
+
+test('screen: clearHistory also drops the normal screen history behind a full-screen program', async () => {
+  const s = new Screen(30, 5, () => {});
+  for (let i = 0; i < 50; i++) s.write(`n-${i}\r\n`);
+  s.write('\x1b[?1049h'); // alternate screen (vim, less, htop ...)
+  s.write('alt view');
+  s.clearHistory();
+  s.write('\x1b[?1049l');
+  const text = await new Promise((r) => s.plainText(100, r));
+  assert.doesNotMatch(text, /\bn-0\b/);
+  assert.match(text, /\bn-49\b/);
   s.dispose();
 });
 

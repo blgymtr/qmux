@@ -8,7 +8,8 @@ import * as T from './tree.js';
 import * as CM from './copymode.js';
 import { drawerTabs, windowLabel, statusWindows, stageRects, splitSize, adoptOrphans, resizeRequest, hostTag, barSegments, remoteStates, showTargetBar,
   sortSignals, mergeSignals, unreadCount, maxSignal, signalClass, signalWhere, shortlistLine, previewUrl, PREVIEW_HOSTS, keepInHistory, keepBufferSel, syncBadge, popupRect,
-  alertMarks, alertTitle, hostCatalog, hostColorClass, hostBadgeClass, profileGroups, clipboardRoute, paneAtIndex, findJump } from './ui.js';
+  alertMarks, alertTitle, hostCatalog, hostColorClass, hostBadgeClass, profileGroups, clipboardRoute, paneAtIndex, findJump,
+  dropScrollback } from './ui.js';
 
 const { Terminal, FitAddon, Unicode11Addon, SearchAddon } = window;
 const $ = (id) => document.getElementById(id);
@@ -177,6 +178,8 @@ function ensurePane(info) {
   const host = hostBadge(info.host);
   const dot = el('span', 'dot');
   const title = el('span', 'title');
+  const pin = el('span', 'pin-tag', 'pin'); // stage 14: shown while select-pane -T pins the title
+  pin.hidden = true;
   const size = el('span', 'size');
   const pipe = el('span', 'pipe-tag', 'PIPE'); // pipe-pane (stage 11): shown while the hub pipes this pane
   pipe.hidden = true;
@@ -198,7 +201,7 @@ function ensurePane(info) {
       toolButton('close', 'Close the pane (prefix x)', () => askClose(id), 'danger'),
     );
   }
-  head.append(host, dot, title, pipe, size, tools);
+  head.append(host, dot, pin, title, pipe, size, tools);
   const body = el('div', 'card-body');
   const termHost = el('div', 'term-host');
   body.append(termHost);
@@ -238,7 +241,7 @@ function ensurePane(info) {
     }
   }, 0));
 
-  pane = { id, info, term, fit, search, slot, card, head: { host, dot, title, size, pipe }, body, bar: null, exitNote: null };
+  pane = { id, info, term, fit, search, slot, card, head: { host, dot, pin, title, size, pipe }, body, bar: null, exitNote: null };
   state.panes.set(id, pane);
   updateHead(pane);
   if (state.popup && state.popup.pane === id) mountPopup();
@@ -256,7 +259,13 @@ function updateHead(pane) {
       : info.state;
   head.title.textContent = info.title;
   head.title.title = `${info.title} - ${info.profile} in ${info.workspace} (${info.workspaceType})`
-    + (info.session ? ` - tmux session ${info.session} on ${hostName(info.host)}` : '');
+    + (info.session ? ` - tmux session ${info.session} on ${hostName(info.host)}` : '')
+    + (info.customTitle === true ? ' - title set with select-pane -T' : '');
+  // A pinned title (select-pane -T, stage 14): the shell's own titles do not replace it.
+  const pinned = info.customTitle === true;
+  head.pin.hidden = !pinned;
+  head.pin.title = pinned ? `title set with select-pane -T; select-pane -T '' -t ${info.id} gives it back to the shell` : '';
+  head.title.classList.toggle('pinned', pinned);
   head.size.textContent = `${info.cols}x${info.rows}`;
   const piped = state.pipes.get(info.id);
   head.pipe.hidden = !piped;
@@ -2164,6 +2173,16 @@ function onMessage(msg) {
       renderBar(); // a closed remote pane changes its host's link state
       drawTree();
       break;
+    case 'clear-history': {
+      // clear-history (stage 14): the hub dropped this pane's scrollback; drop the page's copy the
+      // same way (the visible screen stays), after every output frame that came before this
+      // message. Only that pane; copy mode on it ends, since its lines are gone.
+      const pane = state.panes.get(msg.pane);
+      if (!pane) break;
+      if (state.copy === pane.id) leaveCopy();
+      pane.term.write('', () => dropScrollback(pane.term));
+      break;
+    }
     case 'pipes':
       // pipe-pane (stage 11): pane ids and file names only; the PIPE mark in each title bar.
       setPipes(msg.pipes);

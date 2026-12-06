@@ -562,6 +562,13 @@ goes to the next / previous workspace that has windows (`Ctrl+B )` / `(`, wrappi
 workspace (`-l`) or a named one; it shows the last window when that is in the workspace, else the
 workspace's first window. Window targets also take tmux's `!` (the last window) and `+` / `-` / `+n` /
 `-n` (counted from the current window, wrapping).
+`select-pane -T title [-t pane]` pins a pane title (at most 120 characters, control characters removed,
+masked by `redact.js`): the shell's own titles (OSC 0 / 2) no longer replace it, the active pane does not
+change, and the title bar shows a quiet `pin` tag (tooltip: title set with select-pane -T).
+`select-pane -T ''` unpins it: the shell's last title comes back (or the profile's label).
+`clear-history` (`clearhist`) `[-t pane]` drops the pane's scrollback on the hub (reconnects,
+`capture-pane` and `find-window` no longer see the old lines) and on every open page; the visible
+screen stays, as in tmux.
 `list-windows` marks a synchronized window with `(synchronized)` and a flagged one with `#` / `~` after
 its name; `list-panes` marks a piped pane `(piped)`. Panes are named by id (`3` or `%3`), windows by index (`1`, `:1`) or
 `@id`. `choose-tree [-s|-w]` opens the tree of `Ctrl+B s` / `w` from the prompt or a bound key; from
@@ -598,7 +605,7 @@ Safety rules:
   (`redact.js` plus private keys, even one whose first line scrolled off), at most 8 kB, and at most one
   request per page every 150 ms. Unmasked text never reaches the page.
 - **`save-layout` / `restore-layout`** take no file argument: `run/session-state.json` only, structure
-  and profile names only (no pane text, history, buffers or connection details), schema-checked and
+  and profile names only (no pane text, history, titles, buffers or connection details), schema-checked and
   size-capped on load; a restore starts `config.json` profiles by name and never closes an open pane.
 - **The CLI endpoint** (`POST /api/cmd`) answers loopback peers only and takes the token from the
   `X-Qmux-Token` header only, never a cookie or the URL.

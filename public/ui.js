@@ -444,3 +444,18 @@ export function keepBufferSel(list, name, index = 0) {
   const at = i >= 0 ? i : Math.max(0, Math.min(index, list.length - 1));
   return { name: list[at].name, index: at };
 }
+
+// clear-history (stage 14): drops an xterm.js terminal's scrollback - every line above the visible
+// screen, in the normal and the alternate buffer - and keeps the visible screen, like tmux. The hub
+// (src/screen.js) and the page run the same steps, so both keep the same lines. Public xterm.js API
+// only, and no bytes go into the stream (an injected escape sequence could land inside one that a
+// pane's output split across two chunks): a scrollback limit of 0 trims both buffers, then the old
+// limit comes back for new lines. scrollToTop first gives the page's scrollbar a scroll event, so it
+// syncs to the shorter buffer. Call it from a write('') callback to run in stream order.
+export function dropScrollback(term) {
+  const keep = term.options.scrollback;
+  if (typeof term.scrollToTop === 'function') term.scrollToTop();
+  term.options.scrollback = 0;
+  term.options.scrollback = keep;
+  if (typeof term.scrollToBottom === 'function') term.scrollToBottom();
+}

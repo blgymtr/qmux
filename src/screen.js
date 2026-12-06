@@ -2,6 +2,7 @@
 // Clients that (re)attach get a serialized snapshot from here, then the live byte stream.
 import { createRequire } from 'node:module';
 import os from 'node:os';
+import { dropScrollback } from '../public/ui.js';
 
 const require = createRequire(import.meta.url);
 const { Terminal } = require('../vendor/xterm/headless/lib-headless/xterm-headless.js');
@@ -63,6 +64,18 @@ export class Screen {
       }
       while (out.length && !out[out.length - 1].trim()) out.pop();
       fn(out.join('\n'));
+    });
+  }
+
+  // clear-history (stage 14): drops the scrollback (up to SCROLLBACK lines above the visible screen,
+  // normal and alternate buffer) once every byte written so far has been parsed, so later snapshots,
+  // capture-pane and find-window no longer hold the old lines. The visible screen stays, like tmux's
+  // clear-history; the page drops its copy with the same helper (public/ui.js dropScrollback).
+  // done() runs right after, before any later chunk is parsed.
+  clearHistory(done) {
+    this.term.write('', () => {
+      dropScrollback(this.term);
+      if (done) done();
     });
   }
 

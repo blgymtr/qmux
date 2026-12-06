@@ -5,7 +5,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PaneManager, SignalScanner } from '../src/panes.js';
+import { PaneManager, SignalScanner, TITLE_MAX, cleanTitle } from '../src/panes.js';
 import { startHub } from '../src/server.js';
 import { wsConnect, waitOutput } from './wsclient.js';
 
@@ -112,6 +112,88 @@ test('pane model: resize is forwarded once per change; close removes the pane', 
   assert.equal(closed, p.id);
   assert.equal(ptys[0].killed, true);
   assert.equal(mgr.list().length, 0);
+});
+
+// ---- stage 14.2: pinned titles (select-pane -T) and clear-history ----
+
+const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvbWVyIn0.c2lnbmF0dXJlLXZhbHVl';
+const osc = (t) => Buffer.from(`\x1b]0;${t}\x07`);
+
+test('setTitle: a pinned title wins over later OSC titles; an empty one gives the shell its title back', () => {
+  const { mgr, ptys } = fakeManager();
+  const p = mgr.spawn({ profile: 'sh', workspace: 'home', cols: 80, rows: 24 });
+  const updates = [];
+  mgr.on('update', (i) => updates.push(i));
+  ptys[0].emit('data', osc('pwsh one'));
+  assert.equal(mgr.get(p.id).info.title, 'pwsh one');
+  assert.equal(mgr.get(p.id).info.customTitle, undefined);
+
+  const r = mgr.setTitle(p.id, 'build box');
+  assert.equal(r.title, 'build box');
+  assert.equal(r.customTitle, true);
+  assert.equal(updates.at(-1).title, 'build box', 'the change is broadcast as a pane update');
+  assert.equal(updates.at(-1).customTitle, true);
+  const n = updates.length;
+  ptys[0].emit('data', osc('pwsh two'));
+  assert.equal(mgr.get(p.id).info.title, 'build box', 'OSC 0 does not replace a pinned title');
+  ptys[0].emit('data', Buffer.from('\x1b]2;pwsh three\x1b\\'));
+  assert.equal(mgr.get(p.id).info.title, 'build box', 'nor does OSC 2');
+  assert.ok(updates.slice(n).every((u) => u.title === 'build box' && u.customTitle === true), 'no update shows an OSC title while pinned');
+
+  const back = mgr.setTitle(p.id, '');
+  assert.equal(back.title, 'pwsh three', 'the last OSC title comes back');
+  assert.equal(back.customTitle, undefined);
+  assert.equal(mgr.get(p.id).info.customTitle, undefined);
+  ptys[0].emit('data', osc('pwsh four'));
+  assert.equal(mgr.get(p.id).info.title, 'pwsh four', 'OSC titles apply again');
+  assert.equal(mgr.setTitle(999, 'x'), null, 'no such pane');
+  mgr.killAll();
+});
+
+test('setTitle: without any OSC title, clearing goes back to the profile label', () => {
+  const { mgr } = fakeManager();
+  const p = mgr.spawn({ profile: 'sh', workspace: 'home', cols: 80, rows: 24 });
+  mgr.setTitle(p.id, 'pinned');
+  assert.equal(mgr.setTitle(p.id, '').title, 'Shell');
+  mgr.setTitle(p.id, 'pinned');
+  assert.equal(mgr.setTitle(p.id, ' \x07\t ').title, 'Shell', 'a title that cleans to nothing unpins too');
+  mgr.killAll();
+});
+
+test('setTitle: control characters removed, 120 characters at most, secrets masked', () => {
+  const { mgr, ptys } = fakeManager();
+  const p = mgr.spawn({ profile: 'sh', workspace: 'home', cols: 80, rows: 24 });
+  assert.equal(mgr.setTitle(p.id, 'a\x1b[31mb\x07c\x00d\x7fe\u009bf\r\ng').title, 'a[31mbcdefg');
+  assert.equal(mgr.setTitle(p.id, 'x'.repeat(500)).title, 'x'.repeat(TITLE_MAX));
+  assert.equal(TITLE_MAX, 120);
+  const masked = mgr.setTitle(p.id, `deploy ${JWT}`).title;
+  assert.equal(masked, 'deploy ****');
+  assert.equal(mgr.setTitle(p.id, '-----BEGIN RSA PRIVATE KEY-----').title.includes('PRIVATE KEY'), false);
+  // A secret cut by the 120 limit is masked before the cut, so no part of it shows.
+  const cut = mgr.setTitle(p.id, `${'y'.repeat(100)} ${JWT}`).title;
+  assert.ok(!cut.includes('eyJ'), cut);
+  // OSC titles are masked too (they reach every page).
+  mgr.setTitle(p.id, '');
+  ptys[0].emit('data', osc(`curl ${JWT}`));
+  assert.equal(mgr.get(p.id).info.title, 'curl ****');
+  assert.equal(cleanTitle(`Authorization: Bearer ${JWT}`), 'Authorization: Bearer ****');
+  mgr.killAll();
+});
+
+test('clearHistory: drops the hub-side scrollback, keeps the visible screen', async () => {
+  const { mgr, ptys } = fakeManager();
+  const p = mgr.spawn({ profile: 'sh', workspace: 'home', cols: 40, rows: 6 });
+  for (let i = 0; i < 100; i++) ptys[0].emit('data', Buffer.from(`row-${i}\r\n`));
+  const text = (n) => new Promise((r) => mgr.plainText(p.id, n, r));
+  assert.match(await text(200), /\brow-3\b/);
+  let done = false;
+  assert.equal(mgr.clearHistory(p.id, () => { done = true; }), true);
+  const after = await text(200);
+  assert.equal(done, true);
+  assert.doesNotMatch(after, /\brow-3\b/);
+  assert.match(after, /\brow-99\b/, 'the visible screen stays');
+  assert.equal(mgr.clearHistory(999), false);
+  mgr.killAll();
 });
 
 // ---- end to end over WebSocket with a real PowerShell ----

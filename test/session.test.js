@@ -89,6 +89,27 @@ const validState = () => ({
 
 // ---------------------------------------------------------------- save
 
+test('save-layout never stores pane titles, pinned ones (select-pane -T, stage 14.2) included', async () => {
+  const ctx = fakeCtx();
+  ctx.setPaneTitle = (id, title) => {
+    const p = ctx.pane(id);
+    if (!p) return null;
+    p.title = title;
+    p.customTitle = true;
+    return { ...p };
+  };
+  await twoWindows(ctx);
+  assert.equal((await run(ctx, 'select-pane -t 1 -T pinned-title-one')).ok, true);
+  assert.equal((await run(ctx, `select-pane -t 3 -T "deploy ${JWT}"`)).ok, true);
+  assert.equal(ctx.pane(1).customTitle, true);
+  const r = await run(ctx, 'save-layout');
+  assert.equal(r.ok, true, r.error);
+  assert.ok(ctx.file);
+  assert.ok(!ctx.file.includes('pinned-title-one') && !ctx.file.includes('deploy') && !ctx.file.includes(JWT), 'no pinned title');
+  assert.ok(!/"(title|customTitle)"/.test(ctx.file), 'no title fields at all');
+  assert.ok(!ctx.file.includes('sh-1') && !ctx.file.includes('z-2'), 'no shell titles either');
+});
+
 test('buildState: structure, profile names and host ids only; names masked; path-like names dropped', () => {
   let lay = L.addWindow(L.emptyLayout(), { pane: 1, workspace: 'home', name: `deploy ${BEARER}` });
   lay = L.splitPane(lay, 1, 2, 'col', 0.25);
